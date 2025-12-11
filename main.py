@@ -3,6 +3,7 @@ import io
 import json
 import time
 import logging
+import uuid
 from typing import Dict, Any, List
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
@@ -56,16 +57,17 @@ ocr_executor = ThreadPoolExecutor(max_workers=4)
 OCR_CACHE: Dict[str, str] = {}
 ocr_cache_lock = Lock()
 
+# In-Memory-Store für Analysen: analysis_id -> Ergebnis-Dict
+ANALYSIS_STORE: Dict[str, Dict[str, Any]] = {}
+analysis_store_lock = Lock()
+
 # --------------------------------------------------------------------
 # Hilfsfunktionen OCR
 # --------------------------------------------------------------------
 
 
 def compute_file_key(upload_file: UploadFile) -> str:
-    """
-    Erzeugt einen einfachen Schlüssel für eine Datei, basierend auf Name + Größe.
-    Eignet sich für ein simples OCR-Caching.
-    """
+    """Schlüssel für eine Datei, basierend auf Name + Größe (für OCR-Cache)."""
     try:
         f = upload_file.file
         current_pos = f.tell()
@@ -78,10 +80,7 @@ def compute_file_key(upload_file: UploadFile) -> str:
 
 
 def ocr_pdf_to_text(file: UploadFile, lang: str = "deu") -> str:
-    """
-    Liest ein (ggf. gescanntes) PDF und extrahiert Text per OCR.
-    Nutzt pdfplumber + pytesseract.
-    """
+    """PDF per OCR auslesen (pdfplumber + pytesseract)."""
     key = compute_file_key(file)
     with ocr_cache_lock:
         if key in OCR_CACHE:
@@ -124,10 +123,7 @@ def ocr_pdf_to_text(file: UploadFile, lang: str = "deu") -> str:
 
 
 def extract_text_from_file(file: UploadFile, lang: str = "deu") -> str:
-    """
-    Wrapper, um je nach Dateityp unterschiedliche Verarbeitung zu machen.
-    Aktuell: Annahme PDF + OCR.
-    """
+    """Wrapper für unterschiedliche Dateitypen (aktuell: PDF)."""
     filename = file.filename or ""
     ext = os.path.splitext(filename)[1].lower()
 
@@ -144,9 +140,7 @@ def extract_text_from_file(file: UploadFile, lang: str = "deu") -> str:
 
 
 def build_extraction_prompt(full_text: str) -> str:
-    """
-    Baut den Prompt, der an das LLM geschickt wird, um Firmen, Personen, Beteiligungen etc. zu extrahieren.
-    """
+    """Prompt für die Extraktion von Firmen, Personen und Ownerships."""
     instruction = """
 Lies den folgenden Text und extrahiere:
 - Firmen/Gesellschaften
@@ -182,7 +176,6 @@ Gib die Antwort NUR als validen JSON-Block im folgenden Format zurück:
 
 - Nutze sinnvolle IDs (z.B. "company_1", "person_1").
 - Prozentsätze als Zahl (Float).
-- Falls etwas nicht eindeutig ist, schätze plausibel und dokumentiere es über zusätzliche Felder "notes" bei Bedarf.
 - KEINE zusätzlichen Felder auf oberster Ebene, nur "companies", "persons", "ownerships".
 """
     prompt = instruction + "\n\n--- TEXT BEGINNT ---\n" + full_text + "\n--- TEXT ENDE ---"
@@ -190,9 +183,7 @@ Gib die Antwort NUR als validen JSON-Block im folgenden Format zurück:
 
 
 def call_llm_for_extraction(text: str) -> Dict[str, Any]:
-    """
-    Ruft das LLM auf, um Entities im JSON-Format zu extrahieren.
-    """
+    """LLM-Aufruf, um Entities im JSON-Format zu extrahieren."""
     prompt = build_extraction_prompt(text)
 
     logger.info("Sende Text an LLM für Extraktion (Länge: %d Zeichen)", len(text))
@@ -243,12 +234,9 @@ def call_llm_for_extraction(text: str) -> Dict[str, Any]:
 
 
 def normalize_name(name: str) -> str:
-    """
-    Vereinfache / normalisiere einen Namen.
-    """
+    """Einfache Normalisierung eines Namens."""
     if not name:
         return ""
-
     n = name.strip().lower()
     for suffix in [" gmbh", " ag", " ltd.", " ltd", " s.r.o.", " s.r.o", " inc.", " inc"]:
         if n.endswith(suffix):
@@ -257,9 +245,7 @@ def normalize_name(name: str) -> str:
 
 
 def merge_entities(entities: Dict[str, Any]) -> Dict[str, Any]:
-    """
-    Führt Firmen/Personen mit ähnlichen Namen zusammen.
-    """
+    """Führt Firmen/Personen mit ähnlichen Namen zusammen."""
     companies = entities.get("companies", [])
     persons = entities.get("persons", [])
     ownerships = entities.get("ownerships", [])
@@ -316,16 +302,12 @@ def merge_entities(entities: Dict[str, Any]) -> Dict[str, Any]:
 
 
 # --------------------------------------------------------------------
-# Graphaufbau und UBO-Berechnung
+# Graphaufbau, UBO und Konflikte
 # --------------------------------------------------------------------
 
 
 def build_graph(entities: Dict[str, Any]) -> Dict[str, Any]:
-    """
-    Baut aus den Entities einen einfachen Graphen:
-    - nodes: Liste von Entities (Firmen/Personen)
-    - edges: Ownership-Beziehungen
-    """
+    """Baut aus den Entities einen einfachen Graphen (nodes + edges)."""
     companies = entities.get("companies", [])
     persons = entities.get("persons", [])
     ownerships = entities.get("ownerships", [])
@@ -367,10 +349,7 @@ def build_graph(entities: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def compute_ubo_paths(graph: Dict[str, Any], threshold: float = 25.0) -> List[Dict[str, Any]]:
-    """
-    Berechnet vereinfachte UBO-Informationen (direkt/indirekt).
-    threshold: minimale Gesamtbeteiligung (in Prozent), um als UBO zu gelten.
-    """
+    """Berechnet vereinfachte UBO-Informationen (direkt/indirekt)."""
     nodes = graph.get("nodes", [])
     edges = graph.get("edges", [])
 
@@ -389,7 +368,6 @@ def compute_ubo_paths(graph: Dict[str, Any], threshold: float = 25.0) -> List[Di
 
     companies = [n for n in nodes if n.get("type") == "company"]
     persons = [n for n in nodes if n.get("type") == "person"]
-
     person_ids = {p["id"] for p in persons}
 
     ubo_results: List[Dict[str, Any]] = []
@@ -464,16 +442,11 @@ def compute_ubo_paths(graph: Dict[str, Any], threshold: float = 25.0) -> List[Di
 
 
 def detect_conflicts(graph: Dict[str, Any]) -> Dict[str, Any]:
-    """
-    Sucht nach einfachen Konflikten, z.B.:
-    - Zyklen im Beteiligungsgraphen
-    - Mehrfachkanten zwischen denselben Knoten mit unterschiedlichen Prozenten
-    """
+    """Erkennt einfache Konflikte (Zyklen, widersprüchliche Mehrfachkanten)."""
     nodes = graph.get("nodes", [])
     edges = graph.get("edges", [])
 
     node_ids = {n["id"] for n in nodes if "id" in n}
-
     adjacency: Dict[str, List[str]] = defaultdict(list)
     for e in edges:
         frm = e.get("from")
@@ -487,14 +460,12 @@ def detect_conflicts(graph: Dict[str, Any]) -> Dict[str, Any]:
     def dfs(node_id: str, path: List[str]):
         visited[node_id] = "visiting"
         path.append(node_id)
-
         for neigh in adjacency.get(node_id, []):
             if visited.get(neigh) == "visiting":
                 cycle_start_index = path.index(neigh)
                 cycles.append(path[cycle_start_index:] + [neigh])
             elif visited.get(neigh) != "visited":
                 dfs(neigh, path.copy())
-
         visited[node_id] = "visited"
 
     for nid in node_ids:
@@ -532,13 +503,7 @@ def detect_conflicts(graph: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def build_mermaid(graph: Dict[str, Any]) -> str:
-    """
-    Erstellt eine einfache Mermaid-Definition:
-
-    graph TD
-      A["Firma A"] -->|50%| B["Firma B"]
-      P["Person X"] -->|100%| A
-    """
+    """Erstellt eine einfache Mermaid-Definition."""
     nodes = graph.get("nodes", [])
     edges = graph.get("edges", [])
 
@@ -588,9 +553,7 @@ def build_mermaid(graph: Dict[str, Any]) -> str:
 
 
 def build_pdf(documents, graph, ubo_analysis) -> io.BytesIO:
-    """
-    Einfache PDF-Ausgabe mit Textübersicht (Report).
-    """
+    """Einfache PDF-Ausgabe mit Textübersicht."""
     buf = io.BytesIO()
     c = canvas.Canvas(buf, pagesize=A4)
 
@@ -674,16 +637,7 @@ def process_documents(
     threshold: float = 25.0,
     ocr_lang: str = "deu",
 ) -> Dict[str, Any]:
-    """
-    Hauptfunktion:
-    - OCR / Textextraktion
-    - LLM-Extraktion
-    - Merge Entities
-    - Graphaufbau
-    - UBO-Berechnung
-    - Konflikterkennung
-    - Mermaid-Text
-    """
+    """OCR -> LLM -> Merge -> Graph -> UBO -> Konflikte -> Mermaid."""
     if not files:
         raise HTTPException(status_code=400, detail="Keine Dateien übergeben.")
 
@@ -691,9 +645,7 @@ def process_documents(
 
     docs_meta = [{"filename": f.filename} for f in files]
 
-    futures = []
-    for f in files:
-        futures.append(ocr_executor.submit(extract_text_from_file, f, ocr_lang))
+    futures = [ocr_executor.submit(extract_text_from_file, f, ocr_lang) for f in files]
 
     texts = []
     for fut in futures:
@@ -734,27 +686,34 @@ def process_documents(
 
 
 # --------------------------------------------------------------------
-# FastAPI-Endpunkte
+# FastAPI-Endpunkte – Input/Output getrennt
 # --------------------------------------------------------------------
 
 
-@app.post("/upload")
-async def upload_files(
+@app.post("/analysis")
+async def create_analysis(
     files: List[UploadFile] = File(...),
     threshold: float = 25.0,
     ocr_lang: str = "deu",
 ):
     """
-    Haupt-Endpoint:
-    - ein oder mehrere Dokumente hochladen
-    - gibt die komplette Analyse als JSON zurück
+    Einmaliger Upload:
+    - verarbeitet die Dateien,
+    - speichert das Ergebnis serverseitig,
+    - gibt analysis_id + Analyse-JSON zurück.
     """
     if not files:
         raise HTTPException(status_code=400, detail="Keine Dateien übergeben.")
 
     try:
         result = process_documents(files, threshold=threshold, ocr_lang=ocr_lang)
+
+        analysis_id = str(uuid.uuid4())
+        with analysis_store_lock:
+            ANALYSIS_STORE[analysis_id] = result
+
         return {
+            "analysis_id": analysis_id,
             "documents": result["documents"],
             "entities": result["entities"],
             "graph": result["graph"],
@@ -766,73 +725,71 @@ async def upload_files(
     except HTTPException:
         raise
     except Exception:
-        logger.exception("Fehler im /upload Endpoint.")
+        logger.exception("Fehler im /analysis Endpoint.")
         raise HTTPException(
             status_code=500,
             detail="Interner Fehler bei der Dokumentverarbeitung.",
         )
 
 
-@app.post("/upload/report/pdf")
-async def upload_and_get_pdf_report(
-    files: List[UploadFile] = File(...),
-    threshold: float = 25.0,
-    ocr_lang: str = "deu",
-):
-    """
-    Liefert den PDF-Report als einzelne Datei.
-    """
-    if not files:
-        raise HTTPException(status_code=400, detail="Keine Dateien übergeben.")
-    try:
-        result = process_documents(files, threshold=threshold, ocr_lang=ocr_lang)
-        pdf_buf = build_pdf(
-            result["documents"],
-            result["graph"],
-            result["ubo_analysis"],
-        )
-        return StreamingResponse(
-            pdf_buf,
-            media_type="application/pdf",
-            headers={"Content-Disposition": 'attachment; filename="kyc_report.pdf"'},
-        )
-    except HTTPException:
-        raise
-    except Exception:
-        logger.exception("Fehler im /upload/report/pdf Endpoint.")
-        raise HTTPException(
-            status_code=500,
-            detail="Interner Fehler bei der PDF-Erstellung.",
-        )
+def get_analysis_or_404(analysis_id: str) -> Dict[str, Any]:
+    """Hilfsfunktion: Analyse aus dem In-Memory-Store holen."""
+    with analysis_store_lock:
+        result = ANALYSIS_STORE.get(analysis_id)
+    if result is None:
+        raise HTTPException(status_code=404, detail="Analysis-ID nicht gefunden.")
+    return result
 
 
-@app.post("/upload/structure/mermaid")
-async def upload_and_get_mermaid(
-    files: List[UploadFile] = File(...),
-    threshold: float = 25.0,
-    ocr_lang: str = "deu",
-):
+@app.get("/analysis/{analysis_id}")
+async def get_analysis(analysis_id: str):
     """
-    Liefert nur die Mermaid-Definition (als .mmd-Datei).
+    Liefert die gespeicherte Analyse als JSON zurück.
+    Keine Dateien nötig, nur die analysis_id.
     """
-    if not files:
-        raise HTTPException(status_code=400, detail="Keine Dateien übergeben.")
-    try:
-        result = process_documents(files, threshold=threshold, ocr_lang=ocr_lang)
-        mermaid_text = result["mermaid"]
-        data = mermaid_text.encode("utf-8")
-        buf = io.BytesIO(data)
-        buf.seek(0)
-        return StreamingResponse(
-            buf,
-            media_type="text/plain",
-            headers={"Content-Disposition": 'attachment; filename="structure.mmd"'},
-        )
-    except HTTPException:
-        raise
-    except Exception:
-        logger.exception("Fehler im /upload/structure/mermaid Endpoint.")
-        raise HTTPException(
-            status_code=500,
-            detail="Interner Fehler bei der Mermaid-Erstellung.",
-        )
+    result = get_analysis_or_404(analysis_id)
+    return {
+        "analysis_id": analysis_id,
+        "documents": result["documents"],
+        "entities": result["entities"],
+        "graph": result["graph"],
+        "ubo_analysis": result["ubo_analysis"],
+        "conflicts": result["conflicts"],
+        "mermaid": result["mermaid"],
+        "meta": result["meta"],
+    }
+
+
+@app.get("/analysis/{analysis_id}/report/pdf")
+async def get_pdf_report(analysis_id: str):
+    """
+    Liefert den PDF-Report für eine vorhandene Analyse.
+    """
+    result = get_analysis_or_404(analysis_id)
+    pdf_buf = build_pdf(
+        result["documents"],
+        result["graph"],
+        result["ubo_analysis"],
+    )
+    return StreamingResponse(
+        pdf_buf,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="kyc_report_{analysis_id}.pdf"'},
+    )
+
+
+@app.get("/analysis/{analysis_id}/structure/mermaid")
+async def get_mermaid(analysis_id: str):
+    """
+    Liefert die Mermaid-Definition der gespeicherten Analyse.
+    """
+    result = get_analysis_or_404(analysis_id)
+    mermaid_text = result["mermaid"]
+    data = mermaid_text.encode("utf-8")
+    buf = io.BytesIO(data)
+    buf.seek(0)
+    return StreamingResponse(
+        buf,
+        media_type="text/plain",
+        headers={"Content-Disposition": f'attachment; filename="structure_{analysis_id}.mmd"'},
+    )
