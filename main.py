@@ -29,7 +29,7 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-# Pfad zu Tesseract (ggf. anpassen, falls `which tesseract` etwas anderes ergibt)
+# Pfad zu Tesseract (ggf. anpassen)
 pytesseract.pytesseract.tesseract_cmd = "/opt/homebrew/bin/tesseract"
 
 # .env laden (für OPENAI_API_KEY etc.)
@@ -43,7 +43,7 @@ app = FastAPI()
 # CORS-Konfiguration (bei Bedarf anpassen)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # in Produktion einschränken!
+    allow_origins=["*"],  # in Produktion einschränken
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -57,7 +57,7 @@ OCR_CACHE: Dict[str, str] = {}
 ocr_cache_lock = Lock()
 
 # --------------------------------------------------------------------
-# Hilfsfunktionen
+# Hilfsfunktionen OCR
 # --------------------------------------------------------------------
 
 
@@ -125,7 +125,7 @@ def ocr_pdf_to_text(file: UploadFile, lang: str = "deu") -> str:
 
 def extract_text_from_file(file: UploadFile, lang: str = "deu") -> str:
     """
-    Wrapper, um je nach Dateityp evtl. unterschiedliche Verarbeitung zu machen.
+    Wrapper, um je nach Dateityp unterschiedliche Verarbeitung zu machen.
     Aktuell: Annahme PDF + OCR.
     """
     filename = file.filename or ""
@@ -180,8 +180,8 @@ Gib die Antwort NUR als validen JSON-Block im folgenden Format zurück:
   ]
 }
 
-- Nutze sinnvolle IDs (z.B. "company_1", "person_1", etc.).
-- Prozentsätze immer als Zahl (Float).
+- Nutze sinnvolle IDs (z.B. "company_1", "person_1").
+- Prozentsätze als Zahl (Float).
 - Falls etwas nicht eindeutig ist, schätze plausibel und dokumentiere es über zusätzliche Felder "notes" bei Bedarf.
 - KEINE zusätzlichen Felder auf oberster Ebene, nur "companies", "persons", "ownerships".
 """
@@ -244,10 +244,7 @@ def call_llm_for_extraction(text: str) -> Dict[str, Any]:
 
 def normalize_name(name: str) -> str:
     """
-    Vereinfache / normalisiere einen Namen, z.B.:
-    - lowercasing
-    - Trim von Leerzeichen
-    - Entfernen typischer Zusätze, die nicht für den Vergleich relevant sind
+    Vereinfache / normalisiere einen Namen.
     """
     if not name:
         return ""
@@ -371,10 +368,8 @@ def build_graph(entities: Dict[str, Any]) -> Dict[str, Any]:
 
 def compute_ubo_paths(graph: Dict[str, Any], threshold: float = 25.0) -> List[Dict[str, Any]]:
     """
-    Berechnet vereinfachte UBO-Informationen.
-
-    - Es werden direkt und indirekt gehaltene Beteiligungen entlang der Ketten aggregiert.
-    - threshold: minimale Gesamtbeteiligung (in Prozent), um als UBO zu gelten.
+    Berechnet vereinfachte UBO-Informationen (direkt/indirekt).
+    threshold: minimale Gesamtbeteiligung (in Prozent), um als UBO zu gelten.
     """
     nodes = graph.get("nodes", [])
     edges = graph.get("edges", [])
@@ -395,6 +390,8 @@ def compute_ubo_paths(graph: Dict[str, Any], threshold: float = 25.0) -> List[Di
     companies = [n for n in nodes if n.get("type") == "company"]
     persons = [n for n in nodes if n.get("type") == "person"]
 
+    person_ids = {p["id"] for p in persons}
+
     ubo_results: List[Dict[str, Any]] = []
 
     for company_node in companies:
@@ -414,7 +411,7 @@ def compute_ubo_paths(graph: Dict[str, Any], threshold: float = 25.0) -> List[Di
         while stack:
             current_id, current_pct, path = stack.pop()
 
-            if current_id in [p["id"] for p in persons]:
+            if current_id in person_ids:
                 contributions[current_id] += current_pct
                 paths[current_id].append(path)
                 continue
@@ -484,7 +481,7 @@ def detect_conflicts(graph: Dict[str, Any]) -> Dict[str, Any]:
         if frm and to:
             adjacency[frm].append(to)
 
-    visited = {}
+    visited: Dict[str, str] = {}
     cycles: List[List[str]] = []
 
     def dfs(node_id: str, path: List[str]):
@@ -536,7 +533,7 @@ def detect_conflicts(graph: Dict[str, Any]) -> Dict[str, Any]:
 
 def build_mermaid(graph: Dict[str, Any]) -> str:
     """
-    Erstellt eine Mermaid-Definition in einfacher Form:
+    Erstellt eine einfache Mermaid-Definition:
 
     graph TD
       A["Firma A"] -->|50%| B["Firma B"]
@@ -547,19 +544,16 @@ def build_mermaid(graph: Dict[str, Any]) -> str:
 
     lines = ["graph TD"]
 
-    label_to_id: Dict[str, str] = {}
+    id_to_mid: Dict[str, str] = {}
     counter = 1
 
     for n in nodes:
-        nid = n.get("id")
-        label = n.get("label", "Unbekannt")
-        if not nid:
-            nid = f"node_{counter}"
-            counter += 1
+        nid = n.get("id") or f"node_{counter}"
         mid = f"n{counter}"
         counter += 1
-        label_to_id[label] = mid
+        id_to_mid[nid] = mid
 
+        label = n.get("label", "Unbekannt")
         if n.get("type") == "company":
             display = f"{label} ({n.get('legal_form', '')}, {n.get('country', '')})"
         else:
@@ -574,9 +568,8 @@ def build_mermaid(graph: Dict[str, Any]) -> str:
         if not frm or not to:
             continue
 
-        from_id = label_to_id.get(frm)
-        to_id = label_to_id.get(to)
-
+        from_id = id_to_mid.get(frm)
+        to_id = id_to_mid.get(to)
         if not from_id or not to_id:
             continue
 
@@ -590,7 +583,7 @@ def build_mermaid(graph: Dict[str, Any]) -> str:
 
 
 # --------------------------------------------------------------------
-# Export: PDF-Report und JSON-Analyse
+# Export: PDF-Report
 # --------------------------------------------------------------------
 
 
@@ -640,7 +633,11 @@ def build_pdf(documents, graph, ubo_analysis) -> io.BytesIO:
     c.drawString(margin, y, "Beteiligungen:")
     y -= 15
     for e in graph.get("edges", []):
-        c.drawString(margin + 20, y, f"- {e['from']} -> {e['to']} ({e.get('percentage')}%)")
+        c.drawString(
+            margin + 20,
+            y,
+            f"- {e['from']} -> {e['to']} ({e.get('percentage')}%)",
+        )
         y -= 12
 
     y -= 10
@@ -651,7 +648,11 @@ def build_pdf(documents, graph, ubo_analysis) -> io.BytesIO:
         y -= 12
         if entry["ubos"]:
             for u in entry["ubos"]:
-                c.drawString(margin + 40, y, f"- {u['person']}: {u['ownership_percentage']}%")
+                c.drawString(
+                    margin + 40,
+                    y,
+                    f"- {u['person']}: {u['ownership_percentage']}%",
+                )
                 y -= 12
         else:
             c.drawString(margin + 40, y, "- Keine UBOs ≥ Threshold gefunden")
@@ -664,7 +665,7 @@ def build_pdf(documents, graph, ubo_analysis) -> io.BytesIO:
 
 
 # --------------------------------------------------------------------
-# Gesamtorchestrierung: Dokumente -> Text -> Entities -> Graph -> UBO
+# Gesamtorchestrierung
 # --------------------------------------------------------------------
 
 
@@ -706,15 +707,10 @@ def process_documents(
     combined_text = "\n\n".join(texts)
 
     extracted = call_llm_for_extraction(combined_text)
-
     merged_entities = merge_entities(extracted)
-
     graph = build_graph(merged_entities)
-
     ubo_results = compute_ubo_paths(graph, threshold=threshold)
-
     conflicts = detect_conflicts(graph)
-
     mermaid_text = build_mermaid(graph)
 
     end = time.time()
@@ -749,10 +745,9 @@ async def upload_files(
     ocr_lang: str = "deu",
 ):
     """
-    Einfache Upload-Route:
-    - ein oder mehrere Dokumente hochladen (mehrere PDFs einfach ins Feld ziehen)
-    - threshold: Mindestbeteiligung für UBO in Prozent
-    - ocr_lang: OCR-Sprache für pytesseract
+    Haupt-Endpoint:
+    - ein oder mehrere Dokumente hochladen
+    - gibt die komplette Analyse als JSON zurück
     """
     if not files:
         raise HTTPException(status_code=400, detail="Keine Dateien übergeben.")
@@ -772,32 +767,10 @@ async def upload_files(
         raise
     except Exception:
         logger.exception("Fehler im /upload Endpoint.")
-        raise HTTPException(status_code=500, detail="Interner Fehler bei der Dokumentverarbeitung.")
-
-
-@app.post("/upload/graph")
-async def upload_and_get_graph(
-    files: List[UploadFile] = File(...),
-    threshold: float = 25.0,
-    ocr_lang: str = "deu",
-):
-    """
-    Liefert nur die Graph-Struktur (Nodes/Edges) plus UBO-Infos als JSON.
-    """
-    if not files:
-        raise HTTPException(status_code=400, detail="Keine Dateien übergeben.")
-    try:
-        result = process_documents(files, threshold=threshold, ocr_lang=ocr_lang)
-        return {
-            "graph": result["graph"],
-            "ubo_analysis": result["ubo_analysis"],
-            "conflicts": result["conflicts"],
-        }
-    except HTTPException:
-        raise
-    except Exception:
-        logger.exception("Fehler im /upload/graph Endpoint.")
-        raise HTTPException(status_code=500, detail="Interner Fehler bei der Graph-Erstellung.")
+        raise HTTPException(
+            status_code=500,
+            detail="Interner Fehler bei der Dokumentverarbeitung.",
+        )
 
 
 @app.post("/upload/report/pdf")
@@ -813,7 +786,11 @@ async def upload_and_get_pdf_report(
         raise HTTPException(status_code=400, detail="Keine Dateien übergeben.")
     try:
         result = process_documents(files, threshold=threshold, ocr_lang=ocr_lang)
-        pdf_buf = build_pdf(result["documents"], result["graph"], result["ubo_analysis"])
+        pdf_buf = build_pdf(
+            result["documents"],
+            result["graph"],
+            result["ubo_analysis"],
+        )
         return StreamingResponse(
             pdf_buf,
             media_type="application/pdf",
@@ -823,42 +800,10 @@ async def upload_and_get_pdf_report(
         raise
     except Exception:
         logger.exception("Fehler im /upload/report/pdf Endpoint.")
-        raise HTTPException(status_code=500, detail="Interner Fehler bei der PDF-Erstellung.")
-
-
-@app.post("/upload/analysis/json")
-async def upload_and_get_analysis_json(
-    files: List[UploadFile] = File(...),
-    threshold: float = 25.0,
-    ocr_lang: str = "deu",
-):
-    """
-    Liefert nur die Analyse als JSON-Datei (analysis.json).
-    """
-    if not files:
-        raise HTTPException(status_code=400, detail="Keine Dateien übergeben.")
-    try:
-        result = process_documents(files, threshold=threshold, ocr_lang=ocr_lang)
-        analysis_payload = {
-            "documents": result["documents"],
-            "entities": result["entities"],
-            "graph": result["graph"],
-            "ubo_analysis": result["ubo_analysis"],
-            "conflicts": result["conflicts"],
-        }
-        data = json.dumps(analysis_payload, indent=2, ensure_ascii=False).encode("utf-8")
-        buf = io.BytesIO(data)
-        buf.seek(0)
-        return StreamingResponse(
-            buf,
-            media_type="application/json",
-            headers={"Content-Disposition": 'attachment; filename="analysis.json"'},
+        raise HTTPException(
+            status_code=500,
+            detail="Interner Fehler bei der PDF-Erstellung.",
         )
-    except HTTPException:
-        raise
-    except Exception:
-        logger.exception("Fehler im /upload/analysis/json Endpoint.")
-        raise HTTPException(status_code=500, detail="Interner Fehler bei der JSON-Analyse.")
 
 
 @app.post("/upload/structure/mermaid")
@@ -887,4 +832,7 @@ async def upload_and_get_mermaid(
         raise
     except Exception:
         logger.exception("Fehler im /upload/structure/mermaid Endpoint.")
-        raise HTTPException(status_code=500, detail="Interner Fehler bei der Mermaid-Erstellung.")
+        raise HTTPException(
+            status_code=500,
+            detail="Interner Fehler bei der Mermaid-Erstellung.",
+        )
