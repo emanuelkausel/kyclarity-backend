@@ -10,7 +10,7 @@ import pytesseract
 from pdf2image import convert_from_bytes
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, HTMLResponse
 from pydantic import BaseModel, Field
 
 from openai import OpenAI
@@ -30,8 +30,7 @@ if not OPENAI_API_KEY:
 
 client = OpenAI(api_key=OPENAI_API_KEY)
 
-
-app = FastAPI(title="KYC/Organigramm-Backend", version="2.0")
+app = FastAPI(title="KYC/Organigramm-Backend", version="2.1")
 
 app.add_middleware(
     CORSMiddleware,
@@ -164,13 +163,38 @@ PERCENT_PATTERN = re.compile(r"\b(\d{1,3}(?:,\d{1,2})?)\s*%\b")
 
 def find_company_candidates(text: str) -> List[str]:
     matches = COMPANY_PATTERN.findall(text)
-    # Deduplicate & sort
     return sorted(set(m.strip() for m in matches if m.strip()))
 
 
 def find_percentages(text: str) -> List[str]:
     matches = PERCENT_PATTERN.findall(text)
     return sorted(set(m.strip() for m in matches if m.strip()))
+
+
+def detect_mode_auto(texts: List[str]) -> str:
+    """
+    Versucht automatisch zu entscheiden, ob ein Dokument ein Organigramm ist.
+    Heuristik:
+    - viele Gesellschaftsnamen (GmbH, AG, KG, S.à r.l., Privatstiftung etc.)
+    - und mehrere Prozentangaben.
+    """
+    raw_text = "\n".join(texts)
+    companies = find_company_candidates(raw_text)
+    percentages = find_percentages(raw_text)
+
+    num_companies = len(companies)
+    num_perc = len(percentages)
+
+    logger.info(
+        "Auto-Detection: %d Gesellschaftsnamen, %d Prozentangaben gefunden.",
+        num_companies,
+        num_perc,
+    )
+
+    # Schwellwerte können angepasst werden
+    if num_companies >= 5 and num_perc >= 3:
+        return "organigram"
+    return "generic"
 
 
 # -----------------------------------------------------------------------------
@@ -264,7 +288,6 @@ WICHTIG:
     try:
         parsed = json.loads(content)
     except json.JSONDecodeError:
-        # Versuch, JSON aus möglichem Markdown-Codeblock zu extrahieren
         match = re.search(r"\{.*\}", content, flags=re.DOTALL)
         if not match:
             raise
@@ -283,7 +306,6 @@ def analyze_organigram(texts: List[str]) -> GraphResult:
 
     llm_result = call_llm_for_organigram(raw_text, companies, percentages)
 
-    # Validierung über Pydantic
     graph = GraphResult(**llm_result)
     return graph
 
@@ -295,9 +317,9 @@ def analyze_organigram(texts: List[str]) -> GraphResult:
 @app.post("/process", response_model=ProcessResponse)
 async def process_documents(
     files: List[UploadFile] = File(..., description="Eine oder mehrere PDF-Dateien"),
-    mode: Literal["generic", "organigram"] = Form(
-        "generic",
-        description="Verarbeitungsmodus: 'generic' (nur Text) oder 'organigram' (nodes/edges-JSON)",
+    mode: Literal["generic", "organigram", "auto"] = Form(
+        "auto",
+        description="Verarbeitungsmodus: 'generic', 'organigram' oder 'auto' (automatische Erkennung)",
     ),
 ):
     """
@@ -305,6 +327,7 @@ async def process_documents(
     - Unterstützt mehrere Dateien (Drag & Drop).
     - mode='generic': gibt extrahierten Text zurück.
     - mode='organigram': baut zusätzlich ein Graph-JSON (nodes/edges) über das LLM.
+    - mode='auto': entscheidet pro Datei heuristisch zwischen 'generic' und 'organigram'.
     """
     if not files:
         raise HTTPException(status_code=400, detail="Es wurden keine Dateien hochgeladen.")
@@ -330,19 +353,29 @@ async def process_documents(
 
         extracted_text_joined = "\n\n---- PAGE SEP ----\n\n".join(texts)
 
+        # Effektiven Modus bestimmen
+        if mode == "auto":
+            effective_mode = detect_mode_auto(texts)
+            warnings.append(
+                f"Auto-Modus hat '{effective_mode}' gewählt "
+                f"(basierend auf Gesellschaftsnamen/Prozentangaben)."
+            )
+        else:
+            effective_mode = mode
+
         file_result = FileResult(
             filename=upload.filename,
-            mode=mode,
-            extracted_text=extracted_text_joined if mode == "generic" else None,
+            mode=effective_mode,
+            extracted_text=extracted_text_joined if effective_mode == "generic" else None,
             graph=None,
             warnings=warnings.copy(),
         )
 
-        if mode == "organigram":
+        if effective_mode == "organigram":
             try:
                 graph = analyze_organigram(texts)
                 file_result.graph = graph
-                # optional: Rohtext trotzdem mitsenden
+                # Rohtext trotzdem mitsenden
                 file_result.extracted_text = extracted_text_joined
             except Exception as e:
                 logger.exception("Fehler bei der Organigramm-Analyse für '%s'.", upload.filename)
@@ -358,7 +391,149 @@ async def process_documents(
     )
 
 
-# Optional: einfacher Healthcheck
+@app.get("/", response_class=HTMLResponse)
+def index():
+    """
+    Einfaches Drag-and-Drop-Frontend.
+    - Mehrere PDFs per Drag & Drop hochladen
+    - Moduswahl: auto/generic/organigram
+    """
+    html = """
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="UTF-8" />
+  <title>PDF Organigramm-Parser</title>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 40px; }
+    #dropzone {
+      border: 2px dashed #999;
+      border-radius: 8px;
+      padding: 40px;
+      text-align: center;
+      color: #666;
+      margin-bottom: 20px;
+    }
+    #dropzone.dragover {
+      border-color: #333;
+      color: #333;
+      background: #f5f5f5;
+    }
+    #files-list { margin: 10px 0; font-size: 14px; }
+    pre {
+      background: #f7f7f7;
+      padding: 12px;
+      border-radius: 6px;
+      max-height: 400px;
+      overflow: auto;
+      font-size: 12px;
+    }
+  </style>
+</head>
+<body>
+  <h1>PDF Organigramm-Parser</h1>
+  <p>Lade eine oder mehrere PDF-Dateien hoch. Standardmodus ist <strong>auto</strong> (automatische Erkennung).</p>
+
+  <label for="mode">Modus:</label>
+  <select id="mode">
+    <option value="auto" selected>auto (empfohlen)</option>
+    <option value="organigram">organigram (Graph-Erkennung erzwingen)</option>
+    <option value="generic">generic (nur Text-OCR)</option>
+  </select>
+
+  <div id="dropzone">
+    Dateien hierher ziehen oder klicken, um auszuwählen.
+    <br /><br />
+    <input type="file" id="fileInput" multiple accept="application/pdf" style="display:none;" />
+    <button id="browseBtn" type="button">Dateien auswählen</button>
+    <div id="files-list"></div>
+  </div>
+
+  <button id="uploadBtn" type="button">Upload & Verarbeiten</button>
+
+  <h2>Antwort</h2>
+  <pre id="response"></pre>
+
+  <script>
+    const dropzone = document.getElementById('dropzone');
+    const fileInput = document.getElementById('fileInput');
+    const browseBtn = document.getElementById('browseBtn');
+    const uploadBtn = document.getElementById('uploadBtn');
+    const filesList = document.getElementById('files-list');
+    const responsePre = document.getElementById('response');
+    const modeSelect = document.getElementById('mode');
+
+    let currentFiles = [];
+
+    function refreshFileList() {
+      if (!currentFiles.length) {
+        filesList.textContent = 'Keine Dateien ausgewählt.';
+        return;
+      }
+      filesList.textContent = currentFiles.map(f => f.name).join(', ');
+    }
+
+    browseBtn.addEventListener('click', () => fileInput.click());
+
+    fileInput.addEventListener('change', (e) => {
+      currentFiles = Array.from(e.target.files || []);
+      refreshFileList();
+    });
+
+    dropzone.addEventListener('dragover', (e) => {
+      e.preventDefault();
+      dropzone.classList.add('dragover');
+    });
+
+    dropzone.addEventListener('dragleave', (e) => {
+      e.preventDefault();
+      dropzone.classList.remove('dragover');
+    });
+
+    dropzone.addEventListener('drop', (e) => {
+      e.preventDefault();
+      dropzone.classList.remove('dragover');
+      const dtFiles = e.dataTransfer.files;
+      if (dtFiles && dtFiles.length) {
+        currentFiles = Array.from(dtFiles);
+        refreshFileList();
+      }
+    });
+
+    uploadBtn.addEventListener('click', async () => {
+      if (!currentFiles.length) {
+        alert('Bitte zuerst PDF-Dateien auswählen.');
+        return;
+      }
+
+      const formData = new FormData();
+      currentFiles.forEach(f => formData.append('files', f));
+      formData.append('mode', modeSelect.value);
+
+      responsePre.textContent = 'Lade hoch und verarbeite...';
+
+      try {
+        const res = await fetch('/process', {
+          method: 'POST',
+          body: formData
+        });
+
+        const data = await res.json();
+        responsePre.textContent = JSON.stringify(data, null, 2);
+      } catch (err) {
+        console.error(err);
+        responsePre.textContent = 'Fehler: ' + err;
+      }
+    });
+
+    refreshFileList();
+  </script>
+</body>
+</html>
+    """
+    return HTMLResponse(content=html)
+
+
 @app.get("/health")
 def health():
     return {"status": "ok"}
