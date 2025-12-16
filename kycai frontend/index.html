@@ -1,768 +1,146 @@
-<!DOCTYPE html PUBLIC "-//W3C//DTD HTML 4.01//EN" "http://www.w3.org/TR/html4/strict.dtd">
+<!DOCTYPE html>
 <html>
 <head>
-  <meta http-equiv="Content-Type" content="text/html; charset=utf-8">
-  <meta http-equiv="Content-Style-Type" content="text/css">
-  <title></title>
-  <meta name="Generator" content="Cocoa HTML Writer">
-  <meta name="CocoaVersion" content="2685.2">
-  <style type="text/css">
-    p.p1 {margin: 0.0px 0.0px 0.0px 0.0px; font: 12.0px Helvetica}
-    p.p2 {margin: 0.0px 0.0px 0.0px 0.0px; font: 12.0px Helvetica; min-height: 14.0px}
+  <meta charset="UTF-8">
+  <title>KYC Extractor</title>
+  <style>
+    body {
+      font-family: Arial, sans-serif;
+      margin: 40px;
+      background: #fafafa;
+    }
+
+    #dropzone {
+      width: 100%;
+      padding: 40px;
+      border: 3px dashed #555;
+      border-radius: 10px;
+      text-align: center;
+      color: #444;
+      cursor: pointer;
+      transition: 0.2s;
+      background: white;
+    }
+
+    #dropzone.dragover {
+      border-color: #000;
+      color: #000;
+      background: #eaeaea;
+    }
+
+    #output {
+      white-space: pre-wrap;
+      margin-top: 20px;
+      font-family: monospace;
+      background: #fff;
+      padding: 20px;
+      border-radius: 8px;
+      border: 1px solid #ddd;
+      min-height: 150px;
+    }
+
+    #downloadBtn {
+      margin-top: 20px;
+      padding: 12px 20px;
+      font-size: 16px;
+      border: none;
+      border-radius: 6px;
+      background: #007bff;
+      color: white;
+      cursor: pointer;
+      display: none;
+    }
+
+    #downloadBtn:hover {
+      background: #0056b3;
+    }
   </style>
 </head>
 <body>
-<p class="p1">&lt;!DOCTYPE html&gt;</p>
-<p class="p1">&lt;html lang="de"&gt;</p>
-<p class="p1">&lt;head&gt;</p>
-<p class="p1"><span class="Apple-converted-space">  </span>&lt;meta charset="UTF-8" /&gt;</p>
-<p class="p1"><span class="Apple-converted-space">  </span>&lt;title&gt;KYCAI Dokumenten-Analyse&lt;/title&gt;</p>
-<p class="p1"><span class="Apple-converted-space">  </span>&lt;meta name="viewport" content="width=device-width, initial-scale=1" /&gt;</p>
-<p class="p1"><span class="Apple-converted-space">  </span>&lt;style&gt;</p>
-<p class="p1"><span class="Apple-converted-space">    </span>:root {</p>
-<p class="p1"><span class="Apple-converted-space">      </span>--bg: #f5f5f7;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>--card-bg: #ffffff;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>--accent: #0071e3;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>--accent-soft: #e5f1ff;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>--text-main: #1d1d1f;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>--text-muted: #6e6e73;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>--border: #d2d2d7;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>--shadow-soft: 0 18px 40px rgba(0, 0, 0, 0.06);</p>
-<p class="p1"><span class="Apple-converted-space">      </span>--radius-xl: 24px;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>--radius-lg: 18px;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>--radius-md: 12px;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>--transition-fast: 0.18s ease-out;</p>
-<p class="p1"><span class="Apple-converted-space">    </span>}</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">    </span>* {</p>
-<p class="p1"><span class="Apple-converted-space">      </span>box-sizing: border-box;</p>
-<p class="p1"><span class="Apple-converted-space">    </span>}</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">    </span>body {</p>
-<p class="p1"><span class="Apple-converted-space">      </span>margin: 0;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>background: radial-gradient(circle at top, #ffffff 0, #f5f5f7 50%, #e5e5ea 100%);</p>
-<p class="p1"><span class="Apple-converted-space">      </span>color: var(--text-main);</p>
-<p class="p1"><span class="Apple-converted-space">      </span>-webkit-font-smoothing: antialiased;</p>
-<p class="p1"><span class="Apple-converted-space">    </span>}</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">    </span>.app {</p>
-<p class="p1"><span class="Apple-converted-space">      </span>min-height: 100vh;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>display: flex;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>flex-direction: column;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>align-items: center;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>padding: 32px 16px 40px;</p>
-<p class="p1"><span class="Apple-converted-space">    </span>}</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">    </span>.shell {</p>
-<p class="p1"><span class="Apple-converted-space">      </span>width: 100%;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>max-width: 1100px;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>background: linear-gradient(135deg, #ffffff 0, #fafafa 50%, #f5f5f7 100%);</p>
-<p class="p1"><span class="Apple-converted-space">      </span>border-radius: 40px;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>box-shadow: var(--shadow-soft);</p>
-<p class="p1"><span class="Apple-converted-space">      </span>padding: 28px 28px 32px;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>border: 1px solid rgba(255, 255, 255, 0.7);</p>
-<p class="p1"><span class="Apple-converted-space">      </span>backdrop-filter: blur(18px);</p>
-<p class="p1"><span class="Apple-converted-space">    </span>}</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">    </span>@media (min-width: 900px) {</p>
-<p class="p1"><span class="Apple-converted-space">      </span>.shell {</p>
-<p class="p1"><span class="Apple-converted-space">        </span>padding: 32px 40px 40px;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>}</p>
-<p class="p1"><span class="Apple-converted-space">    </span>}</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">    </span>header {</p>
-<p class="p1"><span class="Apple-converted-space">      </span>display: flex;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>justify-content: space-between;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>align-items: center;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>gap: 16px;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>padding-bottom: 20px;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>border-bottom: 1px solid rgba(210, 210, 215, 0.6);</p>
-<p class="p1"><span class="Apple-converted-space">      </span>margin-bottom: 24px;</p>
-<p class="p1"><span class="Apple-converted-space">    </span>}</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">    </span>.brand {</p>
-<p class="p1"><span class="Apple-converted-space">      </span>display: flex;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>flex-direction: column;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>gap: 4px;</p>
-<p class="p1"><span class="Apple-converted-space">    </span>}</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">    </span>.brand-title {</p>
-<p class="p1"><span class="Apple-converted-space">      </span>font-size: 22px;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>font-weight: 600;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>letter-spacing: -0.03em;</p>
-<p class="p1"><span class="Apple-converted-space">    </span>}</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">    </span>.brand-subtitle {</p>
-<p class="p1"><span class="Apple-converted-space">      </span>font-size: 13px;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>color: var(--text-muted);</p>
-<p class="p1"><span class="Apple-converted-space">    </span>}</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">    </span>.badge {</p>
-<p class="p1"><span class="Apple-converted-space">      </span>padding: 4px 9px;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>font-size: 11px;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>border-radius: 999px;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>border: 1px solid rgba(210, 210, 215, 0.8);</p>
-<p class="p1"><span class="Apple-converted-space">      </span>color: var(--text-muted);</p>
-<p class="p1"><span class="Apple-converted-space">      </span>backdrop-filter: blur(10px);</p>
-<p class="p1"><span class="Apple-converted-space">      </span>background: rgba(255, 255, 255, 0.8);</p>
-<p class="p1"><span class="Apple-converted-space">    </span>}</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">    </span>main {</p>
-<p class="p1"><span class="Apple-converted-space">      </span>display: grid;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>grid-template-columns: 1.1fr 0.9fr;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>gap: 24px;</p>
-<p class="p1"><span class="Apple-converted-space">    </span>}</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">    </span>@media (max-width: 800px) {</p>
-<p class="p1"><span class="Apple-converted-space">      </span>main {</p>
-<p class="p1"><span class="Apple-converted-space">        </span>grid-template-columns: 1fr;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>}</p>
-<p class="p1"><span class="Apple-converted-space">    </span>}</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">    </span>.card {</p>
-<p class="p1"><span class="Apple-converted-space">      </span>background: var(--card-bg);</p>
-<p class="p1"><span class="Apple-converted-space">      </span>border-radius: var(--radius-xl);</p>
-<p class="p1"><span class="Apple-converted-space">      </span>padding: 20px 18px;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>border: 1px solid rgba(210, 210, 215, 0.7);</p>
-<p class="p1"><span class="Apple-converted-space">      </span>box-shadow: 0 14px 30px rgba(0, 0, 0, 0.03);</p>
-<p class="p1"><span class="Apple-converted-space">    </span>}</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">    </span>.card-header {</p>
-<p class="p1"><span class="Apple-converted-space">      </span>display: flex;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>justify-content: space-between;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>align-items: center;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>margin-bottom: 16px;</p>
-<p class="p1"><span class="Apple-converted-space">    </span>}</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">    </span>.card-title {</p>
-<p class="p1"><span class="Apple-converted-space">      </span>font-size: 16px;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>font-weight: 600;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>letter-spacing: -0.02em;</p>
-<p class="p1"><span class="Apple-converted-space">    </span>}</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">    </span>.card-subtitle {</p>
-<p class="p1"><span class="Apple-converted-space">      </span>font-size: 12px;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>color: var(--text-muted);</p>
-<p class="p1"><span class="Apple-converted-space">    </span>}</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">    </span>/* Upload Area */</p>
-<p class="p1"><span class="Apple-converted-space">    </span>.upload-area {</p>
-<p class="p1"><span class="Apple-converted-space">      </span>border-radius: var(--radius-lg);</p>
-<p class="p1"><span class="Apple-converted-space">      </span>border: 1px dashed rgba(153, 153, 160, 0.7);</p>
-<p class="p1"><span class="Apple-converted-space">      </span>background: linear-gradient(135deg, #fafafa 0, #f5f5f7 100%);</p>
-<p class="p1"><span class="Apple-converted-space">      </span>padding: 22px 16px;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>text-align: center;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>transition: border-color var(--transition-fast), background var(--transition-fast), transform 0.12s ease-out;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>cursor: pointer;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>position: relative;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>overflow: hidden;</p>
-<p class="p1"><span class="Apple-converted-space">    </span>}</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">    </span>.upload-area:hover {</p>
-<p class="p1"><span class="Apple-converted-space">      </span>border-color: var(--accent);</p>
-<p class="p1"><span class="Apple-converted-space">      </span>background: linear-gradient(135deg, #fdfdff 0, #f5f9ff 100%);</p>
-<p class="p1"><span class="Apple-converted-space">      </span>transform: translateY(-1px);</p>
-<p class="p1"><span class="Apple-converted-space">    </span>}</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">    </span>.upload-area.dragover {</p>
-<p class="p1"><span class="Apple-converted-space">      </span>border-color: var(--accent);</p>
-<p class="p1"><span class="Apple-converted-space">      </span>background: linear-gradient(135deg, #e5f1ff 0, #f5f9ff 100%);</p>
-<p class="p1"><span class="Apple-converted-space">      </span>box-shadow: 0 0 0 1px rgba(0, 113, 227, 0.2);</p>
-<p class="p1"><span class="Apple-converted-space">    </span>}</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">    </span>.upload-icon {</p>
-<p class="p1"><span class="Apple-converted-space">      </span>font-size: 32px;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>margin-bottom: 8px;</p>
-<p class="p1"><span class="Apple-converted-space">    </span>}</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">    </span>.upload-title {</p>
-<p class="p1"><span class="Apple-converted-space">      </span>font-size: 14px;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>font-weight: 500;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>margin-bottom: 4px;</p>
-<p class="p1"><span class="Apple-converted-space">    </span>}</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">    </span>.upload-subtitle {</p>
-<p class="p1"><span class="Apple-converted-space">      </span>font-size: 12px;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>color: var(--text-muted);</p>
-<p class="p1"><span class="Apple-converted-space">      </span>margin-bottom: 12px;</p>
-<p class="p1"><span class="Apple-converted-space">    </span>}</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">    </span>.upload-hint {</p>
-<p class="p1"><span class="Apple-converted-space">      </span>font-size: 11px;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>color: var(--text-muted);</p>
-<p class="p1"><span class="Apple-converted-space">    </span>}</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">    </span>.file-input {</p>
-<p class="p1"><span class="Apple-converted-space">      </span>display: none;</p>
-<p class="p1"><span class="Apple-converted-space">    </span>}</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">    </span>.pill-button {</p>
-<p class="p1"><span class="Apple-converted-space">      </span>display: inline-flex;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>align-items: center;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>justify-content: center;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>gap: 6px;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>padding: 7px 14px;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>border-radius: 999px;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>border: 1px solid var(--accent);</p>
-<p class="p1"><span class="Apple-converted-space">      </span>background: var(--accent);</p>
-<p class="p1"><span class="Apple-converted-space">      </span>color: #ffffff;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>font-size: 12px;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>font-weight: 500;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>letter-spacing: -0.01em;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>cursor: pointer;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>transition: background var(--transition-fast), transform 0.1s ease-out, box-shadow 0.1s ease-out, border-color var(--transition-fast);</p>
-<p class="p1"><span class="Apple-converted-space">      </span>box-shadow: 0 9px 18px rgba(0, 113, 227, 0.35);</p>
-<p class="p1"><span class="Apple-converted-space">      </span>margin-bottom: 8px;</p>
-<p class="p1"><span class="Apple-converted-space">    </span>}</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">    </span>.pill-button.secondary {</p>
-<p class="p1"><span class="Apple-converted-space">      </span>background: transparent;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>border-color: rgba(153, 153, 160, 0.9);</p>
-<p class="p1"><span class="Apple-converted-space">      </span>color: var(--text-main);</p>
-<p class="p1"><span class="Apple-converted-space">      </span>box-shadow: none;</p>
-<p class="p1"><span class="Apple-converted-space">    </span>}</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">    </span>.pill-button:disabled {</p>
-<p class="p1"><span class="Apple-converted-space">      </span>opacity: 0.6;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>cursor: default;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>box-shadow: none;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>transform: translateY(0);</p>
-<p class="p1"><span class="Apple-converted-space">    </span>}</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">    </span>.pill-button:not(:disabled):hover {</p>
-<p class="p1"><span class="Apple-converted-space">      </span>background: #0077ed;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>box-shadow: 0 12px 24px rgba(0, 113, 227, 0.4);</p>
-<p class="p1"><span class="Apple-converted-space">      </span>transform: translateY(-0.5px);</p>
-<p class="p1"><span class="Apple-converted-space">    </span>}</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">    </span>.pill-button.secondary:hover {</p>
-<p class="p1"><span class="Apple-converted-space">      </span>background: #f5f5f7;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>box-shadow: 0 6px 12px rgba(0, 0, 0, 0.04);</p>
-<p class="p1"><span class="Apple-converted-space">    </span>}</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">    </span>.pill-button-icon {</p>
-<p class="p1"><span class="Apple-converted-space">      </span>font-size: 14px;</p>
-<p class="p1"><span class="Apple-converted-space">    </span>}</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">    </span>/* File list */</p>
-<p class="p1"><span class="Apple-converted-space">    </span>.file-list {</p>
-<p class="p1"><span class="Apple-converted-space">      </span>margin-top: 12px;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>border-radius: var(--radius-md);</p>
-<p class="p1"><span class="Apple-converted-space">      </span>background: #f7f7f9;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>padding: 8px 10px;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>max-height: 150px;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>overflow: auto;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>border: 1px solid rgba(210, 210, 215, 0.8);</p>
-<p class="p1"><span class="Apple-converted-space">    </span>}</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">    </span>.file-list-empty {</p>
-<p class="p1"><span class="Apple-converted-space">      </span>font-size: 12px;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>color: var(--text-muted);</p>
-<p class="p1"><span class="Apple-converted-space">      </span>text-align: left;</p>
-<p class="p1"><span class="Apple-converted-space">    </span>}</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">    </span>.file-item {</p>
-<p class="p1"><span class="Apple-converted-space">      </span>display: flex;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>align-items: center;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>justify-content: space-between;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>gap: 8px;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>padding: 6px 4px;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>border-bottom: 1px solid rgba(210, 210, 215, 0.5);</p>
-<p class="p1"><span class="Apple-converted-space">      </span>font-size: 12px;</p>
-<p class="p1"><span class="Apple-converted-space">    </span>}</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">    </span>.file-item:last-child {</p>
-<p class="p1"><span class="Apple-converted-space">      </span>border-bottom: none;</p>
-<p class="p1"><span class="Apple-converted-space">    </span>}</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">    </span>.file-name {</p>
-<p class="p1"><span class="Apple-converted-space">      </span>display: flex;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>align-items: center;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>gap: 6px;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>overflow: hidden;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>text-overflow: ellipsis;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>white-space: nowrap;</p>
-<p class="p1"><span class="Apple-converted-space">    </span>}</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">    </span>.file-dot {</p>
-<p class="p1"><span class="Apple-converted-space">      </span>width: 6px;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>height: 6px;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>border-radius: 999px;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>background: var(--accent);</p>
-<p class="p1"><span class="Apple-converted-space">      </span>flex-shrink: 0;</p>
-<p class="p1"><span class="Apple-converted-space">    </span>}</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">    </span>.file-meta {</p>
-<p class="p1"><span class="Apple-converted-space">      </span>font-size: 11px;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>color: var(--text-muted);</p>
-<p class="p1"><span class="Apple-converted-space">      </span>flex-shrink: 0;</p>
-<p class="p1"><span class="Apple-converted-space">    </span>}</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">    </span>/* Actions / status */</p>
-<p class="p1"><span class="Apple-converted-space">    </span>.actions-row {</p>
-<p class="p1"><span class="Apple-converted-space">      </span>display: flex;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>justify-content: space-between;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>align-items: center;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>margin-top: 14px;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>gap: 8px;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>flex-wrap: wrap;</p>
-<p class="p1"><span class="Apple-converted-space">    </span>}</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">    </span>.status-text {</p>
-<p class="p1"><span class="Apple-converted-space">      </span>font-size: 12px;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>color: var(--text-muted);</p>
-<p class="p1"><span class="Apple-converted-space">      </span>display: flex;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>align-items: center;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>gap: 6px;</p>
-<p class="p1"><span class="Apple-converted-space">    </span>}</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">    </span>.status-dot {</p>
-<p class="p1"><span class="Apple-converted-space">      </span>width: 8px;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>height: 8px;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>border-radius: 999px;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>background: #34c759;</p>
-<p class="p1"><span class="Apple-converted-space">    </span>}</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">    </span>.status-dot.busy {</p>
-<p class="p1"><span class="Apple-converted-space">      </span>background: #ffcc00;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>animation: pulse 1.2s infinite;</p>
-<p class="p1"><span class="Apple-converted-space">    </span>}</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">    </span>.status-dot.error {</p>
-<p class="p1"><span class="Apple-converted-space">      </span>background: #ff3b30;</p>
-<p class="p1"><span class="Apple-converted-space">    </span>}</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">    </span>@keyframes pulse {</p>
-<p class="p1"><span class="Apple-converted-space">      </span>0% {</p>
-<p class="p1"><span class="Apple-converted-space">        </span>transform: scale(1);</p>
-<p class="p1"><span class="Apple-converted-space">        </span>opacity: 1;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>}</p>
-<p class="p1"><span class="Apple-converted-space">      </span>50% {</p>
-<p class="p1"><span class="Apple-converted-space">        </span>transform: scale(1.25);</p>
-<p class="p1"><span class="Apple-converted-space">        </span>opacity: 0.6;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>}</p>
-<p class="p1"><span class="Apple-converted-space">      </span>100% {</p>
-<p class="p1"><span class="Apple-converted-space">        </span>transform: scale(1);</p>
-<p class="p1"><span class="Apple-converted-space">        </span>opacity: 1;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>}</p>
-<p class="p1"><span class="Apple-converted-space">    </span>}</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">    </span>/* Results card */</p>
-<p class="p1"><span class="Apple-converted-space">    </span>.result-section {</p>
-<p class="p1"><span class="Apple-converted-space">      </span>display: flex;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>flex-direction: column;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>gap: 12px;</p>
-<p class="p1"><span class="Apple-converted-space">    </span>}</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">    </span>.result-badges {</p>
-<p class="p1"><span class="Apple-converted-space">      </span>display: flex;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>flex-wrap: wrap;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>gap: 6px;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>margin-bottom: 4px;</p>
-<p class="p1"><span class="Apple-converted-space">    </span>}</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">    </span>.result-badge {</p>
-<p class="p1"><span class="Apple-converted-space">      </span>font-size: 11px;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>padding: 3px 9px;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>border-radius: 999px;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>background: var(--accent-soft);</p>
-<p class="p1"><span class="Apple-converted-space">      </span>color: var(--accent);</p>
-<p class="p1"><span class="Apple-converted-space">      </span>border: 1px solid rgba(0, 113, 227, 0.25);</p>
-<p class="p1"><span class="Apple-converted-space">    </span>}</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">    </span>.result-placeholder {</p>
-<p class="p1"><span class="Apple-converted-space">      </span>font-size: 12px;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>color: var(--text-muted);</p>
-<p class="p1"><span class="Apple-converted-space">      </span>padding: 10px;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>border-radius: var(--radius-md);</p>
-<p class="p1"><span class="Apple-converted-space">      </span>background: #f7f7f9;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>border: 1px dashed rgba(210, 210, 215, 0.9);</p>
-<p class="p1"><span class="Apple-converted-space">    </span>}</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">    </span>.download-buttons {</p>
-<p class="p1"><span class="Apple-converted-space">      </span>display: flex;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>flex-wrap: wrap;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>gap: 8px;</p>
-<p class="p1"><span class="Apple-converted-space">    </span>}</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">    </span>.meta-row {</p>
-<p class="p1"><span class="Apple-converted-space">      </span>display: flex;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>flex-direction: column;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>gap: 4px;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>margin-top: 4px;</p>
-<p class="p1"><span class="Apple-converted-space">    </span>}</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">    </span>.meta-label {</p>
-<p class="p1"><span class="Apple-converted-space">      </span>font-size: 11px;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>color: var(--text-muted);</p>
-<p class="p1"><span class="Apple-converted-space">    </span>}</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">    </span>.meta-value {</p>
-<p class="p1"><span class="Apple-converted-space">      </span>font-size: 12px;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>font-weight: 500;</p>
-<p class="p1"><span class="Apple-converted-space">    </span>}</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">    </span>.small {</p>
-<p class="p1"><span class="Apple-converted-space">      </span>font-size: 11px;</p>
-<p class="p1"><span class="Apple-converted-space">    </span>}</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">    </span>.code-chip {</p>
-<p class="p1"><span class="Apple-converted-space">      </span>font-family: "SF Mono", ui-monospace, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>font-size: 11px;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>padding: 2px 6px;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>border-radius: 999px;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>background: #f2f2f7;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>border: 1px solid rgba(210, 210, 215, 0.9);</p>
-<p class="p1"><span class="Apple-converted-space">      </span>color: #3a3a3c;</p>
-<p class="p1"><span class="Apple-converted-space">    </span>}</p>
-<p class="p1"><span class="Apple-converted-space">  </span>&lt;/style&gt;</p>
-<p class="p1">&lt;/head&gt;</p>
-<p class="p1">&lt;body&gt;</p>
-<p class="p1"><span class="Apple-converted-space">  </span>&lt;div class="app"&gt;</p>
-<p class="p1"><span class="Apple-converted-space">    </span>&lt;div class="shell"&gt;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>&lt;header&gt;</p>
-<p class="p1"><span class="Apple-converted-space">        </span>&lt;div class="brand"&gt;</p>
-<p class="p1"><span class="Apple-converted-space">          </span>&lt;div class="brand-title"&gt;KYCAI Dokumenten-Analyse&lt;/div&gt;</p>
-<p class="p1"><span class="Apple-converted-space">          </span>&lt;div class="brand-subtitle"&gt;Dokumente einmal hochladen, Analysen als JSON &amp;amp; PDF herunterladen.&lt;/div&gt;</p>
-<p class="p1"><span class="Apple-converted-space">        </span>&lt;/div&gt;</p>
-<p class="p1"><span class="Apple-converted-space">        </span>&lt;div class="badge"&gt;MVP · Internal&lt;/div&gt;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>&lt;/header&gt;</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">      </span>&lt;main&gt;</p>
-<p class="p1"><span class="Apple-converted-space">        </span>&lt;!-- LEFT: Upload --&gt;</p>
-<p class="p1"><span class="Apple-converted-space">        </span>&lt;section class="card"&gt;</p>
-<p class="p1"><span class="Apple-converted-space">          </span>&lt;div class="card-header"&gt;</p>
-<p class="p1"><span class="Apple-converted-space">            </span>&lt;div&gt;</p>
-<p class="p1"><span class="Apple-converted-space">              </span>&lt;div class="card-title"&gt;Input&lt;/div&gt;</p>
-<p class="p1"><span class="Apple-converted-space">              </span>&lt;div class="card-subtitle"&gt;Per Drag &amp;amp; Drop oder Dateiauswahl.&lt;/div&gt;</p>
-<p class="p1"><span class="Apple-converted-space">            </span>&lt;/div&gt;</p>
-<p class="p1"><span class="Apple-converted-space">          </span>&lt;/div&gt;</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">          </span>&lt;label id="dropzone" class="upload-area"&gt;</p>
-<p class="p1"><span class="Apple-converted-space">            </span>&lt;input</p>
-<p class="p1"><span class="Apple-converted-space">              </span>id="file-input"</p>
-<p class="p1"><span class="Apple-converted-space">              </span>class="file-input"</p>
-<p class="p1"><span class="Apple-converted-space">              </span>type="file"</p>
-<p class="p1"><span class="Apple-converted-space">              </span>multiple</p>
-<p class="p1"><span class="Apple-converted-space">              </span>accept=".pdf,.png,.jpg,.jpeg,.tiff,.tif,.bmp,.gif"</p>
-<p class="p1"><span class="Apple-converted-space">            </span>/&gt;</p>
-<p class="p1"><span class="Apple-converted-space">            </span>&lt;div class="upload-icon"&gt;⬆️&lt;/div&gt;</p>
-<p class="p1"><span class="Apple-converted-space">            </span>&lt;div class="upload-title"&gt;Dateien hier ablegen&lt;/div&gt;</p>
-<p class="p1"><span class="Apple-converted-space">            </span>&lt;div class="upload-subtitle"&gt;oder klicken, um Dokumente auszuwählen&lt;/div&gt;</p>
-<p class="p1"><span class="Apple-converted-space">            </span>&lt;button type="button" class="pill-button" id="select-files-btn"&gt;</p>
-<p class="p1"><span class="Apple-converted-space">              </span>&lt;span class="pill-button-icon"&gt;＋&lt;/span&gt;</p>
-<p class="p1"><span class="Apple-converted-space">              </span>&lt;span&gt;Dateien auswählen&lt;/span&gt;</p>
-<p class="p1"><span class="Apple-converted-space">            </span>&lt;/button&gt;</p>
-<p class="p1"><span class="Apple-converted-space">            </span>&lt;div class="upload-hint"&gt;</p>
-<p class="p1"><span class="Apple-converted-space">              </span>Unterstützt: PDF &amp;amp; Bilder · Mehrere Dateien gleichzeitig möglich</p>
-<p class="p1"><span class="Apple-converted-space">            </span>&lt;/div&gt;</p>
-<p class="p1"><span class="Apple-converted-space">          </span>&lt;/label&gt;</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">          </span>&lt;div id="file-list" class="file-list"&gt;</p>
-<p class="p1"><span class="Apple-converted-space">            </span>&lt;div class="file-list-empty"&gt;Noch keine Dateien hinzugefügt.&lt;/div&gt;</p>
-<p class="p1"><span class="Apple-converted-space">          </span>&lt;/div&gt;</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">          </span>&lt;div class="actions-row"&gt;</p>
-<p class="p1"><span class="Apple-converted-space">            </span>&lt;button type="button" class="pill-button secondary" id="clear-files-btn"&gt;</p>
-<p class="p1"><span class="Apple-converted-space">              </span>&lt;span class="pill-button-icon"&gt;✕&lt;/span&gt;</p>
-<p class="p1"><span class="Apple-converted-space">              </span>&lt;span&gt;Dateien zurücksetzen&lt;/span&gt;</p>
-<p class="p1"><span class="Apple-converted-space">            </span>&lt;/button&gt;</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">            </span>&lt;button type="button" class="pill-button" id="analyze-btn" disabled&gt;</p>
-<p class="p1"><span class="Apple-converted-space">              </span>&lt;span class="pill-button-icon"&gt;▶︎&lt;/span&gt;</p>
-<p class="p1"><span class="Apple-converted-space">              </span>&lt;span&gt;Analyse starten&lt;/span&gt;</p>
-<p class="p1"><span class="Apple-converted-space">            </span>&lt;/button&gt;</p>
-<p class="p1"><span class="Apple-converted-space">          </span>&lt;/div&gt;</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">          </span>&lt;div class="actions-row" style="margin-top: 8px;"&gt;</p>
-<p class="p1"><span class="Apple-converted-space">            </span>&lt;div class="status-text" id="status-text"&gt;</p>
-<p class="p1"><span class="Apple-converted-space">              </span>&lt;span class="status-dot"&gt;&lt;/span&gt;</p>
-<p class="p1"><span class="Apple-converted-space">              </span>&lt;span&gt;Bereit.&lt;/span&gt;</p>
-<p class="p1"><span class="Apple-converted-space">            </span>&lt;/div&gt;</p>
-<p class="p1"><span class="Apple-converted-space">            </span>&lt;div class="small"&gt;</p>
-<p class="p1"><span class="Apple-converted-space">              </span>&lt;span class="code-chip"&gt;POST /analyze&lt;/span&gt;</p>
-<p class="p1"><span class="Apple-converted-space">            </span>&lt;/div&gt;</p>
-<p class="p1"><span class="Apple-converted-space">          </span>&lt;/div&gt;</p>
-<p class="p1"><span class="Apple-converted-space">        </span>&lt;/section&gt;</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">        </span>&lt;!-- RIGHT: Results --&gt;</p>
-<p class="p1"><span class="Apple-converted-space">        </span>&lt;section class="card"&gt;</p>
-<p class="p1"><span class="Apple-converted-space">          </span>&lt;div class="card-header"&gt;</p>
-<p class="p1"><span class="Apple-converted-space">            </span>&lt;div&gt;</p>
-<p class="p1"><span class="Apple-converted-space">              </span>&lt;div class="card-title"&gt;Output&lt;/div&gt;</p>
-<p class="p1"><span class="Apple-converted-space">              </span>&lt;div class="card-subtitle"&gt;Downloads der Analyse-Dateien.&lt;/div&gt;</p>
-<p class="p1"><span class="Apple-converted-space">            </span>&lt;/div&gt;</p>
-<p class="p1"><span class="Apple-converted-space">          </span>&lt;/div&gt;</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">          </span>&lt;div class="result-section"&gt;</p>
-<p class="p1"><span class="Apple-converted-space">            </span>&lt;div class="result-badges"&gt;</p>
-<p class="p1"><span class="Apple-converted-space">              </span>&lt;span class="result-badge"&gt;Analyse-Ergebnis&lt;/span&gt;</p>
-<p class="p1"><span class="Apple-converted-space">              </span>&lt;span class="result-badge"&gt;JSON · PDF&lt;/span&gt;</p>
-<p class="p1"><span class="Apple-converted-space">            </span>&lt;/div&gt;</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">            </span>&lt;div id="result-placeholder" class="result-placeholder"&gt;</p>
-<p class="p1"><span class="Apple-converted-space">              </span>Noch keine Analyse durchgeführt. Lade Dokumente hoch und starte die Analyse,</p>
-<p class="p1"><span class="Apple-converted-space">              </span>um hier Download-Buttons für JSON und PDF zu erhalten.</p>
-<p class="p1"><span class="Apple-converted-space">            </span>&lt;/div&gt;</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">            </span>&lt;div id="download-section" style="display:none;"&gt;</p>
-<p class="p1"><span class="Apple-converted-space">              </span>&lt;div class="download-buttons"&gt;</p>
-<p class="p1"><span class="Apple-converted-space">                </span>&lt;button type="button" class="pill-button secondary" id="download-json-btn" disabled&gt;</p>
-<p class="p1"><span class="Apple-converted-space">                  </span>&lt;span class="pill-button-icon"&gt;⇩&lt;/span&gt;</p>
-<p class="p1"><span class="Apple-converted-space">                  </span>&lt;span&gt;JSON herunterladen&lt;/span&gt;</p>
-<p class="p1"><span class="Apple-converted-space">                </span>&lt;/button&gt;</p>
-<p class="p1"><span class="Apple-converted-space">                </span>&lt;button type="button" class="pill-button secondary" id="download-pdf-btn" disabled&gt;</p>
-<p class="p1"><span class="Apple-converted-space">                  </span>&lt;span class="pill-button-icon"&gt;⇩&lt;/span&gt;</p>
-<p class="p1"><span class="Apple-converted-space">                  </span>&lt;span&gt;PDF herunterladen&lt;/span&gt;</p>
-<p class="p1"><span class="Apple-converted-space">                </span>&lt;/button&gt;</p>
-<p class="p1"><span class="Apple-converted-space">              </span>&lt;/div&gt;</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">              </span>&lt;div class="meta-row"&gt;</p>
-<p class="p1"><span class="Apple-converted-space">                </span>&lt;div class="meta-label"&gt;Letzte Analyse&lt;/div&gt;</p>
-<p class="p1"><span class="Apple-converted-space">                </span>&lt;div class="meta-value" id="last-analysis-meta"&gt;Noch keine Analyse.&lt;/div&gt;</p>
-<p class="p1"><span class="Apple-converted-space">              </span>&lt;/div&gt;</p>
-<p class="p1"><span class="Apple-converted-space">            </span>&lt;/div&gt;</p>
-<p class="p1"><span class="Apple-converted-space">          </span>&lt;/div&gt;</p>
-<p class="p1"><span class="Apple-converted-space">        </span>&lt;/section&gt;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>&lt;/main&gt;</p>
-<p class="p1"><span class="Apple-converted-space">    </span>&lt;/div&gt;</p>
-<p class="p1"><span class="Apple-converted-space">  </span>&lt;/div&gt;</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">  </span>&lt;script&gt;</p>
-<p class="p1"><span class="Apple-converted-space">    </span>// === Konfiguration: Backend-Endpunkt anpassen ===</p>
-<p class="p1"><span class="Apple-converted-space">    </span>// Passe diese URL an dein echtes FastAPI-Backend an:</p>
-<p class="p1"><span class="Apple-converted-space">    </span>// Erwartete Antwort-Struktur (Beispiel):</p>
-<p class="p1"><span class="Apple-converted-space">    </span>//<span class="Apple-converted-space">  </span>{ "json_url": "/exports/result-123.json", "pdf_url": "/exports/result-123.pdf" }</p>
-<p class="p1"><span class="Apple-converted-space">    </span>const API_ANALYZE_URL = "/analyze"; // z.B. "/process" oder "/api/analyze"</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">    </span>const dropzone = document.getElementById("dropzone");</p>
-<p class="p1"><span class="Apple-converted-space">    </span>const fileInput = document.getElementById("file-input");</p>
-<p class="p1"><span class="Apple-converted-space">    </span>const fileListEl = document.getElementById("file-list");</p>
-<p class="p1"><span class="Apple-converted-space">    </span>const selectFilesBtn = document.getElementById("select-files-btn");</p>
-<p class="p1"><span class="Apple-converted-space">    </span>const clearFilesBtn = document.getElementById("clear-files-btn");</p>
-<p class="p1"><span class="Apple-converted-space">    </span>const analyzeBtn = document.getElementById("analyze-btn");</p>
-<p class="p1"><span class="Apple-converted-space">    </span>const statusTextEl = document.getElementById("status-text");</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">    </span>const resultPlaceholder = document.getElementById("result-placeholder");</p>
-<p class="p1"><span class="Apple-converted-space">    </span>const downloadSection = document.getElementById("download-section");</p>
-<p class="p1"><span class="Apple-converted-space">    </span>const downloadJsonBtn = document.getElementById("download-json-btn");</p>
-<p class="p1"><span class="Apple-converted-space">    </span>const downloadPdfBtn = document.getElementById("download-pdf-btn");</p>
-<p class="p1"><span class="Apple-converted-space">    </span>const lastAnalysisMeta = document.getElementById("last-analysis-meta");</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">    </span>let selectedFiles = [];</p>
-<p class="p1"><span class="Apple-converted-space">    </span>let latestJsonUrl = null;</p>
-<p class="p1"><span class="Apple-converted-space">    </span>let latestPdfUrl = null;</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">    </span>function updateStatus(text, state) {</p>
-<p class="p1"><span class="Apple-converted-space">      </span>statusTextEl.innerHTML = "";</p>
-<p class="p1"><span class="Apple-converted-space">      </span>const dot = document.createElement("span");</p>
-<p class="p1"><span class="Apple-converted-space">      </span>dot.classList.add("status-dot");</p>
-<p class="p1"><span class="Apple-converted-space">      </span>if (state === "busy") dot.classList.add("busy");</p>
-<p class="p1"><span class="Apple-converted-space">      </span>if (state === "error") dot.classList.add("error");</p>
-<p class="p1"><span class="Apple-converted-space">      </span>const span = document.createElement("span");</p>
-<p class="p1"><span class="Apple-converted-space">      </span>span.textContent = text;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>statusTextEl.appendChild(dot);</p>
-<p class="p1"><span class="Apple-converted-space">      </span>statusTextEl.appendChild(span);</p>
-<p class="p1"><span class="Apple-converted-space">    </span>}</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">    </span>function formatBytes(bytes) {</p>
-<p class="p1"><span class="Apple-converted-space">      </span>if (!bytes &amp;&amp; bytes !== 0) return "";</p>
-<p class="p1"><span class="Apple-converted-space">      </span>const units = ["B", "KB", "MB", "GB"];</p>
-<p class="p1"><span class="Apple-converted-space">      </span>let i = 0;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>let value = bytes;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>while (value &gt;= 1024 &amp;&amp; i &lt; units.length - 1) {</p>
-<p class="p1"><span class="Apple-converted-space">        </span>value /= 1024;</p>
-<p class="p1"><span class="Apple-converted-space">        </span>i++;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>}</p>
-<p class="p1"><span class="Apple-converted-space">      </span>return value.toFixed(1).replace(".0", "") + " " + units[i];</p>
-<p class="p1"><span class="Apple-converted-space">    </span>}</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">    </span>function renderFileList() {</p>
-<p class="p1"><span class="Apple-converted-space">      </span>fileListEl.innerHTML = "";</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">      </span>if (!selectedFiles.length) {</p>
-<p class="p1"><span class="Apple-converted-space">        </span>const empty = document.createElement("div");</p>
-<p class="p1"><span class="Apple-converted-space">        </span>empty.className = "file-list-empty";</p>
-<p class="p1"><span class="Apple-converted-space">        </span>empty.textContent = "Noch keine Dateien hinzugefügt.";</p>
-<p class="p1"><span class="Apple-converted-space">        </span>fileListEl.appendChild(empty);</p>
-<p class="p1"><span class="Apple-converted-space">        </span>analyzeBtn.disabled = true;</p>
-<p class="p1"><span class="Apple-converted-space">        </span>return;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>}</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">      </span>selectedFiles.forEach((file) =&gt; {</p>
-<p class="p1"><span class="Apple-converted-space">        </span>const row = document.createElement("div");</p>
-<p class="p1"><span class="Apple-converted-space">        </span>row.className = "file-item";</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">        </span>const name = document.createElement("div");</p>
-<p class="p1"><span class="Apple-converted-space">        </span>name.className = "file-name";</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">        </span>const dot = document.createElement("span");</p>
-<p class="p1"><span class="Apple-converted-space">        </span>dot.className = "file-dot";</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">        </span>const label = document.createElement("span");</p>
-<p class="p1"><span class="Apple-converted-space">        </span>label.textContent = file.name;</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">        </span>name.appendChild(dot);</p>
-<p class="p1"><span class="Apple-converted-space">        </span>name.appendChild(label);</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">        </span>const meta = document.createElement("div");</p>
-<p class="p1"><span class="Apple-converted-space">        </span>meta.className = "file-meta";</p>
-<p class="p1"><span class="Apple-converted-space">        </span>meta.textContent = formatBytes(file.size);</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">        </span>row.appendChild(name);</p>
-<p class="p1"><span class="Apple-converted-space">        </span>row.appendChild(meta);</p>
-<p class="p1"><span class="Apple-converted-space">        </span>fileListEl.appendChild(row);</p>
-<p class="p1"><span class="Apple-converted-space">      </span>});</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">      </span>analyzeBtn.disabled = false;</p>
-<p class="p1"><span class="Apple-converted-space">    </span>}</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">    </span>function addFiles(files) {</p>
-<p class="p1"><span class="Apple-converted-space">      </span>const newFiles = Array.from(files || []);</p>
-<p class="p1"><span class="Apple-converted-space">      </span>if (!newFiles.length) return;</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">      </span>// Optional: Duplikate filtern (nach Name &amp; Größe)</p>
-<p class="p1"><span class="Apple-converted-space">      </span>const existingKey = (f) =&gt; f.name + "::" + f.size;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>const existingSet = new Set(selectedFiles.map(existingKey));</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">      </span>newFiles.forEach((file) =&gt; {</p>
-<p class="p1"><span class="Apple-converted-space">        </span>const key = existingKey(file);</p>
-<p class="p1"><span class="Apple-converted-space">        </span>if (!existingSet.has(key)) {</p>
-<p class="p1"><span class="Apple-converted-space">          </span>selectedFiles.push(file);</p>
-<p class="p1"><span class="Apple-converted-space">        </span>}</p>
-<p class="p1"><span class="Apple-converted-space">      </span>});</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">      </span>renderFileList();</p>
-<p class="p1"><span class="Apple-converted-space">      </span>updateStatus("Bereit zur Analyse.", "idle");</p>
-<p class="p1"><span class="Apple-converted-space">    </span>}</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">    </span>function clearFiles() {</p>
-<p class="p1"><span class="Apple-converted-space">      </span>selectedFiles = [];</p>
-<p class="p1"><span class="Apple-converted-space">      </span>fileInput.value = "";</p>
-<p class="p1"><span class="Apple-converted-space">      </span>renderFileList();</p>
-<p class="p1"><span class="Apple-converted-space">      </span>updateStatus("Auswahl zurückgesetzt.", "idle");</p>
-<p class="p1"><span class="Apple-converted-space">    </span>}</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">    </span>// Drag &amp; Drop Events</p>
-<p class="p1"><span class="Apple-converted-space">    </span>dropzone.addEventListener("dragover", (e) =&gt; {</p>
-<p class="p1"><span class="Apple-converted-space">      </span>e.preventDefault();</p>
-<p class="p1"><span class="Apple-converted-space">      </span>dropzone.classList.add("dragover");</p>
-<p class="p1"><span class="Apple-converted-space">    </span>});</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">    </span>dropzone.addEventListener("dragleave", (e) =&gt; {</p>
-<p class="p1"><span class="Apple-converted-space">      </span>e.preventDefault();</p>
-<p class="p1"><span class="Apple-converted-space">      </span>dropzone.classList.remove("dragover");</p>
-<p class="p1"><span class="Apple-converted-space">    </span>});</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">    </span>dropzone.addEventListener("drop", (e) =&gt; {</p>
-<p class="p1"><span class="Apple-converted-space">      </span>e.preventDefault();</p>
-<p class="p1"><span class="Apple-converted-space">      </span>dropzone.classList.remove("dragover");</p>
-<p class="p1"><span class="Apple-converted-space">      </span>addFiles(e.dataTransfer.files);</p>
-<p class="p1"><span class="Apple-converted-space">    </span>});</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">    </span>// Klick auf den Bereich oder Button öffnet den File-Picker</p>
-<p class="p1"><span class="Apple-converted-space">    </span>dropzone.addEventListener("click", () =&gt; fileInput.click());</p>
-<p class="p1"><span class="Apple-converted-space">    </span>selectFilesBtn.addEventListener("click", (e) =&gt; {</p>
-<p class="p1"><span class="Apple-converted-space">      </span>e.stopPropagation();</p>
-<p class="p1"><span class="Apple-converted-space">      </span>fileInput.click();</p>
-<p class="p1"><span class="Apple-converted-space">    </span>});</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">    </span>// File-Picker change</p>
-<p class="p1"><span class="Apple-converted-space">    </span>fileInput.addEventListener("change", (e) =&gt; {</p>
-<p class="p1"><span class="Apple-converted-space">      </span>addFiles(e.target.files);</p>
-<p class="p1"><span class="Apple-converted-space">    </span>});</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">    </span>// Reset-Button</p>
-<p class="p1"><span class="Apple-converted-space">    </span>clearFilesBtn.addEventListener("click", () =&gt; {</p>
-<p class="p1"><span class="Apple-converted-space">      </span>clearFiles();</p>
-<p class="p1"><span class="Apple-converted-space">      </span>latestJsonUrl = null;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>latestPdfUrl = null;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>downloadJsonBtn.disabled = true;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>downloadPdfBtn.disabled = true;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>downloadSection.style.display = "none";</p>
-<p class="p1"><span class="Apple-converted-space">      </span>resultPlaceholder.style.display = "block";</p>
-<p class="p1"><span class="Apple-converted-space">      </span>lastAnalysisMeta.textContent = "Noch keine Analyse.";</p>
-<p class="p1"><span class="Apple-converted-space">    </span>});</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">    </span>// Analyse-Button</p>
-<p class="p1"><span class="Apple-converted-space">    </span>analyzeBtn.addEventListener("click", async () =&gt; {</p>
-<p class="p1"><span class="Apple-converted-space">      </span>if (!selectedFiles.length) return;</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">      </span>const formData = new FormData();</p>
-<p class="p1"><span class="Apple-converted-space">      </span>// WICHTIG: Den Feldnamen hier an dein FastAPI-Backend anpassen:</p>
-<p class="p1"><span class="Apple-converted-space">      </span>// Beispiel FastAPI:</p>
-<p class="p1"><span class="Apple-converted-space">      </span>// <span class="Apple-converted-space">  </span>async def analyze(files: List[UploadFile] = File(...))</p>
-<p class="p1"><span class="Apple-converted-space">      </span>// dann: formData.append("files", file)</p>
-<p class="p1"><span class="Apple-converted-space">      </span>selectedFiles.forEach((file) =&gt; {</p>
-<p class="p1"><span class="Apple-converted-space">        </span>formData.append("files", file);</p>
-<p class="p1"><span class="Apple-converted-space">      </span>});</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">      </span>analyzeBtn.disabled = true;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>analyzeBtn.textContent = "Analysiere…";</p>
-<p class="p1"><span class="Apple-converted-space">      </span>updateStatus("Analysiere Dokumente…", "busy");</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">      </span>try {</p>
-<p class="p1"><span class="Apple-converted-space">        </span>const response = await fetch(API_ANALYZE_URL, {</p>
-<p class="p1"><span class="Apple-converted-space">          </span>method: "POST",</p>
-<p class="p1"><span class="Apple-converted-space">          </span>body: formData,</p>
-<p class="p1"><span class="Apple-converted-space">        </span>});</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">        </span>if (!response.ok) {</p>
-<p class="p1"><span class="Apple-converted-space">          </span>throw new Error("HTTP " + response.status);</p>
-<p class="p1"><span class="Apple-converted-space">        </span>}</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">        </span>const data = await response.json();</p>
-<p class="p1"><span class="Apple-converted-space">        </span>// Erwartet:</p>
-<p class="p1"><span class="Apple-converted-space">        </span>// data.json_url -&gt; URL zum JSON-Export</p>
-<p class="p1"><span class="Apple-converted-space">        </span>// data.pdf_url<span class="Apple-converted-space">  </span>-&gt; URL zum PDF-Export</p>
-<p class="p1"><span class="Apple-converted-space">        </span>latestJsonUrl = data.json_url || null;</p>
-<p class="p1"><span class="Apple-converted-space">        </span>latestPdfUrl = data.pdf_url || null;</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">        </span>if (latestJsonUrl || latestPdfUrl) {</p>
-<p class="p1"><span class="Apple-converted-space">          </span>resultPlaceholder.style.display = "none";</p>
-<p class="p1"><span class="Apple-converted-space">          </span>downloadSection.style.display = "block";</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">          </span>downloadJsonBtn.disabled = !latestJsonUrl;</p>
-<p class="p1"><span class="Apple-converted-space">          </span>downloadPdfBtn.disabled = !latestPdfUrl;</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">          </span>const now = new Date();</p>
-<p class="p1"><span class="Apple-converted-space">          </span>lastAnalysisMeta.textContent =</p>
-<p class="p1"><span class="Apple-converted-space">            </span>now.toLocaleDateString("de-AT") +</p>
-<p class="p1"><span class="Apple-converted-space">            </span>" · " +</p>
-<p class="p1"><span class="Apple-converted-space">            </span>now.toLocaleTimeString("de-AT", { hour: "2-digit", minute: "2-digit" });</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">          </span>updateStatus("Analyse abgeschlossen. Downloads bereit.", "idle");</p>
-<p class="p1"><span class="Apple-converted-space">        </span>} else {</p>
-<p class="p1"><span class="Apple-converted-space">          </span>resultPlaceholder.style.display = "block";</p>
-<p class="p1"><span class="Apple-converted-space">          </span>downloadSection.style.display = "none";</p>
-<p class="p1"><span class="Apple-converted-space">          </span>updateStatus("Analyse abgeschlossen, aber keine Download-Links erhalten.", "error");</p>
-<p class="p1"><span class="Apple-converted-space">        </span>}</p>
-<p class="p1"><span class="Apple-converted-space">      </span>} catch (err) {</p>
-<p class="p1"><span class="Apple-converted-space">        </span>console.error(err);</p>
-<p class="p1"><span class="Apple-converted-space">        </span>updateStatus("Fehler bei der Analyse. Bitte erneut versuchen.", "error");</p>
-<p class="p1"><span class="Apple-converted-space">      </span>} finally {</p>
-<p class="p1"><span class="Apple-converted-space">        </span>analyzeBtn.disabled = !selectedFiles.length;</p>
-<p class="p1"><span class="Apple-converted-space">        </span>analyzeBtn.textContent = "Analyse starten";</p>
-<p class="p1"><span class="Apple-converted-space">      </span>}</p>
-<p class="p1"><span class="Apple-converted-space">    </span>});</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">    </span>// Download-Buttons</p>
-<p class="p1"><span class="Apple-converted-space">    </span>downloadJsonBtn.addEventListener("click", () =&gt; {</p>
-<p class="p1"><span class="Apple-converted-space">      </span>if (!latestJsonUrl) return;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>window.open(latestJsonUrl, "_blank");</p>
-<p class="p1"><span class="Apple-converted-space">    </span>});</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">    </span>downloadPdfBtn.addEventListener("click", () =&gt; {</p>
-<p class="p1"><span class="Apple-converted-space">      </span>if (!latestPdfUrl) return;</p>
-<p class="p1"><span class="Apple-converted-space">      </span>window.open(latestPdfUrl, "_blank");</p>
-<p class="p1"><span class="Apple-converted-space">    </span>});</p>
-<p class="p2"><br></p>
-<p class="p1"><span class="Apple-converted-space">    </span>// Initialer Render</p>
-<p class="p1"><span class="Apple-converted-space">    </span>renderFileList();</p>
-<p class="p1"><span class="Apple-converted-space">    </span>updateStatus("Bereit.", "idle");</p>
-<p class="p1"><span class="Apple-converted-space">  </span>&lt;/script&gt;</p>
-<p class="p1">&lt;/body&gt;</p>
-<p class="p1">&lt;/html&gt;</p>
+
+<h1>KYC Document Extractor</h1>
+
+<div id="dropzone">Drop documents here or click to upload</div>
+<input type="file" id="fileInput" multiple style="display: none;">
+
+<button id="downloadBtn">Download JSON</button>
+
+<pre id="output"></pre>
+
+<script>
+const dropzone = document.getElementById("dropzone");
+const fileInput = document.getElementById("fileInput");
+const output = document.getElementById("output");
+const downloadBtn = document.getElementById("downloadBtn");
+
+let latestJSON = null;
+
+// ----------------------------
+// Drag & Drop Logic
+// ----------------------------
+dropzone.onclick = () => fileInput.click();
+
+dropzone.addEventListener("dragover", (e) => {
+  e.preventDefault();
+  dropzone.classList.add("dragover");
+});
+
+dropzone.addEventListener("dragleave", () => {
+  dropzone.classList.remove("dragover");
+});
+
+dropzone.addEventListener("drop", (e) => {
+  e.preventDefault();
+  dropzone.classList.remove("dragover");
+  const files = [...e.dataTransfer.files];
+  upload(files);
+});
+
+fileInput.onchange = () => {
+  const files = [...fileInput.files];
+  upload(files);
+};
+
+// ----------------------------
+// Upload & API Request
+// ----------------------------
+async function upload(files) {
+  const formData = new FormData();
+  files.forEach(file => formData.append("files", file));
+
+  output.textContent = "Processing…";
+  downloadBtn.style.display = "none";
+
+  const res = await fetch("https://api.kyclarity.ai/extract", {
+    method: "POST",
+    body: formData
+  });
+
+  const data = await res.json();
+  latestJSON = data.json;
+
+  output.textContent = latestJSON;
+
+  downloadBtn.style.display = "inline-block";
+}
+
+// ----------------------------
+// JSON Download Button
+// ----------------------------
+downloadBtn.onclick = () => {
+  if (!latestJSON) return;
+
+  const blob = new Blob([latestJSON], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = "result.json";
+  a.click();
+
+  URL.revokeObjectURL(url);
+};
+</script>
+
 </body>
 </html>
