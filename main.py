@@ -69,29 +69,33 @@ Rules:
 
 @app.post("/extract")
 async def extract(files: list[UploadFile] = File(...)):
-    """Accepts uploaded files, forwards them to GPT, and returns structured JSON."""
+    """
+    Accepts uploaded files, forwards their (text) contents to GPT,
+    and returns structured JSON.
+    """
     file_inputs = []
 
     # Convert uploaded files into GPT input format
     for f in files:
+        raw_data = await f.read()
+        # Minimalinvasiv: Bytes in lesbaren Text umwandeln,
+        # damit der Request JSON-serialisierbar ist.
+        text_content = raw_data.decode("utf-8", errors="ignore")
+
         file_inputs.append(
             {
                 "role": "user",
-                "content": [
-                    {
-                        "type": "input_file",
-                        "input_file": {
-                            "mime_type": f.content_type,
-                            "data": await f.read(),
-                        },
-                    }
-                ],
+                "content": (
+                    f"Filename: {f.filename}\n"
+                    f"MIME type: {f.content_type}\n\n"
+                    f"Content:\n{text_content}"
+                ),
             }
         )
 
-    # Send to GPT (use "gpt-5.2" when available)
+    # Send to GPT (verwende ein existierendes Modell)
     response = client.chat.completions.create(
-        model="gpt-5.2",
+        model="gpt-5.1",
         messages=[
             {"role": "system", "content": FINAL_PROMPT},
             *file_inputs,
