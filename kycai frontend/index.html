@@ -2,12 +2,16 @@
 <html>
 <head>
   <meta charset="UTF-8">
-  <title>KYC Extractor</title>
+  <title>KYC Document Extractor</title>
   <style>
     body {
       font-family: Arial, sans-serif;
       margin: 40px;
       background: #fafafa;
+    }
+
+    h1 {
+      margin-bottom: 20px;
     }
 
     #dropzone {
@@ -75,9 +79,7 @@ const downloadBtn = document.getElementById("downloadBtn");
 
 let latestJSON = null;
 
-// ----------------------------
-// Drag & Drop Logic
-// ----------------------------
+// Drag & Drop handling
 dropzone.onclick = () => fileInput.click();
 
 dropzone.addEventListener("dragover", (e) => {
@@ -101,19 +103,17 @@ fileInput.onchange = () => {
   upload(files);
 };
 
-// ----------------------------
-// Upload & API Request
-// ----------------------------
+// Upload to backend
 async function upload(files) {
   const formData = new FormData();
-  files.forEach(file => formData.append("files", file));
+  files.forEach((file) => formData.append("files", file));
 
   output.textContent = "Processing…";
   downloadBtn.style.display = "none";
 
   const res = await fetch("https://api.kyclarity.ai/extract", {
     method: "POST",
-    body: formData
+    body: formData,
   });
 
   const data = await res.json();
@@ -124,9 +124,7 @@ async function upload(files) {
   downloadBtn.style.display = "inline-block";
 }
 
-// ----------------------------
-// JSON Download Button
-// ----------------------------
+// Download JSON file
 downloadBtn.onclick = () => {
   if (!latestJSON) return;
 

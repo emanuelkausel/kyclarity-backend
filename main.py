@@ -5,10 +5,10 @@ from openai import OpenAI
 
 app = FastAPI()
 
-# OpenAI Client
+# OpenAI client
 client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
 
-# CORS zulassen (Frontend → Backend)
+# Allow all origins (your frontend is external)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -17,7 +17,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# FINALER GPT-PROMPT
+# Final GPT prompt
 FINAL_PROMPT = """
 You will receive one or multiple uploaded documents in arbitrary formats 
 (PDF, Word, PowerPoint, images/scans, diagrams). These documents may be in 
@@ -69,10 +69,10 @@ Rules:
 
 @app.post("/extract")
 async def extract(files: list[UploadFile] = File(...)):
-    """Empfängt hochgeladene Files und leitet sie an GPT zur Extraktion weiter."""
+    """Accepts uploaded files, forwards them to GPT, and returns structured JSON."""
     file_inputs = []
 
-    # Dateien in GPT-kompatibles Format überführen
+    # Convert uploaded files into GPT input format
     for f in files:
         file_inputs.append(
             {
@@ -89,15 +89,14 @@ async def extract(files: list[UploadFile] = File(...)):
             }
         )
 
-    # Anfrage an GPT senden
+    # Send to GPT (use "gpt-5.1" when available)
     response = client.chat.completions.create(
-        model="gpt-4.1",  # falls verfügbar: "gpt-5.1"
+        model="gpt-4.1",
         messages=[
             {"role": "system", "content": FINAL_PROMPT},
             *file_inputs,
         ],
     )
 
-    # JSON-Antwort extrahieren
-    result = response.choices[0].message.content
-    return {"json": result}
+    output = response.choices[0].message.content
+    return {"json": output}
