@@ -1,795 +1,379 @@
-import os
 import io
+import os
+import re
 import json
-import time
 import logging
-import uuid
-from typing import Dict, Any, List
-from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor
-from threading import Lock
-
-from fastapi import FastAPI, UploadFile, File, HTTPException
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from typing import List, Dict, Any, Optional, Literal
 
 import pdfplumber
 import pytesseract
-from dotenv import load_dotenv
+from pdf2image import convert_from_bytes
+from fastapi import FastAPI, UploadFile, File, Form, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
+
 from openai import OpenAI
-from reportlab.lib.pagesizes import A4
-from reportlab.pdfgen import canvas
 
-# --------------------------------------------------------------------
-# Logging / Grundkonfiguration
-# --------------------------------------------------------------------
+# -----------------------------------------------------------------------------
+# Konfiguration & Setup
+# -----------------------------------------------------------------------------
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(name)s - %(message)s",
-)
+logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-# Pfad zu Tesseract (ggf. anpassen)
-pytesseract.pytesseract.tesseract_cmd = "/opt/homebrew/bin/tesseract"
+OPENAI_MODEL_DEFAULT = os.getenv("OPENAI_MODEL", "gpt-4.1-mini")
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
 
-# .env laden (für OPENAI_API_KEY etc.)
-load_dotenv()
+if not OPENAI_API_KEY:
+    logger.warning("OPENAI_API_KEY ist nicht gesetzt – LLM-Funktionen werden fehlschlagen.")
 
-# OpenAI-Client initialisieren
-client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
+client = OpenAI(api_key=OPENAI_API_KEY)
 
-app = FastAPI()
 
-# CORS-Konfiguration (bei Bedarf anpassen)
+app = FastAPI(title="KYC/Organigramm-Backend", version="2.0")
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # in Produktion einschränken
+    allow_origins=["*"],  # ggf. einschränken
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-# ThreadPool für OCR (parallele Verarbeitung)
-ocr_executor = ThreadPoolExecutor(max_workers=4)
+# -----------------------------------------------------------------------------
+# Pydantic-Modelle für strukturierte Outputs
+# -----------------------------------------------------------------------------
 
-# Simpler OCR-Cache (In-Memory)
-OCR_CACHE: Dict[str, str] = {}
-ocr_cache_lock = Lock()
-
-# In-Memory-Store für Analysen: analysis_id -> Ergebnis-Dict
-ANALYSIS_STORE: Dict[str, Dict[str, Any]] = {}
-analysis_store_lock = Lock()
-
-# --------------------------------------------------------------------
-# Hilfsfunktionen OCR
-# --------------------------------------------------------------------
+class NodeAttributes(BaseModel):
+    fn_or_register: Optional[str] = None
+    address: Optional[str] = None
+    notes: Optional[str] = None
 
 
-def compute_file_key(upload_file: UploadFile) -> str:
-    """Schlüssel für eine Datei, basierend auf Name + Größe (für OCR-Cache)."""
-    try:
-        f = upload_file.file
-        current_pos = f.tell()
-        f.seek(0, os.SEEK_END)
-        size = f.tell()
-        f.seek(current_pos, os.SEEK_SET)
-    except Exception:
-        size = -1
-    return f"{upload_file.filename}:{size}"
+class Node(BaseModel):
+    id: str
+    name: str
+    type: Literal["person", "company", "foundation", "partnership", "spv", "other"]
+    jurisdiction: Optional[str] = None
+    legal_form: Optional[str] = None
+    attributes: NodeAttributes = Field(default_factory=NodeAttributes)
 
 
-def ocr_pdf_to_text(file: UploadFile, lang: str = "deu") -> str:
-    """PDF per OCR auslesen (pdfplumber + pytesseract)."""
-    key = compute_file_key(file)
-    with ocr_cache_lock:
-        if key in OCR_CACHE:
-            logger.info("OCR-Cache-Hit für %s", file.filename)
-            return OCR_CACHE[key]
+class Edge(BaseModel):
+    from_: str = Field(alias="from")
+    to: str
+    type: Literal[
+        "shareholder",
+        "ubo",
+        "foundation_board",
+        "stifter",
+        "kommanditist",
+        "komplementaer",
+        "managing_director",
+        "project",
+        "other",
+    ]
+    percentage: Optional[float] = None
+    notes: Optional[str] = None
 
-    logger.info("Starte OCR für %s", file.filename)
-    start = time.time()
-
-    text_chunks: List[str] = []
-    try:
-        data = file.file.read()
-        if not data:
-            logger.warning("Leere Datei: %s", file.filename)
-            return ""
-
-        with pdfplumber.open(io.BytesIO(data)) as pdf:
-            for page_number, page in enumerate(pdf.pages, start=1):
-                logger.info("Verarbeite Seite %d von %s", page_number, file.filename)
-                try:
-                    page_image = page.to_image(resolution=300)
-                    pil_image = page_image.original
-                    page_text = pytesseract.image_to_string(pil_image, lang=lang)
-                    text_chunks.append(page_text)
-                except Exception as e:
-                    logger.exception("Fehler beim OCR einer Seite in %s: %s", file.filename, e)
-                    continue
-
-        total_text = "\n".join(text_chunks)
-    finally:
-        file.file.seek(0)
-
-    end = time.time()
-    logger.info("OCR für %s beendet (%.2f Sekunden)", file.filename, end - start)
-
-    with ocr_cache_lock:
-        OCR_CACHE[key] = total_text
-
-    return total_text
+    class Config:
+        allow_population_by_field_name = True
 
 
-def extract_text_from_file(file: UploadFile, lang: str = "deu") -> str:
-    """Wrapper für unterschiedliche Dateitypen (aktuell: PDF)."""
-    filename = file.filename or ""
-    ext = os.path.splitext(filename)[1].lower()
-
-    if ext == ".pdf":
-        return ocr_pdf_to_text(file, lang=lang)
-
-    logger.warning("Unbekannte Dateiendung %s, versuche generische OCR", ext)
-    return ocr_pdf_to_text(file, lang=lang)
+class GraphResult(BaseModel):
+    nodes: List[Node]
+    edges: List[Edge]
 
 
-# --------------------------------------------------------------------
-# LLM-gestützte Extraktion von Entities
-# --------------------------------------------------------------------
+class FileResult(BaseModel):
+    filename: str
+    mode: Literal["generic", "organigram"]
+    extracted_text: Optional[str] = None
+    graph: Optional[GraphResult] = None
+    warnings: List[str] = Field(default_factory=list)
 
 
-def build_extraction_prompt(full_text: str) -> str:
-    """Prompt für die Extraktion von Firmen, Personen und Ownerships."""
-    instruction = """
-Lies den folgenden Text und extrahiere:
-- Firmen/Gesellschaften
-- Personen
-- Beteiligungsstrukturen (Ownership)
+class ProcessResponse(BaseModel):
+    results: List[FileResult]
 
-Gib die Antwort NUR als validen JSON-Block im folgenden Format zurück:
 
-{
-  "companies": [
-    {
-      "id": "unique_id_company_1",
-      "name": "Firmenname",
-      "legal_form": "Rechtsform",
-      "country": "Länder-Code oder Name"
+# -----------------------------------------------------------------------------
+# Hilfsfunktionen: PDF-Extraktion
+# -----------------------------------------------------------------------------
+
+def extract_text_with_pdfplumber(pdf_bytes: bytes) -> List[str]:
+    """Extrahiere pro Seite Text mit pdfplumber."""
+    texts: List[str] = []
+    with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
+        for page in pdf.pages:
+            txt = page.extract_text() or ""
+            texts.append(txt)
+    return texts
+
+
+def extract_text_with_ocr(pdf_bytes: bytes, lang: str = "deu+eng") -> List[str]:
+    """OCR-Fallback mit pdf2image + Tesseract."""
+    texts: List[str] = []
+    images = convert_from_bytes(pdf_bytes)
+    for idx, img in enumerate(images):
+        logger.info("Starte OCR für Seite %d", idx + 1)
+        txt = pytesseract.image_to_string(img, lang=lang)
+        texts.append(txt or "")
+    return texts
+
+
+def extract_best_text(pdf_bytes: bytes) -> Dict[str, Any]:
+    """
+    Kombiniert pdfplumber und OCR:
+    - Erst pdfplumber
+    - Wenn zu wenig Text, OCR als Fallback.
+    """
+    plumber_texts = extract_text_with_pdfplumber(pdf_bytes)
+    plumber_joined = "\n".join(plumber_texts).strip()
+
+    result = {
+        "texts": plumber_texts,
+        "method": "pdfplumber",
+        "warnings": [],
     }
+
+    # Heuristik: Wenn nahezu nichts extrahiert wurde, auf OCR umschalten
+    if len(plumber_joined) < 200:
+        logger.info("Wenig Text via pdfplumber gefunden (%d Zeichen) – Fallback auf OCR", len(plumber_joined))
+        ocr_texts = extract_text_with_ocr(pdf_bytes)
+        result["texts"] = ocr_texts
+        result["method"] = "ocr"
+        result["warnings"].append("pdfplumber lieferte wenig Text – OCR-Fallback verwendet.")
+    else:
+        logger.info("pdfplumber hat ausreichend Text geliefert (%d Zeichen).", len(plumber_joined))
+
+    return result
+
+
+# -----------------------------------------------------------------------------
+# Hilfsfunktionen: einfache Heuristiken für Organigramme
+# -----------------------------------------------------------------------------
+
+COMPANY_PATTERN = re.compile(
+    r"\b([A-ZÄÖÜ][A-Za-zÄÖÜäöüß0-9&\.\- ]+\s(?:GmbH|AG|KG|KGaA|S\.à r\.l\.|S\.à r\. l\.|SCS|Privatstiftung))\b"
+)
+
+PERCENT_PATTERN = re.compile(r"\b(\d{1,3}(?:,\d{1,2})?)\s*%\b")
+
+
+def find_company_candidates(text: str) -> List[str]:
+    matches = COMPANY_PATTERN.findall(text)
+    # Deduplicate & sort
+    return sorted(set(m.strip() for m in matches if m.strip()))
+
+
+def find_percentages(text: str) -> List[str]:
+    matches = PERCENT_PATTERN.findall(text)
+    return sorted(set(m.strip() for m in matches if m.strip()))
+
+
+# -----------------------------------------------------------------------------
+# LLM-Aufruf für Organigramm-Analyse
+# -----------------------------------------------------------------------------
+
+def call_llm_for_organigram(
+    raw_text: str,
+    companies: List[str],
+    percentages: List[str],
+    model: str = OPENAI_MODEL_DEFAULT,
+) -> Dict[str, Any]:
+    """
+    Ruft das LLM auf, um aus dem Rohtext ein Graph-JSON (nodes/edges) zu erzeugen.
+    Erwartet reinen JSON-Output.
+    """
+    if not OPENAI_API_KEY:
+        raise RuntimeError("OPENAI_API_KEY ist nicht gesetzt – LLM-Aufruf nicht möglich.")
+
+    companies_str = "\n".join(f"- {c}" for c in companies) if companies else "- (keine explizit erkannt)"
+    percentages_str = "\n".join(f"- {p} %" for p in percentages) if percentages else "- (keine explizit erkannt)"
+
+    system_message = (
+        "Du bist ein Assistent, der aus Unternehmensorganigrammen Beteiligungsstrukturen extrahiert. "
+        "Du lieferst ausschließlich strukturiertes JSON nach einem vorgegebenen Schema."
+    )
+
+    user_message = f"""
+Ich gebe dir den Rohtext einer oder mehrerer Organigramm-Seiten (z.B. aus einer PDF).
+
+ROHTEXT (ggf. mehrere Seiten, teilweise unstrukturiert):
+\"\"\"{raw_text}\"\"\"
+
+AUS DEM TEXT ERKANNT:
+Gesellschaftsnamen (Heuristik):
+{companies_str}
+
+Prozentangaben (Heuristik):
+{percentages_str}
+
+AUFGABE:
+1. Erkenne alle relevanten Gesellschaften/Personen/Stiftungen und baue daraus eine Liste von 'nodes'.
+2. Erkenne alle Beteiligungs- und Kontrollbeziehungen (inkl. UBOs, Stifter, Komplementär, Kommanditist etc.) und baue daraus 'edges'.
+3. Gib das Ergebnis als JSON mit GENAU folgendem Schema zurück:
+
+{{
+  "nodes": [
+    {{
+      "id": "string (eindeutig, z.B. technisch generiert, keine Leerzeichen)",
+      "name": "string (Originalname aus dem Organigramm)",
+      "type": "person|company|foundation|partnership|spv|other",
+      "jurisdiction": "string|null",
+      "legal_form": "string|null",
+      "attributes": {{
+        "fn_or_register": "string|null",
+        "address": "string|null",
+        "notes": "string|null"
+      }}
+    }}
   ],
-  "persons": [
-    {
-      "id": "unique_id_person_1",
-      "name": "Personenname",
-      "role": "Funktion oder Rolle"
-    }
-  ],
-  "ownerships": [
-    {
-      "from": "entity_id",
-      "to": "entity_id",
-      "percentage": 50.0
-    }
+  "edges": [
+    {{
+      "from": "node.id",
+      "to": "node.id",
+      "type": "shareholder|ubo|foundation_board|stifter|kommanditist|komplementaer|managing_director|project|other",
+      "percentage": number|null,
+      "notes": "string|null"
+    }}
   ]
-}
+}}
 
-- Nutze sinnvolle IDs (z.B. "company_1", "person_1").
-- Prozentsätze als Zahl (Float).
-- KEINE zusätzlichen Felder auf oberster Ebene, nur "companies", "persons", "ownerships".
+WICHTIG:
+- Gib AUSSCHLIESSLICH gültiges JSON zurück (ohne Kommentare, ohne erklärenden Text).
+- Alle 'from' und 'to'-Felder müssen auf existierende 'id'-Werte aus 'nodes' verweisen.
+- 'percentage' als Zahl mit Punkt als Dezimaltrenner (z.B. 37.5), nicht als String.
 """
-    prompt = instruction + "\n\n--- TEXT BEGINNT ---\n" + full_text + "\n--- TEXT ENDE ---"
-    return prompt
 
+    response = client.chat.completions.create(
+        model=model,
+        temperature=0.0,
+        messages=[
+            {"role": "system", "content": system_message},
+            {"role": "user", "content": user_message},
+        ],
+    )
 
-def call_llm_for_extraction(text: str) -> Dict[str, Any]:
-    """LLM-Aufruf, um Entities im JSON-Format zu extrahieren."""
-    prompt = build_extraction_prompt(text)
+    content = response.choices[0].message.content
+    logger.debug("LLM-Rohantwort: %s", content)
 
-    logger.info("Sende Text an LLM für Extraktion (Länge: %d Zeichen)", len(text))
-
-    try:
-        response = client.chat.completions.create(
-            model="gpt-4.1-mini",
-            messages=[
-                {
-                    "role": "system",
-                    "content": "Du bist ein Assistent, der strukturierte Unternehmensdaten extrahiert.",
-                },
-                {
-                    "role": "user",
-                    "content": prompt,
-                },
-            ],
-            temperature=0.1,
-            max_tokens=4000,
-        )
-    except Exception as e:
-        logger.exception("Fehler beim LLM-Aufruf: %s", e)
-        raise HTTPException(status_code=500, detail="Fehler beim LLM-Aufruf.")
-
-    content = response.choices[0].message.content.strip()
-
-    if content.startswith("```"):
-        content = content.strip("`")
-        if content.lower().startswith("json"):
-            content = content[4:].lstrip()
-
+    # Nur JSON extrahieren
     try:
         parsed = json.loads(content)
-    except json.JSONDecodeError as e:
-        logger.exception("Konnte LLM-Antwort nicht als JSON parsen: %s", e)
-        raise HTTPException(status_code=500, detail="Fehler beim Parsen der LLM-Antwort (kein valides JSON).")
-
-    for key in ("companies", "persons", "ownerships"):
-        if key not in parsed or not isinstance(parsed[key], list):
-            parsed[key] = []
+    except json.JSONDecodeError:
+        # Versuch, JSON aus möglichem Markdown-Codeblock zu extrahieren
+        match = re.search(r"\{.*\}", content, flags=re.DOTALL)
+        if not match:
+            raise
+        parsed = json.loads(match.group(0))
 
     return parsed
 
 
-# --------------------------------------------------------------------
-# Normalisierung / Zusammenführen von Entities
-# --------------------------------------------------------------------
-
-
-def normalize_name(name: str) -> str:
-    """Einfache Normalisierung eines Namens."""
-    if not name:
-        return ""
-    n = name.strip().lower()
-    for suffix in [" gmbh", " ag", " ltd.", " ltd", " s.r.o.", " s.r.o", " inc.", " inc"]:
-        if n.endswith(suffix):
-            n = n[: -len(suffix)]
-    return n
-
-
-def merge_entities(entities: Dict[str, Any]) -> Dict[str, Any]:
-    """Führt Firmen/Personen mit ähnlichen Namen zusammen."""
-    companies = entities.get("companies", [])
-    persons = entities.get("persons", [])
-    ownerships = entities.get("ownerships", [])
-
-    norm_company_map: Dict[str, str] = {}
-    company_by_id: Dict[str, Dict[str, Any]] = {}
-
-    for c in companies:
-        cid = c.get("id")
-        name = c.get("name", "")
-        if not cid or not name:
-            continue
-        norm = normalize_name(name)
-        if norm in norm_company_map:
-            old_id = norm_company_map[norm]
-            for o in ownerships:
-                if o.get("from") == cid:
-                    o["from"] = old_id
-                if o.get("to") == cid:
-                    o["to"] = old_id
-        else:
-            norm_company_map[norm] = cid
-            company_by_id[cid] = c
-
-    merged_companies = list(company_by_id.values())
-
-    norm_person_map: Dict[str, str] = {}
-    person_by_id: Dict[str, Dict[str, Any]] = {}
-
-    for p in persons:
-        pid = p.get("id")
-        name = p.get("name", "")
-        if not pid or not name:
-            continue
-        norm = normalize_name(name)
-        if norm in norm_person_map:
-            old_id = norm_person_map[norm]
-            for o in ownerships:
-                if o.get("from") == pid:
-                    o["from"] = old_id
-                if o.get("to") == pid:
-                    o["to"] = old_id
-        else:
-            norm_person_map[norm] = pid
-            person_by_id[pid] = p
-
-    merged_persons = list(person_by_id.values())
-
-    return {
-        "companies": merged_companies,
-        "persons": merged_persons,
-        "ownerships": ownerships,
-    }
-
-
-# --------------------------------------------------------------------
-# Graphaufbau, UBO und Konflikte
-# --------------------------------------------------------------------
-
-
-def build_graph(entities: Dict[str, Any]) -> Dict[str, Any]:
-    """Baut aus den Entities einen einfachen Graphen (nodes + edges)."""
-    companies = entities.get("companies", [])
-    persons = entities.get("persons", [])
-    ownerships = entities.get("ownerships", [])
-
-    nodes = []
-    edges = []
-
-    for c in companies:
-        nodes.append(
-            {
-                "id": c.get("id"),
-                "label": c.get("name"),
-                "type": "company",
-                "legal_form": c.get("legal_form"),
-                "country": c.get("country"),
-            }
-        )
-
-    for p in persons:
-        nodes.append(
-            {
-                "id": p.get("id"),
-                "label": p.get("name"),
-                "type": "person",
-                "role": p.get("role"),
-            }
-        )
-
-    for o in ownerships:
-        edges.append(
-            {
-                "from": o.get("from"),
-                "to": o.get("to"),
-                "percentage": o.get("percentage"),
-            }
-        )
-
-    return {"nodes": nodes, "edges": edges}
-
-
-def compute_ubo_paths(graph: Dict[str, Any], threshold: float = 25.0) -> List[Dict[str, Any]]:
-    """Berechnet vereinfachte UBO-Informationen (direkt/indirekt)."""
-    nodes = graph.get("nodes", [])
-    edges = graph.get("edges", [])
-
-    outgoing: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
-    incoming: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
-
-    for e in edges:
-        frm = e.get("from")
-        to = e.get("to")
-        pct = e.get("percentage") or 0
-        if frm and to and pct:
-            outgoing[frm].append({"to": to, "percentage": pct})
-            incoming[to].append({"from": frm, "percentage": pct})
-
-    node_by_id = {n["id"]: n for n in nodes if "id" in n}
-
-    companies = [n for n in nodes if n.get("type") == "company"]
-    persons = [n for n in nodes if n.get("type") == "person"]
-    person_ids = {p["id"] for p in persons}
-
-    ubo_results: List[Dict[str, Any]] = []
-
-    for company_node in companies:
-        company_id = company_node["id"]
-        company_name = company_node["label"]
-
-        contributions: Dict[str, float] = defaultdict(float)
-        paths: Dict[str, List[List[str]]] = defaultdict(list)
-
-        stack: List[tuple] = []
-
-        for e in incoming.get(company_id, []):
-            frm = e["from"]
-            pct = e["percentage"]
-            stack.append((frm, pct, [frm, company_id]))
-
-        while stack:
-            current_id, current_pct, path = stack.pop()
-
-            if current_id in person_ids:
-                contributions[current_id] += current_pct
-                paths[current_id].append(path)
-                continue
-
-            for e in incoming.get(current_id, []):
-                frm = e["from"]
-                pct = e["percentage"]
-                combined_pct = (pct / 100.0) * current_pct
-
-                if combined_pct < 0.01:
-                    continue
-
-                new_path = [frm] + path
-                stack.append((frm, combined_pct, new_path))
-
-        ubos_for_company: List[Dict[str, Any]] = []
-        for person_id, total_pct in contributions.items():
-            if total_pct * 100.0 >= threshold:
-                person_node = node_by_id.get(person_id)
-                ubos_for_company.append(
-                    {
-                        "person_id": person_id,
-                        "person": person_node["label"] if person_node else person_id,
-                        "ownership_percentage": round(total_pct * 100.0, 2),
-                        "paths": [
-                            " -> ".join(node_by_id.get(nid, {"label": nid})["label"] for nid in path)
-                            for path in paths[person_id]
-                        ],
-                    }
-                )
-
-        if ubos_for_company:
-            ubo_results.append(
-                {
-                    "company_id": company_id,
-                    "company": company_name,
-                    "ubos": sorted(ubos_for_company, key=lambda x: x["ownership_percentage"], reverse=True),
-                }
-            )
-        else:
-            ubo_results.append(
-                {
-                    "company_id": company_id,
-                    "company": company_name,
-                    "ubos": [],
-                }
-            )
-
-    return ubo_results
-
-
-def detect_conflicts(graph: Dict[str, Any]) -> Dict[str, Any]:
-    """Erkennt einfache Konflikte (Zyklen, widersprüchliche Mehrfachkanten)."""
-    nodes = graph.get("nodes", [])
-    edges = graph.get("edges", [])
-
-    node_ids = {n["id"] for n in nodes if "id" in n}
-    adjacency: Dict[str, List[str]] = defaultdict(list)
-    for e in edges:
-        frm = e.get("from")
-        to = e.get("to")
-        if frm and to:
-            adjacency[frm].append(to)
-
-    visited: Dict[str, str] = {}
-    cycles: List[List[str]] = []
-
-    def dfs(node_id: str, path: List[str]):
-        visited[node_id] = "visiting"
-        path.append(node_id)
-        for neigh in adjacency.get(node_id, []):
-            if visited.get(neigh) == "visiting":
-                cycle_start_index = path.index(neigh)
-                cycles.append(path[cycle_start_index:] + [neigh])
-            elif visited.get(neigh) != "visited":
-                dfs(neigh, path.copy())
-        visited[node_id] = "visited"
-
-    for nid in node_ids:
-        if visited.get(nid) is None:
-            dfs(nid, [])
-
-    edge_map: Dict[tuple, List[float]] = defaultdict(list)
-    for e in edges:
-        key = (e.get("from"), e.get("to"))
-        pct = e.get("percentage")
-        if key[0] and key[1] and pct is not None:
-            edge_map[key].append(pct)
-
-    multi_edges_conflicts = []
-    for (frm, to), pcts in edge_map.items():
-        unique_pcts = sorted(set(pcts))
-        if len(unique_pcts) > 1:
-            multi_edges_conflicts.append(
-                {
-                    "from": frm,
-                    "to": to,
-                    "percentages": unique_pcts,
-                }
-            )
-
-    return {
-        "cycles": cycles,
-        "multi_edges": multi_edges_conflicts,
-    }
-
-
-# --------------------------------------------------------------------
-# Mermaid-Export (Text)
-# --------------------------------------------------------------------
-
-
-def build_mermaid(graph: Dict[str, Any]) -> str:
-    """Erstellt eine einfache Mermaid-Definition."""
-    nodes = graph.get("nodes", [])
-    edges = graph.get("edges", [])
-
-    lines = ["graph TD"]
-
-    id_to_mid: Dict[str, str] = {}
-    counter = 1
-
-    for n in nodes:
-        nid = n.get("id") or f"node_{counter}"
-        mid = f"n{counter}"
-        counter += 1
-        id_to_mid[nid] = mid
-
-        label = n.get("label", "Unbekannt")
-        if n.get("type") == "company":
-            display = f"{label} ({n.get('legal_form', '')}, {n.get('country', '')})"
-        else:
-            display = f"{label} ({n.get('role')})"
-
-        lines.append(f'    {mid}["{display}"]')
-
-    for edge in edges:
-        frm = edge.get("from")
-        to = edge.get("to")
-        pct = edge.get("percentage")
-        if not frm or not to:
-            continue
-
-        from_id = id_to_mid.get(frm)
-        to_id = id_to_mid.get(to)
-        if not from_id or not to_id:
-            continue
-
-        label = f"{pct}%" if pct is not None else ""
-        if label:
-            lines.append(f'    {from_id} -->|"{label}"| {to_id}')
-        else:
-            lines.append(f"    {from_id} --> {to_id}")
-
-    return "\n".join(lines)
-
-
-# --------------------------------------------------------------------
-# Export: PDF-Report
-# --------------------------------------------------------------------
-
-
-def build_pdf(documents, graph, ubo_analysis) -> io.BytesIO:
-    """Einfache PDF-Ausgabe mit Textübersicht."""
-    buf = io.BytesIO()
-    c = canvas.Canvas(buf, pagesize=A4)
-
-    width, height = A4
-    margin = 40
-    y = height - margin
-
-    c.setFont("Helvetica-Bold", 16)
-    c.drawString(margin, y, "KYC-Strukturreport")
-    y -= 30
-
-    c.setFont("Helvetica", 10)
-    c.drawString(margin, y, "Dokumente:")
-    y -= 15
-    for doc in documents:
-        c.drawString(margin + 20, y, f"- {doc['filename']}")
-        y -= 12
-
-    y -= 10
-    c.drawString(margin, y, "Gesellschaften:")
-    y -= 15
-    for n in graph.get("nodes", []):
-        if n.get("type") == "company":
-            c.drawString(
-                margin + 20,
-                y,
-                f"- {n['label']} ({n.get('legal_form')}, {n.get('country')})",
-            )
-            y -= 12
-
-    y -= 10
-    c.drawString(margin, y, "Personen:")
-    y -= 15
-    for n in graph.get("nodes", []):
-        if n.get("type") == "person":
-            c.drawString(margin + 20, y, f"- {n['label']} ({n.get('role')})")
-            y -= 12
-
-    y -= 10
-    c.drawString(margin, y, "Beteiligungen:")
-    y -= 15
-    for e in graph.get("edges", []):
-        c.drawString(
-            margin + 20,
-            y,
-            f"- {e['from']} -> {e['to']} ({e.get('percentage')}%)",
-        )
-        y -= 12
-
-    y -= 10
-    c.drawString(margin, y, "UBO-Analyse:")
-    y -= 15
-    for entry in ubo_analysis or []:
-        c.drawString(margin + 20, y, f"Gesellschaft: {entry['company']}")
-        y -= 12
-        if entry["ubos"]:
-            for u in entry["ubos"]:
-                c.drawString(
-                    margin + 40,
-                    y,
-                    f"- {u['person']}: {u['ownership_percentage']}%",
-                )
-                y -= 12
-        else:
-            c.drawString(margin + 40, y, "- Keine UBOs ≥ Threshold gefunden")
-            y -= 12
-
-    c.showPage()
-    c.save()
-    buf.seek(0)
-    return buf
-
-
-# --------------------------------------------------------------------
-# Gesamtorchestrierung
-# --------------------------------------------------------------------
-
-
-def process_documents(
-    files: List[UploadFile],
-    threshold: float = 25.0,
-    ocr_lang: str = "deu",
-) -> Dict[str, Any]:
-    """OCR -> LLM -> Merge -> Graph -> UBO -> Konflikte -> Mermaid."""
-    if not files:
-        raise HTTPException(status_code=400, detail="Keine Dateien übergeben.")
-
-    start = time.time()
-
-    docs_meta = [{"filename": f.filename} for f in files]
-
-    futures = [ocr_executor.submit(extract_text_from_file, f, ocr_lang) for f in files]
-
-    texts = []
-    for fut in futures:
-        try:
-            t = fut.result()
-            texts.append(t)
-        except Exception as e:
-            logger.exception("Fehler bei der Textextraktion: %s", e)
-            texts.append("")
-
-    combined_text = "\n\n".join(texts)
-
-    extracted = call_llm_for_extraction(combined_text)
-    merged_entities = merge_entities(extracted)
-    graph = build_graph(merged_entities)
-    ubo_results = compute_ubo_paths(graph, threshold=threshold)
-    conflicts = detect_conflicts(graph)
-    mermaid_text = build_mermaid(graph)
-
-    end = time.time()
-    processing_time = end - start
-
-    return {
-        "documents": docs_meta,
-        "raw_entities": extracted,
-        "entities": merged_entities,
-        "graph": graph,
-        "ubo_analysis": ubo_results,
-        "conflicts": conflicts,
-        "mermaid": mermaid_text,
-        "meta": {
-            "processing_seconds": round(processing_time, 2),
-            "document_count": len(files),
-            "threshold": threshold,
-            "ocr_lang": ocr_lang,
-        },
-    }
-
-
-# --------------------------------------------------------------------
-# FastAPI-Endpunkte – Input/Output getrennt
-# --------------------------------------------------------------------
-
-
-@app.post("/analysis")
-async def create_analysis(
-    files: List[UploadFile] = File(...),
-    threshold: float = 25.0,
-    ocr_lang: str = "deu",
+def analyze_organigram(texts: List[str]) -> GraphResult:
+    """
+    Nimmt eine Liste von Seitentexten und erzeugt ein GraphResult (nodes/edges).
+    """
+    raw_text = "\n\n---- PAGE SEP ----\n\n".join(texts)
+    companies = find_company_candidates(raw_text)
+    percentages = find_percentages(raw_text)
+
+    llm_result = call_llm_for_organigram(raw_text, companies, percentages)
+
+    # Validierung über Pydantic
+    graph = GraphResult(**llm_result)
+    return graph
+
+
+# -----------------------------------------------------------------------------
+# API-Endpunkte
+# -----------------------------------------------------------------------------
+
+@app.post("/process", response_model=ProcessResponse)
+async def process_documents(
+    files: List[UploadFile] = File(..., description="Eine oder mehrere PDF-Dateien"),
+    mode: Literal["generic", "organigram"] = Form(
+        "generic",
+        description="Verarbeitungsmodus: 'generic' (nur Text) oder 'organigram' (nodes/edges-JSON)",
+    ),
 ):
     """
-    Einmaliger Upload:
-    - verarbeitet die Dateien,
-    - speichert das Ergebnis serverseitig,
-    - gibt analysis_id + Analyse-JSON zurück.
+    Haupt-Endpunkt.
+    - Unterstützt mehrere Dateien (Drag & Drop).
+    - mode='generic': gibt extrahierten Text zurück.
+    - mode='organigram': baut zusätzlich ein Graph-JSON (nodes/edges) über das LLM.
     """
     if not files:
-        raise HTTPException(status_code=400, detail="Keine Dateien übergeben.")
+        raise HTTPException(status_code=400, detail="Es wurden keine Dateien hochgeladen.")
 
-    try:
-        result = process_documents(files, threshold=threshold, ocr_lang=ocr_lang)
+    results: List[FileResult] = []
 
-        analysis_id = str(uuid.uuid4())
-        with analysis_store_lock:
-            ANALYSIS_STORE[analysis_id] = result
+    for upload in files:
+        if not upload.filename.lower().endswith(".pdf"):
+            raise HTTPException(status_code=400, detail=f"Nur PDF-Dateien werden unterstützt: {upload.filename}")
 
-        return {
-            "analysis_id": analysis_id,
-            "documents": result["documents"],
-            "entities": result["entities"],
-            "graph": result["graph"],
-            "ubo_analysis": result["ubo_analysis"],
-            "conflicts": result["conflicts"],
-            "mermaid": result["mermaid"],
-            "meta": result["meta"],
-        }
-    except HTTPException:
-        raise
-    except Exception:
-        logger.exception("Fehler im /analysis Endpoint.")
-        raise HTTPException(
-            status_code=500,
-            detail="Interner Fehler bei der Dokumentverarbeitung.",
+        pdf_bytes = await upload.read()
+        extraction = extract_best_text(pdf_bytes)
+        texts = extraction["texts"]
+        method = extraction["method"]
+        warnings = extraction["warnings"]
+
+        logger.info(
+            "Datei '%s' verarbeitet mit Methode '%s', %d Seiten.",
+            upload.filename,
+            method,
+            len(texts),
         )
 
+        extracted_text_joined = "\n\n---- PAGE SEP ----\n\n".join(texts)
 
-def get_analysis_or_404(analysis_id: str) -> Dict[str, Any]:
-    """Hilfsfunktion: Analyse aus dem In-Memory-Store holen."""
-    with analysis_store_lock:
-        result = ANALYSIS_STORE.get(analysis_id)
-    if result is None:
-        raise HTTPException(status_code=404, detail="Analysis-ID nicht gefunden.")
-    return result
+        file_result = FileResult(
+            filename=upload.filename,
+            mode=mode,
+            extracted_text=extracted_text_joined if mode == "generic" else None,
+            graph=None,
+            warnings=warnings.copy(),
+        )
 
+        if mode == "organigram":
+            try:
+                graph = analyze_organigram(texts)
+                file_result.graph = graph
+                # optional: Rohtext trotzdem mitsenden
+                file_result.extracted_text = extracted_text_joined
+            except Exception as e:
+                logger.exception("Fehler bei der Organigramm-Analyse für '%s'.", upload.filename)
+                file_result.warnings.append(
+                    f"Fehler bei der Organigramm-Analyse: {type(e).__name__}: {e}"
+                )
 
-@app.get("/analysis/{analysis_id}")
-async def get_analysis(analysis_id: str):
-    """
-    Liefert die gespeicherte Analyse als JSON zurück.
-    Keine Dateien nötig, nur die analysis_id.
-    """
-    result = get_analysis_or_404(analysis_id)
-    return {
-        "analysis_id": analysis_id,
-        "documents": result["documents"],
-        "entities": result["entities"],
-        "graph": result["graph"],
-        "ubo_analysis": result["ubo_analysis"],
-        "conflicts": result["conflicts"],
-        "mermaid": result["mermaid"],
-        "meta": result["meta"],
-    }
+        results.append(file_result)
 
-
-@app.get("/analysis/{analysis_id}/report/pdf")
-async def get_pdf_report(analysis_id: str):
-    """
-    Liefert den PDF-Report für eine vorhandene Analyse.
-    """
-    result = get_analysis_or_404(analysis_id)
-    pdf_buf = build_pdf(
-        result["documents"],
-        result["graph"],
-        result["ubo_analysis"],
-    )
-    return StreamingResponse(
-        pdf_buf,
-        media_type="application/pdf",
-        headers={"Content-Disposition": f'attachment; filename="kyc_report_{analysis_id}.pdf"'},
+    return JSONResponse(
+        status_code=200,
+        content=ProcessResponse(results=results).model_dump(by_alias=True),
     )
 
 
-@app.get("/analysis/{analysis_id}/structure/mermaid")
-async def get_mermaid(analysis_id: str):
-    """
-    Liefert die Mermaid-Definition der gespeicherten Analyse.
-    """
-    result = get_analysis_or_404(analysis_id)
-    mermaid_text = result["mermaid"]
-    data = mermaid_text.encode("utf-8")
-    buf = io.BytesIO(data)
-    buf.seek(0)
-    return StreamingResponse(
-        buf,
-        media_type="text/plain",
-        headers={"Content-Disposition": f'attachment; filename="structure_{analysis_id}.mmd"'},
+# Optional: einfacher Healthcheck
+@app.get("/health")
+def health():
+    return {"status": "ok"}
+
+
+# -----------------------------------------------------------------------------
+# Lokaler Start (z.B. `python main.py`)
+# -----------------------------------------------------------------------------
+
+if __name__ == "__main__":
+    import uvicorn
+
+    uvicorn.run(
+        "main:app",
+        host="0.0.0.0",
+        port=int(os.getenv("PORT", "8000")),
+        reload=True,
     )

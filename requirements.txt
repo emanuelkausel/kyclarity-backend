@@ -2,8 +2,7 @@ fastapi
 uvicorn[standard]
 pdfplumber
 pytesseract
-pillow
-python-dotenv
-openai
-reportlab
+pdf2image
+pydantic
+openai>=1.0.0
 python-multipart
