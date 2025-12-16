@@ -89,9 +89,9 @@ async def extract(files: list[UploadFile] = File(...)):
             }
         )
 
-    # Send to GPT (use "gpt-5.1" when available)
+    # Send to GPT (use "gpt-5.2" when available)
     response = client.chat.completions.create(
-        model="gpt-4.1",
+        model="gpt-5.2",
         messages=[
             {"role": "system", "content": FINAL_PROMPT},
             *file_inputs,
