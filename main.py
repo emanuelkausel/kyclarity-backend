@@ -14,6 +14,9 @@ import pytesseract
 from pdf2image import convert_from_bytes
 from PIL import Image  # benötigt von pdf2image / Pillow
 
+from docx import Document
+from pptx import Presentation
+
 from openai import OpenAI
 from fastapi.concurrency import run_in_threadpool
 
@@ -21,8 +24,8 @@ from fastapi.concurrency import run_in_threadpool
 # CONFIG
 # =============================================================================
 
-PARALLEL_LLM_CALLS = 6         # parallele GPT-Calls
-CHUNK_CHAR_LIMIT = 8000        # max. Zeichen pro Chunk
+PARALLEL_LLM_CALLS = 6          # parallele GPT-Calls
+CHUNK_CHAR_LIMIT = 8000         # max. Zeichen pro Chunk
 FINAL_MODEL = "gpt-5.2"
 
 logging.basicConfig(level=logging.INFO)
@@ -34,7 +37,7 @@ client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
 # FASTAPI APP
 # =============================================================================
 
-app = FastAPI(title="KYClarity Ultra-Fast Backend")
+app = FastAPI(title="KYClarity Ultra-Fast KYC Backend")
 
 app.add_middleware(
     CORSMiddleware,
@@ -45,8 +48,9 @@ app.add_middleware(
 )
 
 # =============================================================================
-# EXTRACTION — pdfplumber / OCR
+# EXTRACTION — PDF (pdfplumber / OCR)
 # =============================================================================
+
 
 def extract_text_with_pdfplumber(pdf_bytes: bytes) -> List[str]:
     """Seitenweise Text mit pdfplumber extrahieren."""
@@ -64,7 +68,7 @@ def extract_text_with_pdfplumber(pdf_bytes: bytes) -> List[str]:
         return []
 
 
-def extract_text_with_ocr(pdf_bytes: bytes, lang="deu+eng") -> List[str]:
+def extract_text_with_ocr(pdf_bytes: bytes, lang: str = "deu+eng") -> List[str]:
     """OCR-Fallback mit Tesseract."""
     try:
         images = convert_from_bytes(pdf_bytes)
@@ -84,7 +88,10 @@ def extract_best_text(pdf_bytes: bytes) -> str:
     """Erst pdfplumber, bei zu wenig Text OCR-Fallback."""
     plumber_text = "\n".join(extract_text_with_pdfplumber(pdf_bytes))
     if len(plumber_text.strip()) > 300:
-        logger.info("extract_best_text: pdfplumber ausreichend (%d Zeichen)", len(plumber_text))
+        logger.info(
+            "extract_best_text: pdfplumber ausreichend (%d Zeichen)",
+            len(plumber_text),
+        )
         return plumber_text
 
     logger.info("extract_best_text: pdfplumber zu wenig, OCR-Fallback")
@@ -92,16 +99,70 @@ def extract_best_text(pdf_bytes: bytes) -> str:
     return ocr_text
 
 
-def extract_text_from_generic_bytes(raw: bytes) -> str:
-    """Fallback für Nicht-PDF-Dateien."""
+# =============================================================================
+# EXTRACTION — GENERIC (TXT, DOCX, PPTX, IMAGES, …)
+# =============================================================================
+
+
+def extract_text_from_generic_bytes(raw: bytes, filename: str, content_type: str) -> str:
+    """
+    Extrahiert Text aus Nicht-PDF-Dateien (TXT, DOCX, PPTX, Bilder etc.).
+    Fällt bei unbekannten Formaten auf UTF-8-Decode zurück.
+    """
+    filename = (filename or "").lower()
+    content_type = (content_type or "").lower()
+    ext = os.path.splitext(filename)[1]
+
+    # Klar text-basierte Formate
+    if ext in {".txt", ".csv", ".json", ".md"} or content_type.startswith("text/"):
+        try:
+            return raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return raw.decode("utf-8", errors="ignore")
+
+    # Word (DOCX)
+    if ext == ".docx" or content_type == "application/vnd.openxmlformats-officedocument.wordprocessingml.document":
+        try:
+            doc = Document(io.BytesIO(raw))
+            paragraphs = [p.text for p in doc.paragraphs if p.text.strip()]
+            return "\n".join(paragraphs)
+        except Exception as e:
+            logger.error(f"DOCX-Extraktion fehlgeschlagen: {e}")
+
+    # PowerPoint (PPTX)
+    if ext == ".pptx" or content_type == "application/vnd.openxmlformats-officedocument.presentationml.presentation":
+        try:
+            prs = Presentation(io.BytesIO(raw))
+            texts: List[str] = []
+            for slide in prs.slides:
+                for shape in slide.shapes:
+                    # Viele Shapes (Textboxen, Tabellenzellen etc.) haben ein .text-Attribut
+                    if hasattr(shape, "text") and shape.text:
+                        texts.append(shape.text)
+            return "\n".join(texts)
+        except Exception as e:
+            logger.error(f"PPTX-Extraktion fehlgeschlagen: {e}")
+
+    # Bilder (JPEG, PNG, etc.) → OCR
+    if content_type.startswith("image/") or ext in {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".bmp"}:
+        try:
+            image = Image.open(io.BytesIO(raw)).convert("RGB")
+            text = pytesseract.image_to_string(image, lang="deu+eng")
+            return text
+        except Exception as e:
+            logger.error(f"Bild-OCR fehlgeschlagen: {e}")
+
+    # Fallback: brute-force UTF-8-Decode
     try:
         return raw.decode("utf-8")
     except UnicodeDecodeError:
         return raw.decode("utf-8", errors="ignore")
 
+
 # =============================================================================
 # TEXT → CHUNKS
 # =============================================================================
+
 
 def chunk_text(text: str, max_chars: int) -> List[str]:
     """Splittet Text in Chunks mit max_chars Zeichen-Grenze (zeilenweise)."""
@@ -109,13 +170,19 @@ def chunk_text(text: str, max_chars: int) -> List[str]:
     buffer: List[str] = []
     current_len = 0
 
-    for line in text.split("\n"):
-        if current_len + len(line) > max_chars and buffer:
+    for line in text.splitlines():
+        line = line.rstrip("\n")
+        if not line and not buffer:
+            # Leere Zeilen am Anfang ignorieren
+            continue
+
+        if current_len + len(line) + 1 > max_chars and buffer:
             chunks.append("\n".join(buffer))
             buffer = []
             current_len = 0
+
         buffer.append(line)
-        current_len += len(line)
+        current_len += len(line) + 1
 
     if buffer:
         chunks.append("\n".join(buffer))
@@ -123,8 +190,9 @@ def chunk_text(text: str, max_chars: int) -> List[str]:
     logger.info("Total chunks created: %d", len(chunks))
     return chunks
 
+
 # =============================================================================
-# CHUNK-PROMPT UND LLM-CALL PRO CHUNK
+# LLM PROMPTS
 # =============================================================================
 
 CHUNK_PROMPT = """
@@ -142,6 +210,37 @@ Return valid JSON:
 
 No explanations. No comments. JSON only.
 """
+
+UBO_PROMPT = """
+You will receive two arrays:
+1. entities
+2. relationships
+
+Your task:
+- compute UBOs
+- compute ownership/control chains
+- detect ambiguities
+- produce final KYC graph
+
+Return valid JSON:
+{
+  "entities": [...],
+  "relationships": [...],
+  "ubo_analysis": {
+    "ubo_list": [...],
+    "chains": [...],
+    "notes": [...]
+  }
+}
+
+No explanations. No comments. JSON only.
+"""
+
+
+# =============================================================================
+# LLM CALLS
+# =============================================================================
+
 
 async def llm_process_chunk(chunk_text: str) -> Dict[str, Any]:
     """Verarbeitet einen Chunk mit GPT-5.2 und gibt Entities/Relationships zurück."""
@@ -162,17 +261,14 @@ async def llm_process_chunk(chunk_text: str) -> Dict[str, Any]:
 
     try:
         data = json.loads(raw)
+        if not isinstance(data, dict):
+            raise ValueError("Chunk result is not a JSON object")
+        return data
     except Exception as e:
         logger.error("Failed to parse chunk JSON: %s; raw start: %r", e, raw[:400])
-        data = {"entities": [], "relationships": []}
+        # Fallback: leere Struktur
+        return {"entities": [], "relationships": []}
 
-    data.setdefault("entities", [])
-    data.setdefault("relationships", [])
-    return data
-
-# =============================================================================
-# ENTITY & RELATIONSHIP MERGING (ROBUSTER)
-# =============================================================================
 
 def _normalize_entity(e: Any) -> Dict[str, Any] | None:
     """
@@ -235,9 +331,8 @@ def _normalize_relationship(r: Any) -> Dict[str, Any] | None:
 
 
 def merge_relationships(list_of_lists: List[List[Dict]]) -> List[Dict]:
-    """Führt Relationships aus allen Chunks zusammen, entfernt Duplikate, robust gegen kaputte Einträge."""
-    rels: List[Dict] = []
-    seen = set()
+    """Führt Relationships aus allen Chunks zusammen, robust gegen kaputte Einträge."""
+    merged: List[Dict] = []
     skipped = 0
 
     for block in list_of_lists:
@@ -246,43 +341,11 @@ def merge_relationships(list_of_lists: List[List[Dict]]) -> List[Dict]:
             if r is None:
                 skipped += 1
                 continue
+            merged.append(r)
 
-            key = (
-                str(r.get("from", "")),
-                str(r.get("to", "")),
-                str(r.get("type", "")),
-                str(r.get("share_or_vote_percentage")),
-            )
-            if key not in seen:
-                seen.add(key)
-                rels.append(r)
+    logger.info("Merged relationships: %d (skipped: %d)", len(merged), skipped)
+    return merged
 
-    logger.info("Merged relationships: %d (skipped: %d)", len(rels), skipped)
-    return rels
-
-# =============================================================================
-# FINALER UBO-RUN
-# =============================================================================
-
-UBO_PROMPT = """
-You will receive two arrays:
-1. entities
-2. relationships
-
-Your task:
-- compute UBOs
-- compute ownership/control chains
-- detect ambiguities
-- produce final KYC graph
-
-Return valid JSON:
-{
-  "entities": [...],
-  "relationships": [...],
-  "ubo_analysis": {...},
-  "ambiguities": [...]
-}
-"""
 
 async def llm_final_ubo(entities: List[Dict], relationships: List[Dict]) -> Dict:
     """Finaler GPT-5.2-Call für UBO-Analyse und Gesamtgraph."""
@@ -312,18 +375,20 @@ async def llm_final_ubo(entities: List[Dict], relationships: List[Dict]) -> Dict
         logger.error("Failed to parse final UBO JSON: %s; raw start: %r", e, txt[:400])
         raise HTTPException(
             status_code=500,
-            detail="Model did not return valid JSON for final UBO analysis.",
+            detail="Fehler bei der finalen UBO-Auswertung (kein gültiges JSON).",
         )
 
+
 # =============================================================================
-# MAIN ENDPOINT
+# API ENDPOINTS
 # =============================================================================
+
 
 @app.post("/extract")
 async def extract(files: List[UploadFile] = File(...)):
     """
-    Nimmt ein oder mehrere Dateien entgegen, extrahiert Text, chunked ihn,
-    ruft GPT-5.2 parallel auf und berechnet danach final die UBO-Struktur.
+    Nimmt ein oder mehrere Dateien entgegen, extrahiert Text (PDF, TXT, DOCX, PPTX, Bilder),
+    chunked ihn, ruft GPT-5.2 parallel auf und berechnet danach final die UBO-Struktur.
     Antwortformat ist kompatibel zum Frontend: {"json": "<pretty JSON string>"}.
     """
     if not files:
@@ -339,7 +404,7 @@ async def extract(files: List[UploadFile] = File(...)):
         if filename_lower.endswith(".pdf") or content_type == "application/pdf":
             text = extract_best_text(raw)
         else:
-            text = extract_text_from_generic_bytes(raw)
+            text = extract_text_from_generic_bytes(raw, filename_lower, content_type)
 
         full_text += "\n" + text
 
@@ -372,9 +437,11 @@ async def extract(files: List[UploadFile] = File(...)):
     pretty = json.dumps(final_output, ensure_ascii=False, indent=2)
     return JSONResponse({"json": pretty})
 
+
 # =============================================================================
 # ROOT
 # =============================================================================
+
 
 @app.get("/")
 def root():

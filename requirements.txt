@@ -7,3 +7,5 @@ pillow
 python-multipart
 openai>=1.0.0
 tqdm
+python-docx
+python-pptx
