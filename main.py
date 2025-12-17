@@ -22,7 +22,7 @@ from fastapi.concurrency import run_in_threadpool
 # =============================================================================
 
 PARALLEL_LLM_CALLS = 6         # parallele GPT-Calls
-CHUNK_CHAR_LIMIT = 8000        # max. Zeichen pro Chunk (schnellere Calls)
+CHUNK_CHAR_LIMIT = 8000        # max. Zeichen pro Chunk
 FINAL_MODEL = "gpt-5.2"
 
 logging.basicConfig(level=logging.INFO)
@@ -104,7 +104,7 @@ def extract_text_from_generic_bytes(raw: bytes) -> str:
 # =============================================================================
 
 def chunk_text(text: str, max_chars: int) -> List[str]:
-    """Splittet Text in Chunks mit max_chars Zeichen-Grenze (Zeilenweise)."""
+    """Splittet Text in Chunks mit max_chars Zeichen-Grenze (zeilenweise)."""
     chunks: List[str] = []
     buffer: List[str] = []
     current_len = 0
@@ -164,10 +164,8 @@ async def llm_process_chunk(chunk_text: str) -> Dict[str, Any]:
         data = json.loads(raw)
     except Exception as e:
         logger.error("Failed to parse chunk JSON: %s; raw start: %r", e, raw[:400])
-        # Chunk ignorieren, statt gesamten Request zu killen
         data = {"entities": [], "relationships": []}
 
-    # Sicherheit: Keys garantieren
     data.setdefault("entities", [])
     data.setdefault("relationships", [])
     return data
@@ -272,6 +270,7 @@ async def extract(files: List[UploadFile] = File(...)):
     """
     Nimmt ein oder mehrere Dateien entgegen, extrahiert Text, chunked ihn,
     ruft GPT-5.2 parallel auf und berechnet danach final die UBO-Struktur.
+    Antwortformat ist kompatibel zum Frontend: {"json": "<pretty JSON string>"}.
     """
     if not files:
         raise HTTPException(status_code=400, detail="No files uploaded.")
@@ -297,7 +296,6 @@ async def extract(files: List[UploadFile] = File(...)):
     chunks = chunk_text(full_text, CHUNK_CHAR_LIMIT)
 
     # 3) Parallele Chunk-Verarbeitung (Entities + Relationships)
-    #    (Begrenzung auf PARALLEL_LLM_CALLS via Semaphor)
     sem = asyncio.Semaphore(PARALLEL_LLM_CALLS)
 
     async def guarded_chunk_call(c: str) -> Dict[str, Any]:
@@ -316,8 +314,9 @@ async def extract(files: List[UploadFile] = File(...)):
     # 4) Finaler UBO-Lauf
     final_output = await llm_final_ubo(flat_entities, flat_relationships)
 
-    # Frontend erwartet ein JSON-Objekt → direkt zurückgeben
-    return JSONResponse(final_output)
+    # Frontend-kompatibel: JSON als String im Feld "json"
+    pretty = json.dumps(final_output, ensure_ascii=False, indent=2)
+    return JSONResponse({"json": pretty})
 
 # =============================================================================
 # ROOT
