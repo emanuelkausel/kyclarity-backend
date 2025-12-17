@@ -4,6 +4,7 @@ import json
 import logging
 import asyncio
 from typing import List, Dict, Any
+
 from fastapi import FastAPI, UploadFile, File, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -11,7 +12,7 @@ from fastapi.responses import JSONResponse
 import pdfplumber
 import pytesseract
 from pdf2image import convert_from_bytes
-from PIL import Image
+from PIL import Image  # benötigt von pdf2image / Pillow
 
 from openai import OpenAI
 from fastapi.concurrency import run_in_threadpool
@@ -20,8 +21,8 @@ from fastapi.concurrency import run_in_threadpool
 # CONFIG
 # =============================================================================
 
-PARALLEL_LLM_CALLS = 6            # <—— deine Wahl
-CHUNK_CHAR_LIMIT = 8000           # viel kleiner = viel schneller
+PARALLEL_LLM_CALLS = 6         # parallele GPT-Calls
+CHUNK_CHAR_LIMIT = 8000        # max. Zeichen pro Chunk (schnellere Calls)
 FINAL_MODEL = "gpt-5.2"
 
 logging.basicConfig(level=logging.INFO)
@@ -30,7 +31,7 @@ logger = logging.getLogger("kyclarity")
 client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
 
 # =============================================================================
-# FASTAPI
+# FASTAPI APP
 # =============================================================================
 
 app = FastAPI(title="KYClarity Ultra-Fast Backend")
@@ -48,9 +49,15 @@ app.add_middleware(
 # =============================================================================
 
 def extract_text_with_pdfplumber(pdf_bytes: bytes) -> List[str]:
+    """Seitenweise Text mit pdfplumber extrahieren."""
     try:
         with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
             pages = [page.extract_text() or "" for page in pdf.pages]
+        logger.info(
+            "pdfplumber: %d Seiten, %d Zeichen",
+            len(pages),
+            sum(len(p) for p in pages),
+        )
         return pages
     except Exception as e:
         logger.error(f"pdfplumber error: {e}")
@@ -58,9 +65,15 @@ def extract_text_with_pdfplumber(pdf_bytes: bytes) -> List[str]:
 
 
 def extract_text_with_ocr(pdf_bytes: bytes, lang="deu+eng") -> List[str]:
+    """OCR-Fallback mit Tesseract."""
     try:
         images = convert_from_bytes(pdf_bytes)
         texts = [pytesseract.image_to_string(img, lang=lang) for img in images]
+        logger.info(
+            "OCR: %d Seiten, %d Zeichen",
+            len(texts),
+            sum(len(t) for t in texts),
+        )
         return texts
     except Exception as e:
         logger.error(f"OCR error: {e}")
@@ -68,17 +81,22 @@ def extract_text_with_ocr(pdf_bytes: bytes, lang="deu+eng") -> List[str]:
 
 
 def extract_best_text(pdf_bytes: bytes) -> str:
-    text = "\n".join(extract_text_with_pdfplumber(pdf_bytes))
-    if len(text.strip()) > 300:
-        return text
-    ocr = "\n".join(extract_text_with_ocr(pdf_bytes))
-    return ocr
+    """Erst pdfplumber, bei zu wenig Text OCR-Fallback."""
+    plumber_text = "\n".join(extract_text_with_pdfplumber(pdf_bytes))
+    if len(plumber_text.strip()) > 300:
+        logger.info("extract_best_text: pdfplumber ausreichend (%d Zeichen)", len(plumber_text))
+        return plumber_text
+
+    logger.info("extract_best_text: pdfplumber zu wenig, OCR-Fallback")
+    ocr_text = "\n".join(extract_text_with_ocr(pdf_bytes))
+    return ocr_text
 
 
 def extract_text_from_generic_bytes(raw: bytes) -> str:
+    """Fallback für Nicht-PDF-Dateien."""
     try:
         return raw.decode("utf-8")
-    except:
+    except UnicodeDecodeError:
         return raw.decode("utf-8", errors="ignore")
 
 # =============================================================================
@@ -86,12 +104,13 @@ def extract_text_from_generic_bytes(raw: bytes) -> str:
 # =============================================================================
 
 def chunk_text(text: str, max_chars: int) -> List[str]:
-    chunks = []
-    buffer = []
-
+    """Splittet Text in Chunks mit max_chars Zeichen-Grenze (Zeilenweise)."""
+    chunks: List[str] = []
+    buffer: List[str] = []
     current_len = 0
+
     for line in text.split("\n"):
-        if current_len + len(line) > max_chars:
+        if current_len + len(line) > max_chars and buffer:
             chunks.append("\n".join(buffer))
             buffer = []
             current_len = 0
@@ -101,11 +120,11 @@ def chunk_text(text: str, max_chars: int) -> List[str]:
     if buffer:
         chunks.append("\n".join(buffer))
 
-    logger.info(f"Total chunks created: {len(chunks)}")
+    logger.info("Total chunks created: %d", len(chunks))
     return chunks
 
 # =============================================================================
-# PARALLEL GPT CALL (ENTITIES + RELATIONSHIPS)
+# CHUNK-PROMPT UND LLM-CALL PRO CHUNK
 # =============================================================================
 
 CHUNK_PROMPT = """
@@ -125,38 +144,53 @@ No explanations. No comments. JSON only.
 """
 
 async def llm_process_chunk(chunk_text: str) -> Dict[str, Any]:
+    """Verarbeitet einen Chunk mit GPT-5.2 und gibt Entities/Relationships zurück."""
+
     def _call():
         response = client.chat.completions.create(
             model=FINAL_MODEL,
+            response_format={"type": "json_object"},
+            temperature=0,
             messages=[
                 {"role": "system", "content": CHUNK_PROMPT},
                 {"role": "user", "content": chunk_text},
             ],
         )
-        return response.choices[0].message.content
+        return response.choices[0].message.content or ""
 
     raw = await run_in_threadpool(_call)
+
     try:
-        return json.loads(raw)
-    except:
-        return {"entities": [], "relationships": []}
+        data = json.loads(raw)
+    except Exception as e:
+        logger.error("Failed to parse chunk JSON: %s; raw start: %r", e, raw[:400])
+        # Chunk ignorieren, statt gesamten Request zu killen
+        data = {"entities": [], "relationships": []}
+
+    # Sicherheit: Keys garantieren
+    data.setdefault("entities", [])
+    data.setdefault("relationships", [])
+    return data
 
 # =============================================================================
 # ENTITY & RELATIONSHIP MERGING
 # =============================================================================
 
 def merge_entities(list_of_lists: List[List[Dict]]) -> List[Dict]:
-    merged = {}
+    """Führt Entities aus allen Chunks zusammen (simple Key: name+type)."""
+    merged: Dict[tuple, Dict] = {}
     for block in list_of_lists:
         for e in block:
             key = (e.get("name", "").lower(), e.get("type", ""))
             if key not in merged:
                 merged[key] = e
+    logger.info("Merged entities: %d", len(merged))
     return list(merged.values())
 
 
 def merge_relationships(list_of_lists: List[List[Dict]]) -> List[Dict]:
-    rels = []
+    """Führt Relationships aus allen Chunks zusammen, entfernt Duplikate."""
+    rels: List[Dict] = []
     seen = set()
 
     for block in list_of_lists:
@@ -171,10 +205,11 @@ def merge_relationships(list_of_lists: List[List[Dict]]) -> List[Dict]:
                 seen.add(key)
                 rels.append(r)
 
+    logger.info("Merged relationships: %d", len(rels))
     return rels
 
 # =============================================================================
-# FINAL UBO RUN
+# FINALER UBO-RUN
 # =============================================================================
 
 UBO_PROMPT = """
@@ -198,6 +233,8 @@ Return valid JSON:
 """
 
 async def llm_final_ubo(entities: List[Dict], relationships: List[Dict]) -> Dict:
+    """Finaler GPT-5.2-Call für UBO-Analyse und Gesamtgraph."""
+
     payload = {
         "entities": entities,
         "relationships": relationships,
@@ -206,15 +243,25 @@ async def llm_final_ubo(entities: List[Dict], relationships: List[Dict]) -> Dict
     def _call():
         response = client.chat.completions.create(
             model=FINAL_MODEL,
+            response_format={"type": "json_object"},
+            temperature=0,
             messages=[
                 {"role": "system", "content": UBO_PROMPT},
                 {"role": "user", "content": json.dumps(payload)},
             ],
         )
-        return response.choices[0].message.content
+        return response.choices[0].message.content or ""
 
     txt = await run_in_threadpool(_call)
-    return json.loads(txt)
+
+    try:
+        return json.loads(txt)
+    except Exception as e:
+        logger.error("Failed to parse final UBO JSON: %s; raw start: %r", e, txt[:400])
+        raise HTTPException(
+            status_code=500,
+            detail="Model did not return valid JSON for final UBO analysis.",
+        )
 
 # =============================================================================
 # MAIN ENDPOINT
@@ -222,13 +269,21 @@ async def llm_final_ubo(entities: List[Dict], relationships: List[Dict]) -> Dict
 
 @app.post("/extract")
 async def extract(files: List[UploadFile] = File(...)):
+    """
+    Nimmt ein oder mehrere Dateien entgegen, extrahiert Text, chunked ihn,
+    ruft GPT-5.2 parallel auf und berechnet danach final die UBO-Struktur.
+    """
+    if not files:
+        raise HTTPException(status_code=400, detail="No files uploaded.")
 
-    # 1. RAW TEXT EXTRACTION
+    # 1) Text extrahieren
     full_text = ""
-
     for f in files:
         raw = await f.read()
-        if f.filename.lower().endswith(".pdf"):
+        filename_lower = (f.filename or "").lower()
+        content_type = (f.content_type or "").lower()
+
+        if filename_lower.endswith(".pdf") or content_type == "application/pdf":
             text = extract_best_text(raw)
         else:
             text = extract_text_from_generic_bytes(raw)
@@ -236,24 +291,32 @@ async def extract(files: List[UploadFile] = File(...)):
         full_text += "\n" + text
 
     if len(full_text.strip()) < 10:
-        raise HTTPException(400, "Kein Text extrahierbar.")
+        raise HTTPException(status_code=400, detail="Kein Text extrahierbar.")
 
-    # 2. CHUNKING
+    # 2) Chunking
     chunks = chunk_text(full_text, CHUNK_CHAR_LIMIT)
 
-    # 3. PARALLEL GPT CALLS (ENTITIES + RELATIONSHIPS)
-    tasks = [llm_process_chunk(c) for c in chunks]
+    # 3) Parallele Chunk-Verarbeitung (Entities + Relationships)
+    #    (Begrenzung auf PARALLEL_LLM_CALLS via Semaphor)
+    sem = asyncio.Semaphore(PARALLEL_LLM_CALLS)
+
+    async def guarded_chunk_call(c: str) -> Dict[str, Any]:
+        async with sem:
+            return await llm_process_chunk(c)
+
+    tasks = [guarded_chunk_call(c) for c in chunks]
     results = await asyncio.gather(*tasks)
 
-    all_entities = [r.get("entities", []) for r in results]
-    all_relationships = [r.get("relationships", []) for r in results]
+    all_entities_lists = [r.get("entities", []) for r in results]
+    all_relationship_lists = [r.get("relationships", []) for r in results]
 
-    flat_entities = merge_entities(all_entities)
-    flat_relationships = merge_relationships(all_relationships)
+    flat_entities = merge_entities(all_entities_lists)
+    flat_relationships = merge_relationships(all_relationship_lists)
 
-    # 4. FINAL UBO RUN
+    # 4) Finaler UBO-Lauf
     final_output = await llm_final_ubo(flat_entities, flat_relationships)
 
+    # Frontend erwartet ein JSON-Objekt → direkt zurückgeben
     return JSONResponse(final_output)
 
 # =============================================================================
