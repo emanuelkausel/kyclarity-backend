@@ -10,14 +10,17 @@ from fastapi import FastAPI, UploadFile, File, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from openai import OpenAI
 
+import asyncio
+from fastapi.concurrency import run_in_threadpool
+
 # -----------------------------------------------------------------------------
 # Logging
 # -----------------------------------------------------------------------------
 logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("kyclarity")
 
 # -----------------------------------------------------------------------------
-# FastAPI + OpenAI Client
+# FastAPI App und OpenAI-Client
 # -----------------------------------------------------------------------------
 app = FastAPI(title="KYClarity Backend", version="1.0")
 
@@ -25,83 +28,117 @@ client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # Frontend läuft extern (z.B. kyclarity.ai)
+    allow_origins=["*"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
 # -----------------------------------------------------------------------------
-# Hilfsfunktionen: Text-Extraktion (aus old_main.py, vereinfacht)
+# Extraktionsfunktionen
 # -----------------------------------------------------------------------------
 def extract_text_with_pdfplumber(pdf_bytes: bytes) -> List[str]:
     """
-    Extrahiert pro Seite Text mit pdfplumber.
-    Rückgabe: Liste von Seitentexten.
+    Extrahiert Text aus einem PDF mithilfe von pdfplumber.
+    Gibt eine Liste der Seitentexte zurück.
     """
     texts: List[str] = []
-    with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
-        for page in pdf.pages:
-            txt = page.extract_text() or ""
-            texts.append(txt)
+    try:
+        with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
+            for i, page in enumerate(pdf.pages):
+                page_text = page.extract_text() or ""
+                texts.append(page_text)
+        logger.info(
+            "pdfplumber hat %d Seiten mit insgesamt %d Zeichen extrahiert.",
+            len(texts),
+            sum(len(t) for t in texts),
+        )
+    except Exception as e:
+        logger.exception("Fehler bei pdfplumber: %s", e)
     return texts
 
 
 def extract_text_with_ocr(pdf_bytes: bytes, lang: str = "deu+eng") -> List[str]:
     """
-    OCR-Fallback mit pdf2image + Tesseract.
-    Rückgabe: Liste von Seitentexten.
+    OCR-Fallback mit Tesseract, wenn das PDF im Wesentlichen
+    nur gescannte Bilder enthält.
     """
     texts: List[str] = []
-    images = convert_from_bytes(pdf_bytes)
-    for idx, img in enumerate(images):
-        logger.info("Starte OCR für Seite %d", idx + 1)
-        txt = pytesseract.image_to_string(img, lang=lang)
-        texts.append(txt or "")
+    try:
+        images = convert_from_bytes(pdf_bytes)
+        for idx, img in enumerate(images):
+            txt = pytesseract.image_to_string(img, lang=lang)
+            texts.append(txt)
+        logger.info(
+            "OCR hat %d Seiten mit insgesamt %d Zeichen extrahiert.",
+            len(texts),
+            sum(len(t) for t in texts),
+        )
+    except Exception as e:
+        logger.exception("Fehler bei der OCR-Extraktion: %s", e)
     return texts
+
+
+def detect_if_text_too_sparse(texts: List[str], min_total_chars: int = 200) -> bool:
+    """
+    Entscheidet heuristisch, ob der von pdfplumber extrahierte Text
+    zu spärlich ist und deshalb OCR als Fallback genutzt werden sollte.
+    """
+    total_chars = sum(len(t or "") for t in texts)
+    logger.info("pdfplumber hat insgesamt %d Zeichen geliefert.", total_chars)
+    return total_chars < min_total_chars
 
 
 def extract_best_text(pdf_bytes: bytes) -> Dict[str, Any]:
     """
-    Kombiniert pdfplumber und OCR:
-    - Erst pdfplumber
-    - Wenn sehr wenig Text, Fallback auf OCR.
-    Rückgabe: { "texts": [...], "method": str, "warnings": [...] }
+    Versucht zuerst pdfplumber. Wenn zu wenig Text extrahiert wird,
+    wird auf OCR zurückgefallen. Es wird zusätzlich ein Info-Feld
+    mitgegeben, welche Methode verwendet wurde und welche Warnungen es gibt.
     """
+    warnings: List[str] = []
+
     plumber_texts = extract_text_with_pdfplumber(pdf_bytes)
-    plumber_joined = "\n".join(plumber_texts).strip()
-
-    result: Dict[str, Any] = {
-        "texts": plumber_texts,
-        "method": "pdfplumber",
-        "warnings": [],
-    }
-
-    # Heuristik: wenn fast kein Text → OCR
-    if len(plumber_joined) < 200:
-        logger.info(
-            "Wenig Text via pdfplumber gefunden (%d Zeichen) – Fallback auf OCR",
-            len(plumber_joined),
-        )
+    if not plumber_texts:
+        warnings.append("pdfplumber konnte keinen Text extrahieren; OCR wird erzwungen.")
         ocr_texts = extract_text_with_ocr(pdf_bytes)
-        result["texts"] = ocr_texts
-        result["method"] = "ocr"
-        result["warnings"].append(
-            "pdfplumber lieferte wenig Text – OCR-Fallback verwendet."
-        )
+        method = "ocr"
+        texts = ocr_texts
     else:
-        logger.info(
-            "pdfplumber hat ausreichend Text geliefert (%d Zeichen).",
-            len(plumber_joined),
-        )
+        if detect_if_text_too_sparse(plumber_texts):
+            warnings.append(
+                "pdfplumber hat sehr wenig Text extrahiert; OCR wird ergänzend genutzt."
+            )
+            ocr_texts = extract_text_with_ocr(pdf_bytes)
+            combined = []
+            max_len = max(len(plumber_texts), len(ocr_texts))
+            for i in range(max_len):
+                text_p = plumber_texts[i] if i < len(plumber_texts) else ""
+                text_o = ocr_texts[i] if i < len(ocr_texts) else ""
+                combined.append(text_p + "\n\n[OCR-Fallback]\n\n" + text_o)
+            method = "pdfplumber+ocr"
+            texts = combined
+        else:
+            method = "pdfplumber"
+            texts = plumber_texts
 
-    return result
+    total_chars = sum(len(t) for t in texts)
+    logger.info(
+        "extract_best_text verwendet Methode '%s' mit %d Zeichen Gesamttext.",
+        method,
+        total_chars,
+    )
+
+    return {
+        "texts": texts,
+        "method": method,
+        "warnings": warnings,
+    }
 
 
 def extract_text_from_generic_bytes(raw_data: bytes) -> str:
     """
-    Fallback-Extraktion für Nicht-PDFs.
-    Nimmt textähnlichen Inhalt an und decodiert als UTF-8.
+    Fallback für Nicht-PDF-Dateien (z. B. TXT, einfache DOCX-Payloads etc.).
+    Versucht UTF-8 zu dekodieren, ignoriert notfalls fehlerhafte Bytes.
     """
     try:
         return raw_data.decode("utf-8")
@@ -117,6 +154,7 @@ FINAL_PROMPT = """
 You will receive one or multiple uploaded documents in arbitrary formats
 (PDF, Word, PowerPoint, images/scans, diagrams). The documents are related
 to KYC, corporate structures, M&A or similar legal/financial contexts.
+
 They may be in any major Western language (e.g. English, German, French,
 Spanish, Italian, Portuguese, Dutch). Your task is to automatically
 detect the language, understand the content, and extract all relevant
@@ -133,78 +171,79 @@ Extract the following elements comprehensively and consistently:
      - name
      - type (e.g. "company", "person", "foundation", "trust", "fund", "other")
      - jurisdiction (if identifiable)
-     - roles (e.g. shareholder, director, trustee, settlor, beneficiary)
-     - identifiers (e.g. registration numbers, LEI, FN, HRB, etc.)
-     - any additional relevant attributes (address, notes, etc.)
+     - roles (e.g. "shareholder", "director", "beneficial owner", "trustee", ...)
+     - identifiers (e.g. company register number, date of birth)
+     - additional_attributes for all other relevant details
 
 2. Relationships
-   - Shareholding relationships with percentages
-   - Control relationships (voting rights, control contracts, trusts, nominees)
-   - Management relationships (director, Geschäftsführer, CEO, board members)
-   - UBO / beneficial ownership paths
-   - For each relationship, include at least:
-     - from (id of source entity or person)
-     - to (id of target entity or person)
-     - type (e.g. "shareholder", "ubo", "director", "board_member",
-             "trustee", "beneficiary", "control_agreement", "other")
-     - share_or_vote_percentage (if applicable, otherwise null)
-     - description (short textual explanation of the relationship)
+   - Shareholding and control relationships (including percentages of shares/votes)
+   - Appointment relationships (e.g. directors, managing directors, proxies, trustees)
+   - Contractual relationships (e.g. trust deeds, shareholder agreements)
+   - For each relationship:
+     - from (entity/person id)
+     - to (entity/person id)
+     - type (e.g. "owns", "controls", "directs", "trustee_of")
+     - share_or_vote_percentage if applicable
+     - description (human-readable summary in the original language of the document)
 
-3. UBO analysis (ubo_analysis)
-   - Identify all Ultimate Beneficial Owners where possible
-   - For each UBO, provide:
-     - the person id
-     - the entities they ultimately own/control
-     - the effective ownership percentage per entity (including indirect chains)
-     - reasoning / key ownership paths in concise text
-   - If UBOs cannot be clearly determined, explain why and list candidates.
+3. UBO analysis
+   - Determine all ultimate beneficial owners (natural persons).
+   - For each UBO:
+     - person_id
+     - ultimate_ownerships: list of objects containing:
+       - entity_id
+       - effective_ownership_percentage
+       - reasoning (short textual explanation how this percentage was derived)
+   - Also include:
+     - candidates: persons that might be UBOs but where the evidence is unclear
+     - notes: general remarks about the UBO situation
 
-4. Ambiguities
-   - List unclear, contradictory, or incomplete pieces of information
-   - For each ambiguity, provide:
-     - a short description
-     - which entities/relationships are affected
-     - what additional information would resolve the ambiguity
+4. Ambiguities and missing information
+   - List any unclear or missing details relevant for KYC and UBO analysis
+     (e.g. unreadable parts, references to external documents, unclear control structures).
+   - For each ambiguity:
+     - description
+     - affected_entities_or_relationships: list of ids or textual references
+     - additional_information_needed: suggestion what further info is required
 
-Output format (VERY IMPORTANT):
-Return ONLY and EXCLUSIVELY the following JSON structure, with all four
-top-level keys present:
+Output format:
+Return a single valid JSON object with the following top-level structure:
 
 {
   "entities": [...],
   "relationships": [...],
-  "ubo_analysis": {...},
+  "ubo_analysis": {
+    "ubos": [...],
+    "candidates": [...],
+    "notes": "..."
+  },
   "ambiguities": [...]
 }
 
-Rules:
-- The top-level value MUST be valid JSON.
-- Do not wrap the JSON in backticks or markdown.
-- Do not add any explanation or text outside the JSON.
-- Ensure that all relationship.from and relationship.to values reference
-  valid entity ids defined in the entities array.
-- Consolidate information across all uploaded files.
-- Apply identical logic regardless of the source language or document type
-  (contracts, registers, organigrams, term sheets, etc.).
+Requirements:
+- The JSON MUST be syntactically valid.
+- Use double quotes for all keys and string values.
+- Do NOT include any explanation outside of the JSON.
+- Preserve person and company names exactly as they appear in the documents.
+- Where the language is not English, keep the descriptions in that language.
+- If information cannot be determined, omit the field or use null rather than guessing wildly.
 """
 
 
 # -----------------------------------------------------------------------------
-# Einheitlicher Endpoint für dein Frontend (index.html)
+# Endpoints
 # -----------------------------------------------------------------------------
+@app.get("/")
+def health_check():
+    return {"status": "ok", "service": "kyclarity-backend"}
+
+
 @app.post("/extract")
-async def extract(files: list[UploadFile] = File(...)):
+async def extract(files: List[UploadFile] = File(...)):
     """
-    Nimmt eine oder mehrere Dateien vom Frontend entgegen
-    (FormData-Feldname: "files") und gibt einen JSON-String
-    unter dem Key "json" zurück.
-
-    Passt zu deinem index.html, das:
-    - Drag & Drop / File-Input verwendet
-    - einen POST auf /extract macht
-    - die Response als { "json": "<JSON-String>" } erwartet.
+    Nimmt ein oder mehrere Dateien entgegen, extrahiert Text (inkl. OCR) und
+    ruft das LLM auf, um die KYC-Struktur als JSON zurückzugeben.
     """
-
     if not files:
         raise HTTPException(status_code=400, detail="No files uploaded.")
 
@@ -233,8 +272,14 @@ async def extract(files: list[UploadFile] = File(...)):
             )
             text_content = header + joined_text
         else:
-            # Generischer Fallback für Text-/Sonstige Dateien
+            # Generischer Fallback: versuche, als UTF-8 Text zu dekodieren
             decoded = extract_text_from_generic_bytes(raw_data)
+            logger.info(
+                "Nicht-PDF-Datei '%s' (%s) mit %d Zeichen dekodiert.",
+                f.filename,
+                f.content_type,
+                len(decoded),
+            )
             text_content = (
                 f"Filename: {f.filename}\n"
                 f"MIME type: {f.content_type}\n\n"
@@ -248,12 +293,15 @@ async def extract(files: list[UploadFile] = File(...)):
             }
         )
 
-    # LLM-Aufruf
+    # LLM-Aufruf (im Threadpool, damit der Server während langer Requests responsiv bleibt)
     try:
-        response = client.chat.completions.create(
-            model="gpt-5.1",
-            messages=messages,
-        )
+        def _call_openai():
+            return client.chat.completions.create(
+                model="gpt-5.2",
+                messages=messages,
+            )
+
+        response = await run_in_threadpool(_call_openai)
     except Exception as e:
         logger.exception("Fehler beim OpenAI-Aufruf")
         raise HTTPException(
