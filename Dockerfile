@@ -1,0 +1,24 @@
+# Basis-Image
+FROM python:3.12-slim
+
+# System-Packages installieren (wichtig für OCR!)
+RUN apt-get update && apt-get install -y \
+    tesseract-ocr \
+    tesseract-ocr-deu \
+    tesseract-ocr-eng \
+    poppler-utils \
+    && apt-get clean \
+    && rm -rf /var/lib/apt/lists/*
+
+# Arbeitsverzeichnis setzen
+WORKDIR /app
+
+# Requirements installieren
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+
+# Restlichen Code kopieren
+COPY . .
+
+# Start Command für Render
+CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]

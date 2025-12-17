@@ -1,0 +1,18 @@
+services:
+  - type: web
+    name: kyclarity-backend
+    env: docker
+    plan: standard
+    region: frankfurt
+
+    dockerfilePath: ./Dockerfile
+
+    healthCheckPath: /docs
+
+    autoDeploy: true
+
+    envVars:
+      - key: PYTHONUNBUFFERED
+        value: "1"
+      - key: OPENAI_API_KEY
+        sync: false
