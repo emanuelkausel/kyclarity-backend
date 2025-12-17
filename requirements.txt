@@ -3,6 +3,7 @@ uvicorn[standard]
 pdfplumber
 pytesseract
 pdf2image
-pydantic
-openai>=1.0.0
+pillow
 python-multipart
+openai>=1.0.0
+tqdm

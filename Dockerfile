@@ -1,24 +1,24 @@
-# Basis-Image
 FROM python:3.12-slim
 
-# System-Packages installieren (wichtig für OCR!)
+# System Dependencies (OCR + PDF rendering)
 RUN apt-get update && apt-get install -y \
     tesseract-ocr \
     tesseract-ocr-deu \
     tesseract-ocr-eng \
     poppler-utils \
+    libgl1 \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 
-# Arbeitsverzeichnis setzen
+# Working directory
 WORKDIR /app
 
-# Requirements installieren
+# Install Python packages
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Restlichen Code kopieren
+# Copy application
 COPY . .
 
-# Start Command für Render
+# Uvicorn Start (1 worker is correct because GPT-calls run in threads)
 CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]
