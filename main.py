@@ -171,39 +171,93 @@ async def llm_process_chunk(chunk_text: str) -> Dict[str, Any]:
     return data
 
 # =============================================================================
-# ENTITY & RELATIONSHIP MERGING
+# ENTITY & RELATIONSHIP MERGING (ROBUSTER)
 # =============================================================================
 
+def _normalize_entity(e: Any) -> Dict[str, Any] | None:
+    """
+    Stellt sicher, dass wir ein Dict haben.
+    - Strings, die JSON enthalten, werden geparst.
+    - Alles andere wird verworfen.
+    """
+    if isinstance(e, dict):
+        return e
+    if isinstance(e, str):
+        # Versuch: vielleicht ist es ein JSON-String
+        try:
+            parsed = json.loads(e)
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            logger.warning("Skipping non-dict entity string: %r", e[:120])
+            return None
+    logger.warning("Skipping non-dict entity of type %s", type(e))
+    return None
+
+
 def merge_entities(list_of_lists: List[List[Dict]]) -> List[Dict]:
-    """Führt Entities aus allen Chunks zusammen (simple Key: name+type)."""
+    """Führt Entities aus allen Chunks zusammen (Key: name+type), robust gegen kaputte Einträge."""
     merged: Dict[tuple, Dict] = {}
+    skipped = 0
+
     for block in list_of_lists:
-        for e in block:
-            key = (e.get("name", "").lower(), e.get("type", ""))
+        for raw_e in block:
+            e = _normalize_entity(raw_e)
+            if e is None:
+                skipped += 1
+                continue
+
+            name = str(e.get("name", "")).strip().lower()
+            etype = str(e.get("type", "")).strip()
+            key = (name, etype)
+
             if key not in merged:
                 merged[key] = e
-    logger.info("Merged entities: %d", len(merged))
+
+    logger.info("Merged entities: %d (skipped: %d)", len(merged), skipped)
     return list(merged.values())
 
 
+def _normalize_relationship(r: Any) -> Dict[str, Any] | None:
+    """Wie _normalize_entity, nur für Relationships."""
+    if isinstance(r, dict):
+        return r
+    if isinstance(r, str):
+        try:
+            parsed = json.loads(r)
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            logger.warning("Skipping non-dict relationship string: %r", r[:120])
+            return None
+    logger.warning("Skipping non-dict relationship of type %s", type(r))
+    return None
+
+
 def merge_relationships(list_of_lists: List[List[Dict]]) -> List[Dict]:
-    """Führt Relationships aus allen Chunks zusammen, entfernt Duplikate."""
+    """Führt Relationships aus allen Chunks zusammen, entfernt Duplikate, robust gegen kaputte Einträge."""
     rels: List[Dict] = []
     seen = set()
+    skipped = 0
 
     for block in list_of_lists:
-        for r in block:
+        for raw_r in block:
+            r = _normalize_relationship(raw_r)
+            if r is None:
+                skipped += 1
+                continue
+
             key = (
-                r.get("from", ""),
-                r.get("to", ""),
-                r.get("type", ""),
+                str(r.get("from", "")),
+                str(r.get("to", "")),
+                str(r.get("type", "")),
                 str(r.get("share_or_vote_percentage")),
             )
             if key not in seen:
                 seen.add(key)
                 rels.append(r)
 
-    logger.info("Merged relationships: %d", len(rels))
+    logger.info("Merged relationships: %d (skipped: %d)", len(rels), skipped)
     return rels
 
 # =============================================================================
