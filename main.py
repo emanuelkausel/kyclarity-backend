@@ -3,9 +3,10 @@ import io
 import json
 import logging
 import asyncio
+import secrets
 from typing import List, Dict, Any
 
-from fastapi import FastAPI, UploadFile, File, HTTPException
+from fastapi import FastAPI, UploadFile, File, HTTPException, Header, Depends
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
@@ -32,6 +33,7 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("kyclarity")
 
 client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
+API_KEY = os.getenv("KYCLARITY_API_KEY")
 
 # =============================================================================
 # FASTAPI APP
@@ -383,8 +385,25 @@ async def llm_final_ubo(entities: List[Dict], relationships: List[Dict]) -> Dict
 # API ENDPOINTS
 # =============================================================================
 
+def require_api_key(
+    x_api_key: str | None = Header(default=None, alias="X-API-Key"),
+    authorization: str | None = Header(default=None, alias="Authorization"),
+) -> None:
+    if not API_KEY:
+        raise HTTPException(
+            status_code=500,
+            detail="Server misconfigured: missing KYCLARITY_API_KEY",
+        )
+    token = None
+    if x_api_key:
+        token = x_api_key.strip()
+    elif authorization and authorization.lower().startswith("bearer "):
+        token = authorization.split(None, 1)[1].strip()
+    if not token or not secrets.compare_digest(token, API_KEY):
+        raise HTTPException(status_code=401, detail="Invalid or missing API key")
 
-@app.post("/extract")
+
+@app.post("/extract", dependencies=[Depends(require_api_key)])
 async def extract(files: List[UploadFile] = File(...)):
     """
     Nimmt ein oder mehrere Dateien entgegen, extrahiert Text (PDF, TXT, DOCX, PPTX, Bilder),
