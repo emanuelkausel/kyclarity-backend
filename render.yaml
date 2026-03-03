@@ -16,3 +16,5 @@ services:
         value: "1"
       - key: OPENAI_API_KEY
         sync: false
+      - key: KYCLARITY_API_KEY
+        sync: false

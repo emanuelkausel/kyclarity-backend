@@ -15,9 +15,6 @@ import pytesseract
 from pdf2image import convert_from_bytes
 from PIL import Image  # benötigt von pdf2image / Pillow
 
-from docx import Document
-from pptx import Presentation
-
 from openai import OpenAI
 from fastapi.concurrency import run_in_threadpool
 
@@ -33,7 +30,29 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("kyclarity")
 
 client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
-API_KEY = os.getenv("KYCLARITY_API_KEY")
+
+
+def get_api_key() -> str:
+    return os.getenv("KYCLARITY_API_KEY", "").strip()
+
+
+def is_production_environment() -> bool:
+    env = os.getenv("ENV", "").strip().lower()
+    render = os.getenv("RENDER", "").strip().lower() == "true"
+    return render or env == "production"
+
+
+def validate_runtime_configuration() -> None:
+    api_key = get_api_key()
+    if not api_key:
+        msg = "Missing required environment variable: KYCLARITY_API_KEY"
+        if is_production_environment():
+            logger.critical("%s. Refusing to start in production mode.", msg)
+            raise RuntimeError(msg)
+        logger.warning("%s. Continuing in non-production mode.", msg)
+        return
+
+    logger.info("API key auth is active for /extract endpoint.")
 
 # =============================================================================
 # FASTAPI APP
@@ -48,6 +67,11 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.on_event("startup")
+async def startup_event() -> None:
+    validate_runtime_configuration()
 
 # =============================================================================
 # EXTRACTION — PDF (pdfplumber / OCR)
@@ -125,6 +149,7 @@ def extract_text_from_generic_bytes(raw: bytes, filename: str, content_type: str
     # Word (DOCX)
     if ext == ".docx" or content_type == "application/vnd.openxmlformats-officedocument.wordprocessingml.document":
         try:
+            from docx import Document
             doc = Document(io.BytesIO(raw))
             paragraphs = [p.text for p in doc.paragraphs if p.text.strip()]
             return "\n".join(paragraphs)
@@ -134,6 +159,7 @@ def extract_text_from_generic_bytes(raw: bytes, filename: str, content_type: str
     # PowerPoint (PPTX)
     if ext == ".pptx" or content_type == "application/vnd.openxmlformats-officedocument.presentationml.presentation":
         try:
+            from pptx import Presentation
             prs = Presentation(io.BytesIO(raw))
             texts: List[str] = []
             for slide in prs.slides:
@@ -389,7 +415,8 @@ def require_api_key(
     x_api_key: str | None = Header(default=None, alias="X-API-Key"),
     authorization: str | None = Header(default=None, alias="Authorization"),
 ) -> None:
-    if not API_KEY:
+    api_key = get_api_key()
+    if not api_key:
         raise HTTPException(
             status_code=500,
             detail="Server misconfigured: missing KYCLARITY_API_KEY",
@@ -399,7 +426,8 @@ def require_api_key(
         token = x_api_key.strip()
     elif authorization and authorization.lower().startswith("bearer "):
         token = authorization.split(None, 1)[1].strip()
-    if not token or not secrets.compare_digest(token, API_KEY):
+    if not token or not secrets.compare_digest(token, api_key):
+        logger.warning("Unauthorized request to /extract (invalid or missing API key)")
         raise HTTPException(status_code=401, detail="Invalid or missing API key")
 
 
