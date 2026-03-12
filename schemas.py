@@ -18,12 +18,15 @@ RELATIONSHIP_TYPES = (
     "controls",
     "manages",
     "director_of",
+    "managing_director_of",
     "shareholder_of",
     "beneficiary_of",
     "trustee_of",
     "settlor_of",
     "registered_at",
     "mentioned_in",
+    "merged_with",
+    "absorbed_entity_of",
 )
 CONFIDENCE_LEVELS = ("high", "medium", "low")
 OWNERSHIP_BASIS = ("direct", "indirect", "unknown")
@@ -66,12 +69,15 @@ class Relationship(BaseModel):
         "controls",
         "manages",
         "director_of",
+        "managing_director_of",
         "shareholder_of",
         "beneficiary_of",
         "trustee_of",
         "settlor_of",
         "registered_at",
         "mentioned_in",
+        "merged_with",
+        "absorbed_entity_of",
     ]
     ownership_percent: float | None = None
     ownership_basis: Literal["direct", "indirect", "unknown"]

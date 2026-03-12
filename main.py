@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import defaultdict
 import difflib
 import hashlib
 import io
@@ -135,12 +136,15 @@ Allowed relationship types:
 - controls
 - manages
 - director_of
+- managing_director_of
 - shareholder_of
 - beneficiary_of
 - trustee_of
 - settlor_of
 - registered_at
 - mentioned_in
+- merged_with
+- absorbed_entity_of
 
 Ownership extraction guidance:
 - If text says "X owns 25% of Y", extract a relationship from X to Y with relationship_type="owns" and ownership_percent=25.
@@ -460,10 +464,15 @@ def normalize_ownership_percent(value: Any) -> float | None:
     text = normalize_whitespace(str(value)).lower()
     if not text:
         return None
+    if any(token in text for token in ("eur", "€", "usd", "chf")):
+        return None
     text = text.replace("o/o", "%").replace("°/o", "%")
-    text = re.sub(r"percent(age)?", "%", text)
+    text = re.sub(r"percent(age)?|prozent", "%", text)
+    has_percent_marker = "%" in text
     text = re.sub(r"(?<=\d)\s*[,;]\s*(?=\d)", ".", text)
     text = re.sub(r"(?<=\d)\s*%\s*", "%", text)
+    if not has_percent_marker and not re.fullmatch(r"\d{1,3}(?:[.,]\d{1,4})?", text):
+        return None
     match = re.search(r"(\d{1,3}(?:\.\d{1,3})?)\s*%?", text)
     if not match:
         return None
@@ -474,6 +483,91 @@ def normalize_ownership_percent(value: Any) -> float | None:
     if not 0 <= numeric <= 100:
         return None
     return numeric
+
+
+def parse_euro_amount(value: str | None) -> float | None:
+    text = normalize_whitespace(value or "")
+    if not text:
+        return None
+    match = re.search(r"(?:eur\s*)?(\d{1,3}(?:[.\s]\d{3})*(?:,\d{2})?|\d+(?:,\d{2})?)", text, re.I)
+    if not match:
+        return None
+    amount = match.group(1).replace(" ", "").replace(".", "").replace(",", ".")
+    try:
+        numeric = float(amount)
+    except ValueError:
+        return None
+    return numeric if numeric > 0 else None
+
+
+def strip_person_birth_details(name: str) -> str:
+    cleaned = re.sub(r"\bgeb\.?\s*\d{1,2}[./-]\d{1,2}[./-]\d{2,4}\b", "", name, flags=re.I)
+    cleaned = re.sub(r"\b\d{1,2}[./-]\d{1,2}[./-]\d{2,4}\b", "", cleaned)
+    cleaned = re.sub(r"\bgeboren am\b.*$", "", cleaned, flags=re.I)
+    return normalize_whitespace(cleaned.strip(" ,;:-"))
+
+
+def extract_registration_number(text: str) -> str | None:
+    match = re.search(r"\bFN\s*([0-9]{1,8}[a-z]?)\b", text or "", re.I)
+    return f"FN {match.group(1).upper()}" if match else None
+
+
+def extract_share_capital(segments: list[DocumentSegment]) -> tuple[float | None, str | None]:
+    patterns = [
+        r"stammkapital\s*(?:eur)?\s*([0-9][0-9.\s]*(?:,\d{2})?)",
+        r"eur\s*([0-9][0-9.\s]*(?:,\d{2})?)\s*stammkapital",
+    ]
+    for segment in segments:
+        for pattern in patterns:
+            match = re.search(pattern, segment.text, re.I)
+            if match:
+                amount = parse_euro_amount(match.group(1))
+                if amount is not None:
+                    return amount, normalize_whitespace(match.group(0))
+    return None, None
+
+
+def extract_shareholder_contributions(segments: list[DocumentSegment]) -> list[dict[str, Any]]:
+    contributions: list[dict[str, Any]] = []
+    header_seen = False
+    for segment in segments:
+        lines = [normalize_whitespace(line) for line in segment.text.splitlines() if normalize_whitespace(line)]
+        for line in lines:
+            if re.search(r"gesellschafter/?in.*stammeinlage", line, re.I):
+                header_seen = True
+                continue
+            if re.search(r"stammkapital", line, re.I):
+                continue
+            if not header_seen and not re.search(r"(stammeinlage|hierauf geleistet|gesellschafter|shareholder)", line, re.I):
+                continue
+            amount = parse_euro_amount(line)
+            if amount is None:
+                continue
+            cleaned = re.sub(r"(eur\s*)?[0-9][0-9.\s]*(?:,\d{2})?", "", line, flags=re.I)
+            cleaned = re.sub(r"\bhierauf geleistet\b.*$", "", cleaned, flags=re.I)
+            cleaned = normalize_whitespace(cleaned.strip(" |-:;"))
+            if not cleaned:
+                continue
+            contributions.append(
+                {
+                    "name": cleaned,
+                    "amount": amount,
+                    "evidence_text": line,
+                    "page": segment.page,
+                    "source_file": segment.source_file,
+                }
+            )
+    return contributions
+
+
+def normalize_person_entity(entity: Entity) -> Entity:
+    if entity.entity_type != "person":
+        return entity
+    payload = entity.model_dump()
+    cleaned_name = strip_person_birth_details(entity.name)
+    payload["name"] = cleaned_name or entity.name
+    payload["canonical_name"] = canonicalize_name(strip_person_birth_details(entity.canonical_name or entity.name))
+    return Entity.model_validate(payload)
 
 
 def validate_runtime_configuration() -> None:
@@ -1219,8 +1313,12 @@ async def retry_openai_call(
 
 def normalize_entity(entity: Entity) -> Entity:
     payload = entity.model_dump()
-    payload["canonical_name"] = canonicalize_name(entity.canonical_name or entity.name)
-    payload["name"] = re.sub(r"\s+", " ", entity.name).strip()
+    normalized_name = re.sub(r"\s+", " ", entity.name).strip()
+    if entity.entity_type == "person":
+        normalized_name = strip_person_birth_details(normalized_name) or normalized_name
+    payload["name"] = normalized_name
+    payload["canonical_name"] = canonicalize_name(strip_person_birth_details(entity.canonical_name or normalized_name))
+    payload["registration_number"] = payload.get("registration_number") or extract_registration_number(entity.evidence_text)
     return Entity.model_validate(payload)
 
 
@@ -1533,6 +1631,248 @@ def merge_relationships(relationships: list[Relationship]) -> list[Relationship]
     return list(merged.values())
 
 
+def filter_irrelevant_relationships(relationships: list[Relationship], entities: list[Entity]) -> list[Relationship]:
+    entity_lookup = {entity.name: entity for entity in entities}
+    filtered: list[Relationship] = []
+    for relationship in relationships:
+        target_entity = entity_lookup.get(relationship.to_entity_name)
+        source_entity = entity_lookup.get(relationship.from_entity_name)
+        evidence = (relationship.evidence_text or "").lower()
+        if relationship.relationship_type == "mentioned_in":
+            continue
+        if target_entity and target_entity.entity_type == "government_body":
+            continue
+        if source_entity and source_entity.entity_type == "government_body":
+            continue
+        payload = relationship.model_dump()
+        if relationship.relationship_type == "director_of" and re.search(r"geschäftsführer|geschaeftsfuehrer", evidence, re.I):
+            payload["relationship_type"] = "managing_director_of"
+        if re.search(r"\bverschmelz", evidence, re.I):
+            payload["relationship_type"] = "merged_with"
+        if re.search(r"\buebertragende gesellschaft\b|\bübertragende gesellschaft\b", evidence, re.I):
+            payload["relationship_type"] = "absorbed_entity_of"
+        filtered.append(Relationship.model_validate(payload))
+    return filtered
+
+
+def resolve_company_entity(entities: list[Entity]) -> Entity | None:
+    companies = [entity for entity in entities if entity.entity_type == "company"]
+    if not companies:
+        return None
+    companies.sort(key=lambda entity: (entity.registration_number is not None, len(entity.evidence_text), confidence_rank(entity.confidence)), reverse=True)
+    return companies[0]
+
+
+def apply_share_capital_relationship_updates(
+    relationships: list[Relationship],
+    entities: list[Entity],
+    share_capital: float | None,
+    contributions: list[dict[str, Any]],
+) -> list[Relationship]:
+    if share_capital is None or share_capital <= 0:
+        return relationships
+
+    company = resolve_company_entity(entities)
+    if not company:
+        return relationships
+
+    contribution_by_name = {canonicalize_name(item["name"]): item for item in contributions}
+    updated: list[Relationship] = []
+    seen_keys: set[tuple[str, str]] = set()
+    for relationship in relationships:
+        payload = relationship.model_dump()
+        evidence = payload.get("evidence_text") or ""
+        explicit_percent = normalize_ownership_percent(payload.get("ownership_percent"))
+        parsed_percent = explicit_percent or normalize_ownership_percent(evidence)
+        if payload["relationship_type"] in {"owns", "shareholder_of"}:
+            contribution = contribution_by_name.get(canonicalize_name(payload["from_entity_name"]))
+            if contribution and canonicalize_name(payload["to_entity_name"]) == canonicalize_name(company.name):
+                derived = round((contribution["amount"] / share_capital) * 100, 4)
+                if 0 <= derived <= 100 and parsed_percent is None:
+                    payload["ownership_percent"] = derived
+                    payload["relationship_type"] = "shareholder_of"
+                    payload["ownership_basis"] = "direct"
+                    payload["evidence_text"] = choose_preferred_value(evidence, contribution["evidence_text"])
+                    payload["source_file"] = choose_preferred_value(payload.get("source_file"), contribution["source_file"])
+                    payload["page"] = choose_preferred_value(payload.get("page"), contribution["page"])
+            elif parsed_percent is not None:
+                payload["ownership_percent"] = parsed_percent
+            seen_keys.add((canonicalize_name(payload["from_entity_name"]), canonicalize_name(payload["to_entity_name"])))
+        updated.append(Relationship.model_validate(payload))
+
+    for contribution in contributions:
+        contribution_key = (canonicalize_name(contribution["name"]), canonicalize_name(company.name))
+        if contribution_key in seen_keys:
+            continue
+        derived = round((contribution["amount"] / share_capital) * 100, 4)
+        if not 0 <= derived <= 100:
+            continue
+        updated.append(
+            Relationship.model_validate(
+                {
+                    "relationship_id": f"rel-{uuid.uuid4()}",
+                    "from_entity_name": contribution["name"],
+                    "to_entity_name": company.name,
+                    "relationship_type": "shareholder_of",
+                    "ownership_percent": derived,
+                    "ownership_basis": "direct",
+                    "source_file": contribution["source_file"],
+                    "page": contribution["page"],
+                    "evidence_text": contribution["evidence_text"],
+                    "confidence": "high",
+                }
+            )
+        )
+    return updated
+
+
+def add_fn_ambiguity_notes(entities: list[Entity], ambiguities: list[str]) -> list[str]:
+    grouped: dict[str, set[str]] = defaultdict(set)
+    for entity in entities:
+        if entity.entity_type != "company":
+            continue
+        grouped[company_core_name(entity.name)].add(entity.registration_number or "")
+    notes = list(ambiguities)
+    for core_name, reg_numbers in grouped.items():
+        meaningful = {value for value in reg_numbers if value}
+        if len(meaningful) > 1:
+            notes.append(f"Mehrere Gesellschaften mit aehnlichem Namen und unterschiedlicher FN erkannt: {core_name}")
+    return sorted(set(note for note in notes if note))
+
+
+def build_ubo_analysis(
+    entities: list[Entity],
+    relationships: list[Relationship],
+    share_capital: float | None,
+    capital_evidence: str | None,
+    ambiguities: list[str],
+) -> Any:
+    entity_by_name = {entity.name: entity for entity in entities}
+    incoming_ownership: dict[str, list[Relationship]] = defaultdict(list)
+    management_edges: dict[str, list[Relationship]] = defaultdict(list)
+    for relationship in relationships:
+        if relationship.relationship_type in {"owns", "shareholder_of"}:
+            incoming_ownership[relationship.to_entity_name].append(relationship)
+        elif relationship.relationship_type in {"director_of", "managing_director_of", "controls"}:
+            management_edges[relationship.from_entity_name].append(relationship)
+
+    target_company = resolve_company_entity(entities)
+    chains: list[dict[str, Any]] = []
+    ownership_totals: defaultdict[str, float] = defaultdict(float)
+    control_only_people: set[str] = set()
+
+    def walk_company(company_name: str, current_percent: float | None, path: list[str], visited: set[str]) -> None:
+        if company_name in visited:
+            return
+        visited = visited | {company_name}
+        for relationship in incoming_ownership.get(company_name, []):
+            owner_name = relationship.from_entity_name
+            owner_entity = entity_by_name.get(owner_name)
+            if not owner_entity:
+                continue
+            next_percent = relationship.ownership_percent if current_percent is None else (
+                round((current_percent * relationship.ownership_percent) / 100, 4)
+                if relationship.ownership_percent is not None
+                else None
+            )
+            next_path = [owner_name, *path]
+            if owner_entity.entity_type == "person":
+                basis = "direct" if len(next_path) == 2 else "indirect"
+                chains.append(
+                    {
+                        "ubo_name": owner_name,
+                        "path": next_path,
+                        "effective_ownership_percent": next_percent,
+                        "basis": basis,
+                    }
+                )
+                if next_percent is not None:
+                    ownership_totals[owner_name] += next_percent
+            elif owner_entity.entity_type == "company":
+                walk_company(owner_name, next_percent, next_path, visited)
+
+    if target_company:
+        walk_company(target_company.name, None, [target_company.name], set())
+
+    for person_name, rels in management_edges.items():
+        entity = entity_by_name.get(person_name)
+        if entity and entity.entity_type == "person" and person_name not in ownership_totals:
+            control_only_people.add(person_name)
+            chains.append(
+                {
+                    "ubo_name": person_name,
+                    "path": [person_name, rels[0].to_entity_name],
+                    "effective_ownership_percent": None,
+                    "basis": "control_only",
+                }
+            )
+
+    ubo_list: list[dict[str, Any]] = []
+    for person_name, total_percent in ownership_totals.items():
+        ubo_list.append(
+            {
+                "person_name": person_name,
+                "canonical_name": canonicalize_name(person_name),
+                "total_effective_ownership_percent": round(total_percent, 4),
+                "control_basis": ["ownership"],
+                "chains": [" -> ".join(chain["path"]) for chain in chains if chain["ubo_name"] == person_name],
+                "confidence": "high" if share_capital is not None and total_percent > 0 else "medium",
+            }
+        )
+    for person_name in control_only_people:
+        ubo_list.append(
+            {
+                "person_name": person_name,
+                "canonical_name": canonicalize_name(person_name),
+                "total_effective_ownership_percent": None,
+                "control_basis": ["management_control"],
+                "chains": [" -> ".join(chain["path"]) for chain in chains if chain["ubo_name"] == person_name],
+                "confidence": "medium",
+            }
+        )
+
+    notes: list[str] = []
+    if share_capital is None:
+        notes.append("Stammkapital konnte nicht sicher erkannt werden; Prozentwerte bleiben teilweise null.")
+    elif capital_evidence:
+        notes.append(f"Stammkapital erkannt: {capital_evidence}")
+
+    unique_notes = sorted(set(note for note in notes if note))
+    unresolved = add_fn_ambiguity_notes(entities, ambiguities)
+    from schemas import UBOAnalysis
+
+    return UBOAnalysis.model_validate(
+        {
+            "ubo_list": ubo_list,
+            "chains": chains,
+            "notes": unique_notes,
+            "unresolved_ambiguities": unresolved,
+        }
+    )
+
+
+def post_process_final_output(
+    result: FinalUBOResult,
+    segments: list[DocumentSegment],
+    ambiguities: list[str],
+) -> FinalUBOResult:
+    normalized_entities = [normalize_person_entity(normalize_entity(entity)) for entity in result.entities]
+    share_capital, capital_evidence = extract_share_capital(segments)
+    contributions = extract_shareholder_contributions(segments)
+    filtered_relationships = filter_irrelevant_relationships(result.relationships, normalized_entities)
+    capital_relationships = apply_share_capital_relationship_updates(filtered_relationships, normalized_entities, share_capital, contributions)
+    deduped_entities = deduplicate_entities(normalized_entities)
+    deduped_relationships = deduplicate_relationships(capital_relationships)
+    merged_entities = merge_entities(deduped_entities)
+    merged_relationships = merge_relationships(deduped_relationships)
+    ubo_analysis = build_ubo_analysis(merged_entities, merged_relationships, share_capital, capital_evidence, ambiguities)
+    return FinalUBOResult(
+        entities=merged_entities,
+        relationships=merged_relationships,
+        ubo_analysis=ubo_analysis,
+    )
+
+
 async def llm_process_chunk(chunk: DocumentChunk) -> ChunkExtractionResult:
     user_content = (
         "Document chunk metadata:\n"
@@ -1755,6 +2095,7 @@ async def extract(files: list[UploadFile] = File(...)):
 
     extracted_results: list[ChunkExtractionResult] = []
     found_extractable_segments = False
+    all_segments: list[DocumentSegment] = []
     for uploaded_file in files:
         raw = await read_upload_bytes(uploaded_file)
         validate_upload(uploaded_file, raw)
@@ -1771,6 +2112,7 @@ async def extract(files: list[UploadFile] = File(...)):
             continue
 
         found_extractable_segments = True
+        all_segments.extend(segments)
         filtered_segments = filter_relevant_segments(segments)
         strategy, metrics = choose_processing_strategy(filtered_segments)
 
@@ -1820,6 +2162,7 @@ async def extract(files: list[UploadFile] = File(...)):
     ambiguities = [ambiguity for result in extracted_results for ambiguity in result.ambiguities]
 
     final_output = await llm_final_ubo(merged_entities, merged_relationships, ambiguities)
+    final_output = post_process_final_output(final_output, all_segments, ambiguities)
     payload = build_response_payload(final_output)
 
     log_event(logging.INFO, "Extraction completed", step="response", status="ok")

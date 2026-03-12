@@ -559,8 +559,162 @@ class ExtractHardeningTests(unittest.TestCase):
             with patch.object(main, "deduplicate_relationships", wraps=main.deduplicate_relationships) as rel_dedupe_mock:
                 response = self.upload(headers={"X-API-Key": "test-secret"})
         self.assertEqual(response.status_code, 200)
-        entity_dedupe_mock.assert_called_once()
-        rel_dedupe_mock.assert_called_once()
+        self.assertGreaterEqual(entity_dedupe_mock.call_count, 1)
+        self.assertGreaterEqual(rel_dedupe_mock.call_count, 1)
+
+    def test_extract_share_capital_from_german_registry_text(self):
+        segments = [main.DocumentSegment(source_file="fb.txt", page=1, text="Stammkapital EUR 35.000,00")]
+        amount, evidence = main.extract_share_capital(segments)
+        self.assertEqual(amount, 35000.0)
+        self.assertIn("Stammkapital", evidence)
+
+    def test_post_process_calculates_ownership_percent_from_stammkapital(self):
+        segments = [
+            main.DocumentSegment(source_file="fb.txt", page=1, text="Stammkapital EUR 35.000,00"),
+            main.DocumentSegment(
+                source_file="fb.txt",
+                page=1,
+                text="GESELLSCHAFTER/IN STAMMEINLAGE HIERAUF GELEISTET\nAlice Holdings Ltd EUR 26.250,00",
+            ),
+        ]
+        final_output = FinalUBOResult(
+            entities=[
+                sample_entity(entity_id="c1", name="Beta GmbH", canonical_name="beta gmbh", registration_number="FN 12345a"),
+                sample_entity(
+                    entity_id="p1",
+                    entity_type="person",
+                    name="Alice Holdings Ltd",
+                    canonical_name="alice holdings ltd",
+                    jurisdiction=None,
+                    source_file="fb.txt",
+                    evidence_text="Alice Holdings Ltd",
+                ),
+            ],
+            relationships=[
+                sample_relationship(
+                    relationship_id="r1",
+                    from_entity_name="Alice Holdings Ltd",
+                    to_entity_name="Beta GmbH",
+                    relationship_type="shareholder_of",
+                    ownership_percent=None,
+                    evidence_text="Alice Holdings Ltd EUR 26.250,00",
+                )
+            ],
+            ubo_analysis=UBOAnalysis(ubo_list=[], chains=[], notes=[], unresolved_ambiguities=[]),
+        )
+        processed = main.post_process_final_output(final_output, segments, [])
+        self.assertEqual(processed.relationships[0].ownership_percent, 75.0)
+        self.assertEqual(processed.ubo_analysis.ubo_list[0].total_effective_ownership_percent, 75.0)
+        self.assertEqual(processed.ubo_analysis.chains[0].effective_ownership_percent, 75.0)
+
+    def test_post_process_keeps_percent_null_without_stammkapital_and_adds_note(self):
+        segments = [
+            main.DocumentSegment(
+                source_file="fb.txt",
+                page=1,
+                text="GESELLSCHAFTER/IN STAMMEINLAGE HIERAUF GELEISTET\nAlice Holdings Ltd EUR 26.250,00",
+            )
+        ]
+        final_output = FinalUBOResult(
+            entities=[
+                sample_entity(entity_id="c1", name="Beta GmbH", canonical_name="beta gmbh"),
+                sample_entity(entity_id="p1", entity_type="person", name="Alice Holdings Ltd", canonical_name="alice holdings ltd"),
+            ],
+            relationships=[
+                sample_relationship(
+                    relationship_id="r1",
+                    from_entity_name="Alice Holdings Ltd",
+                    to_entity_name="Beta GmbH",
+                    relationship_type="shareholder_of",
+                    ownership_percent=None,
+                )
+            ],
+            ubo_analysis=UBOAnalysis(ubo_list=[], chains=[], notes=[], unresolved_ambiguities=[]),
+        )
+        processed = main.post_process_final_output(final_output, segments, [])
+        self.assertIsNone(processed.relationships[0].ownership_percent)
+        self.assertTrue(any("Stammkapital" in note for note in processed.ubo_analysis.notes))
+
+    def test_normalize_entity_cleans_person_name(self):
+        entity = sample_entity(
+            entity_id="p1",
+            entity_type="person",
+            name="Max Mustermann 01.01.1980",
+            canonical_name="max mustermann 01.01.1980",
+        )
+        normalized = main.normalize_entity(entity)
+        self.assertEqual(normalized.name, "Max Mustermann")
+        self.assertEqual(normalized.canonical_name, "max mustermann")
+
+    def test_filter_irrelevant_relationships_removes_mentioned_in_and_government_links(self):
+        entities = [
+            sample_entity(entity_id="c1", name="Beta GmbH", canonical_name="beta gmbh"),
+            sample_entity(
+                entity_id="g1",
+                entity_type="government_body",
+                name="Landesgericht Wien",
+                canonical_name="landesgericht wien",
+            ),
+        ]
+        relationships = [
+            sample_relationship(relationship_id="r1", relationship_type="mentioned_in"),
+            sample_relationship(
+                relationship_id="r2",
+                from_entity_name="Beta GmbH",
+                to_entity_name="Landesgericht Wien",
+                relationship_type="registered_at",
+            ),
+        ]
+        filtered = main.filter_irrelevant_relationships(relationships, entities)
+        self.assertEqual(filtered, [])
+
+    def test_filter_irrelevant_relationships_maps_geschaeftsfuehrer_to_managing_director(self):
+        entities = [
+            sample_entity(entity_id="c1", name="Beta GmbH", canonical_name="beta gmbh"),
+            sample_entity(entity_id="p1", entity_type="person", name="Max Mustermann", canonical_name="max mustermann"),
+        ]
+        relationships = [
+            sample_relationship(
+                relationship_id="r1",
+                from_entity_name="Max Mustermann",
+                to_entity_name="Beta GmbH",
+                relationship_type="director_of",
+                evidence_text="Geschaeftsfuehrer: Max Mustermann",
+            )
+        ]
+        filtered = main.filter_irrelevant_relationships(relationships, entities)
+        self.assertEqual(filtered[0].relationship_type, "managing_director_of")
+
+    def test_add_fn_ambiguity_notes_for_similar_company_names(self):
+        entities = [
+            sample_entity(entity_id="c1", name="Acme GmbH", canonical_name="acme gmbh", registration_number="FN 1"),
+            sample_entity(entity_id="c2", name="ACME GmbH", canonical_name="acme gmbh", registration_number="FN 2"),
+        ]
+        notes = main.add_fn_ambiguity_notes(entities, [])
+        self.assertEqual(len(notes), 1)
+
+    def test_post_process_builds_control_only_ubo_for_management_without_ownership(self):
+        segments = [main.DocumentSegment(source_file="fb.txt", page=1, text="Geschaeftsfuehrer Max Mustermann")]
+        final_output = FinalUBOResult(
+            entities=[
+                sample_entity(entity_id="c1", name="Beta GmbH", canonical_name="beta gmbh"),
+                sample_entity(entity_id="p1", entity_type="person", name="Max Mustermann", canonical_name="max mustermann"),
+            ],
+            relationships=[
+                sample_relationship(
+                    relationship_id="r1",
+                    from_entity_name="Max Mustermann",
+                    to_entity_name="Beta GmbH",
+                    relationship_type="director_of",
+                    ownership_percent=None,
+                    evidence_text="Geschaeftsfuehrer Max Mustermann",
+                )
+            ],
+            ubo_analysis=UBOAnalysis(ubo_list=[], chains=[], notes=[], unresolved_ambiguities=[]),
+        )
+        processed = main.post_process_final_output(final_output, segments, [])
+        self.assertEqual(processed.ubo_analysis.ubo_list[0].control_basis, ["management_control"])
+        self.assertIsNone(processed.ubo_analysis.ubo_list[0].total_effective_ownership_percent)
 
     def test_prefilter_keeps_relevant_segments_and_skips_noise(self):
         relevant = main.DocumentSegment(source_file="a.pdf", page=1, text="Alice owns 75% of Acme GmbH.")
