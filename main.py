@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 from collections import defaultdict
 import difflib
 import hashlib
@@ -46,6 +47,11 @@ SINGLE_CALL_MAX_PAGES = int(os.getenv("SINGLE_CALL_MAX_PAGES", "5"))
 SINGLE_CALL_MAX_SEGMENTS = int(os.getenv("SINGLE_CALL_MAX_SEGMENTS", "6"))
 OCR_NOISE_THRESHOLD = float(os.getenv("OCR_NOISE_THRESHOLD", "0.32"))
 COMPLEXITY_THRESHOLD = float(os.getenv("COMPLEXITY_THRESHOLD", "4.0"))
+PDF_MIN_TEXT_CHARS_TOTAL = int(os.getenv("PDF_MIN_TEXT_CHARS_TOTAL", "400"))
+PDF_SUBSTANTIAL_TEXT_PAGE_CHARS = int(os.getenv("PDF_SUBSTANTIAL_TEXT_PAGE_CHARS", "180"))
+PDF_LOW_TEXT_PAGE_CHARS = int(os.getenv("PDF_LOW_TEXT_PAGE_CHARS", "60"))
+PDF_RENDER_DPI = int(os.getenv("PDF_RENDER_DPI", "144"))
+MAX_VISUAL_PAGES = int(os.getenv("MAX_VISUAL_PAGES", "4"))
 OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-5.2")
 OPENAI_SERVICE_TIER = os.getenv("OPENAI_SERVICE_TIER", "flex")
 OPENAI_TIMEOUT_SECONDS = float(os.getenv("OPENAI_TIMEOUT_SECONDS", "60"))
@@ -65,6 +71,7 @@ ALLOWED_EXTENSIONS = {
     ".jpg",
     ".jpeg",
     ".png",
+    ".webp",
     ".tif",
     ".tiff",
     ".bmp",
@@ -79,6 +86,7 @@ ALLOWED_CONTENT_TYPES = {
     "application/vnd.openxmlformats-officedocument.presentationml.presentation",
     "image/jpeg",
     "image/png",
+    "image/webp",
     "image/tiff",
     "image/bmp",
 }
@@ -255,6 +263,33 @@ class DocumentChunk:
     source_file: str | None
     page: int | None
     text: str
+
+
+@dataclass
+class VisualDocumentPage:
+    source_file: str | None
+    page: int | None
+    mime_type: str
+    data_url: str
+
+
+@dataclass
+class FileIngestionPlan:
+    pipeline: str
+    segments: list[DocumentSegment]
+    visual_pages: list[VisualDocumentPage]
+    relevant_segments: list[DocumentSegment]
+    strategy_hint: str | None = None
+
+
+@dataclass
+class PdfInspectionResult:
+    text_segments: list[DocumentSegment]
+    total_text_chars: int
+    page_count: int
+    low_text_pages: list[int]
+    substantial_text_pages: list[int]
+    pipeline: str
 
 
 @dataclass
@@ -784,6 +819,163 @@ def extract_text_from_generic_bytes(raw: bytes, filename: str, content_type: str
         return raw.decode("utf-8", errors="ignore")
 
 
+def detect_input_kind(filename: str, content_type: str) -> str:
+    ext = os.path.splitext((filename or "").lower())[1]
+    content_type = (content_type or "").lower()
+    if ext == ".pdf" or content_type == "application/pdf":
+        return "pdf"
+    if content_type.startswith("image/") or ext in {".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff", ".bmp"}:
+        return "image"
+    return "text"
+
+
+def extract_text_from_text_file(raw: bytes, filename: str, content_type: str) -> list[DocumentSegment]:
+    text = extract_text_from_generic_bytes(raw, filename, content_type).strip()
+    if not text:
+        return []
+    return [DocumentSegment(source_file=filename or None, page=None, text=text)]
+
+
+def image_to_png_data_url(image: Image.Image) -> str:
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG")
+    encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
+    return f"data:image/png;base64,{encoded}"
+
+
+def build_visual_page_from_image(raw: bytes, filename: str) -> VisualDocumentPage:
+    try:
+        with Image.open(io.BytesIO(raw)) as image:
+            data_url = image_to_png_data_url(image.convert("RGB"))
+    except Exception as exc:
+        log_event(
+            logging.ERROR,
+            "Image validation failed",
+            step="image_validate",
+            status="failed",
+            error_type=type(exc).__name__,
+            exc_info=True,
+        )
+        raise HTTPException(status_code=400, detail=f"Uploaded image '{filename}' is invalid or corrupted.") from exc
+    return VisualDocumentPage(source_file=filename or None, page=1, mime_type="image/png", data_url=data_url)
+
+
+def extract_text_from_pdf(raw: bytes, filename: str) -> list[DocumentSegment]:
+    pages = extract_text_with_pdfplumber(raw)
+    return [
+        DocumentSegment(source_file=filename or None, page=index + 1, text=page_text.strip())
+        for index, page_text in enumerate(pages)
+        if page_text.strip()
+    ]
+
+
+def render_pdf_pages_to_images(raw: bytes, filename: str, pages: list[int], *, dpi: int = PDF_RENDER_DPI) -> list[VisualDocumentPage]:
+    rendered_pages: list[VisualDocumentPage] = []
+    for page_number in pages[:MAX_VISUAL_PAGES]:
+        try:
+            images = convert_from_bytes(raw, dpi=dpi, first_page=page_number, last_page=page_number)
+        except Exception as exc:
+            log_event(
+                logging.ERROR,
+                f"Failed to render PDF page {page_number}",
+                step="pdf_render",
+                status="failed",
+                error_type=type(exc).__name__,
+                exc_info=True,
+            )
+            raise HTTPException(status_code=400, detail=f"Uploaded PDF '{filename}' is invalid or could not be rendered.") from exc
+        if not images:
+            continue
+        rendered_pages.append(
+            VisualDocumentPage(
+                source_file=filename or None,
+                page=page_number,
+                mime_type="image/png",
+                data_url=image_to_png_data_url(images[0].convert("RGB")),
+            )
+        )
+    return rendered_pages
+
+
+def inspect_pdf_character(raw: bytes, filename: str) -> PdfInspectionResult:
+    pages = extract_text_with_pdfplumber(raw)
+    page_count = len(pages)
+    text_segments = [
+        DocumentSegment(source_file=filename or None, page=index + 1, text=page_text.strip())
+        for index, page_text in enumerate(pages)
+        if page_text.strip()
+    ]
+    page_lengths = [len(normalize_whitespace(page_text)) for page_text in pages]
+    total_text_chars = sum(page_lengths)
+    low_text_pages = [index + 1 for index, length in enumerate(page_lengths) if length <= PDF_LOW_TEXT_PAGE_CHARS]
+    substantial_text_pages = [index + 1 for index, length in enumerate(page_lengths) if length >= PDF_SUBSTANTIAL_TEXT_PAGE_CHARS]
+    low_ratio = len(low_text_pages) / max(page_count, 1)
+    substantial_ratio = len(substantial_text_pages) / max(page_count, 1)
+
+    if total_text_chars < PDF_MIN_TEXT_CHARS_TOTAL or low_ratio >= 0.8:
+        pipeline = "vision"
+    elif substantial_ratio >= 0.7 and low_ratio <= 0.2:
+        pipeline = "text"
+    else:
+        pipeline = "hybrid"
+
+    return PdfInspectionResult(
+        text_segments=text_segments,
+        total_text_chars=total_text_chars,
+        page_count=page_count,
+        low_text_pages=low_text_pages,
+        substantial_text_pages=substantial_text_pages,
+        pipeline=pipeline,
+    )
+
+
+def route_uploaded_file(raw: bytes, filename: str, content_type: str) -> FileIngestionPlan:
+    input_kind = detect_input_kind(filename, content_type)
+    if input_kind == "image":
+        visual_page = build_visual_page_from_image(raw, filename)
+        log_event(logging.INFO, f"Pipeline selected=vision for '{filename}'", step="ingestion_route", status="ok")
+        return FileIngestionPlan(
+            pipeline="vision",
+            segments=[],
+            visual_pages=[visual_page],
+            relevant_segments=[],
+            strategy_hint="single_call",
+        )
+
+    if input_kind == "pdf":
+        inspection = inspect_pdf_character(raw, filename)
+        relevant_segments = filter_relevant_segments(inspection.text_segments) if inspection.text_segments else []
+        visual_candidates = inspection.low_text_pages or list(range(1, min(inspection.page_count, MAX_VISUAL_PAGES) + 1))
+        visual_pages = render_pdf_pages_to_images(raw, filename, visual_candidates) if inspection.pipeline != "text" else []
+        log_event(
+            logging.INFO,
+            (
+                f"Pipeline selected={inspection.pipeline} for '{filename}' "
+                f"(pages={inspection.page_count}, total_text_chars={inspection.total_text_chars}, "
+                f"visual_pages={len(visual_pages)})"
+            ),
+            step="ingestion_route",
+            status="ok",
+        )
+        return FileIngestionPlan(
+            pipeline=inspection.pipeline,
+            segments=inspection.text_segments,
+            visual_pages=visual_pages,
+            relevant_segments=relevant_segments,
+            strategy_hint="single_call" if inspection.pipeline != "text" else None,
+        )
+
+    segments = extract_text_from_text_file(raw, filename, content_type)
+    relevant_segments = filter_relevant_segments(segments) if segments else []
+    log_event(logging.INFO, f"Pipeline selected=text for '{filename}'", step="ingestion_route", status="ok")
+    return FileIngestionPlan(
+        pipeline="text",
+        segments=segments,
+        visual_pages=[],
+        relevant_segments=relevant_segments,
+    )
+
+
 def extract_document_segments(raw: bytes, filename: str, content_type: str) -> list[DocumentSegment]:
     filename_lower = (filename or "").lower()
     content_type = (content_type or "").lower()
@@ -1171,7 +1363,7 @@ def build_json_schema(schema_model: type[BaseModel], schema_name: str) -> dict[s
 def call_openai_structured(
     *,
     instructions: str,
-    input_text: str,
+    input_payload: Any,
     schema_model: type[BaseModel],
     schema_name: str,
     step: str,
@@ -1184,7 +1376,7 @@ def call_openai_structured(
             temperature=0,
             timeout=OPENAI_TIMEOUT_SECONDS,
             instructions=instructions,
-            input=input_text,
+            input=input_payload,
             text={"format": build_json_schema(schema_model, schema_name)},
             prompt_cache_key=f"kyclarity:{step}:{OPENAI_MODEL}",
             prompt_cache_retention=OPENAI_PROMPT_CACHE_RETENTION,
@@ -1273,19 +1465,19 @@ def validate_structured_payload(raw: str, schema: type[BaseModel], *, step: str)
 async def retry_openai_call(
     *,
     instructions: str,
-    input_text: str,
+    input_payload: Any,
     schema: type[BaseModel],
     schema_name: str,
     step: str,
 ) -> BaseModel:
-    current_input = input_text
+    current_input = input_payload
     last_exc: Exception | None = None
 
     for attempt in range(OPENAI_MAX_RETRIES + 1):
         raw = await run_in_threadpool(
             call_openai_structured,
             instructions=instructions,
-            input_text=current_input,
+            input_payload=current_input,
             schema_model=schema,
             schema_name=schema_name,
             step=step,
@@ -1303,10 +1495,17 @@ async def retry_openai_call(
             )
             if attempt >= OPENAI_MAX_RETRIES:
                 break
-            current_input = (
-                f"{input_text}\n\nRetry instruction: The previous output failed schema validation. "
+            retry_note = (
+                "Retry instruction: The previous output failed schema validation. "
                 "Return only the exact required JSON object and do not omit required fields."
             )
+            if isinstance(input_payload, str):
+                current_input = f"{input_payload}\n\n{retry_note}"
+            else:
+                current_input = [
+                    *input_payload,
+                    {"role": "user", "content": [{"type": "input_text", "text": retry_note}]},
+                ]
 
     raise HTTPException(status_code=502, detail="Invalid upstream response.") from last_exc
 
@@ -1883,7 +2082,7 @@ async def llm_process_chunk(chunk: DocumentChunk) -> ChunkExtractionResult:
     )
     result = await retry_openai_call(
         instructions=CHUNK_PROMPT,
-        input_text=user_content,
+        input_payload=user_content,
         schema=ChunkExtractionResult,
         schema_name="chunk_extraction_result",
         step="llm_chunk",
@@ -1898,22 +2097,62 @@ async def llm_process_chunk(chunk: DocumentChunk) -> ChunkExtractionResult:
     )
 
 
-async def process_single_document_call(segments: list[DocumentSegment]) -> ChunkExtractionResult:
-    input_text = build_single_call_input(segments)
+def build_openai_input_parts(
+    *,
+    text_input: str | None = None,
+    visual_pages: list[VisualDocumentPage] | None = None,
+) -> list[dict[str, Any]] | str:
+    visual_pages = visual_pages or []
+    if not visual_pages:
+        return text_input or ""
+
+    content_parts: list[dict[str, Any]] = []
+    if text_input:
+        content_parts.append({"type": "input_text", "text": text_input})
+    else:
+        content_parts.append(
+            {
+                "type": "input_text",
+                "text": "Analyze the provided visual document pages directly and extract only evidence-backed facts.",
+            }
+        )
+    for visual_page in visual_pages[:MAX_VISUAL_PAGES]:
+        metadata = (
+            f"Visual page metadata:\n"
+            f"- source_file: {visual_page.source_file or 'null'}\n"
+            f"- page: {visual_page.page if visual_page.page is not None else 'null'}"
+        )
+        content_parts.append({"type": "input_text", "text": metadata})
+        content_parts.append({"type": "input_image", "image_url": visual_page.data_url})
+    return [{"role": "user", "content": content_parts}]
+
+
+async def process_single_document_call(
+    segments: list[DocumentSegment],
+    visual_pages: list[VisualDocumentPage] | None = None,
+) -> ChunkExtractionResult:
+    visual_pages = visual_pages or []
+    input_text = build_single_call_input(segments) if segments else None
+    input_payload = build_openai_input_parts(text_input=input_text, visual_pages=visual_pages)
     result = await retry_openai_call(
         instructions=CHUNK_PROMPT,
-        input_text=input_text,
+        input_payload=input_payload,
         schema=ChunkExtractionResult,
         schema_name="chunk_extraction_result",
         step="llm_single",
     )
 
-    source_file = next((segment.source_file for segment in segments if segment.source_file), None)
+    source_file = next((segment.source_file for segment in segments if segment.source_file), None) or next(
+        (visual_page.source_file for visual_page in visual_pages if visual_page.source_file),
+        None,
+    )
     pages = {segment.page for segment in segments if segment.page is not None}
+    if not pages:
+        pages = {visual_page.page for visual_page in visual_pages if visual_page.page is not None}
     fallback_chunk = DocumentChunk(
         source_file=source_file,
         page=next(iter(pages)) if len(pages) == 1 else None,
-        text=input_text,
+        text=input_text or "",
     )
     normalized = ChunkExtractionResult(
         entities=[normalize_entity(entity) for entity in result.entities],
@@ -1974,7 +2213,7 @@ async def llm_final_ubo(entities: list[Entity], relationships: list[Relationship
     }
     result = await retry_openai_call(
         instructions=UBO_PROMPT,
-        input_text=json.dumps(payload, ensure_ascii=False),
+        input_payload=json.dumps(payload, ensure_ascii=False),
         schema=FinalUBOResult,
         schema_name="final_ubo_result",
         step="llm_final",
@@ -2107,36 +2346,22 @@ async def extract(files: list[UploadFile] = File(...)):
             step="upload_validate",
             status="ok",
         )
-        segments = extract_document_segments(raw, filename, content_type)
-        if not segments:
+        plan = route_uploaded_file(raw, filename, content_type)
+        if not plan.segments and not plan.visual_pages:
             continue
 
         found_extractable_segments = True
-        all_segments.extend(segments)
-        filtered_segments = filter_relevant_segments(segments)
-        strategy, metrics = choose_processing_strategy(filtered_segments)
+        all_segments.extend(plan.segments)
+        filtered_segments = plan.relevant_segments or plan.segments
 
-        single_call_input = build_single_call_input(filtered_segments)
-        if strategy == "single_call" and single_call_payload_too_large(single_call_input):
-            log_event(
-                logging.INFO,
-                (
-                    f"Single-call input exceeded safe limit; falling back to chunked "
-                    f"(relevant_chars={metrics.relevant_char_count}, segments={metrics.segment_count})"
-                ),
-                step="strategy_fallback",
-                status="fallback",
-            )
-            strategy = "chunked"
-
-        if strategy == "single_call":
+        if plan.pipeline in {"vision", "hybrid"}:
             try:
-                result = await process_single_document_call(filtered_segments)
+                result = await process_single_document_call(filtered_segments, plan.visual_pages)
             except HTTPException as exc:
-                if exc.status_code == 502 and exc.detail == "Invalid upstream response.":
+                if exc.status_code == 502 and exc.detail == "Invalid upstream response." and filtered_segments:
                     log_event(
                         logging.INFO,
-                        "Single-call extraction failed validation; falling back to chunked",
+                        f"{plan.pipeline.capitalize()} extraction failed validation; falling back to chunked text analysis",
                         step="strategy_fallback",
                         status="fallback",
                     )
@@ -2144,12 +2369,41 @@ async def extract(files: list[UploadFile] = File(...)):
                 else:
                     raise
         else:
-            result = await process_chunked_document_call(filtered_segments)
+            strategy, metrics = choose_processing_strategy(filtered_segments)
+            single_call_input = build_single_call_input(filtered_segments)
+            if strategy == "single_call" and single_call_payload_too_large(single_call_input):
+                log_event(
+                    logging.INFO,
+                    (
+                        f"Single-call input exceeded safe limit; falling back to chunked "
+                        f"(relevant_chars={metrics.relevant_char_count}, segments={metrics.segment_count})"
+                    ),
+                    step="strategy_fallback",
+                    status="fallback",
+                )
+                strategy = "chunked"
+
+            if strategy == "single_call":
+                try:
+                    result = await process_single_document_call(filtered_segments)
+                except HTTPException as exc:
+                    if exc.status_code == 502 and exc.detail == "Invalid upstream response.":
+                        log_event(
+                            logging.INFO,
+                            "Single-call extraction failed validation; falling back to chunked",
+                            step="strategy_fallback",
+                            status="fallback",
+                        )
+                        result = await process_chunked_document_call(filtered_segments)
+                    else:
+                        raise
+            else:
+                result = await process_chunked_document_call(filtered_segments)
 
         extracted_results.append(result)
 
     if not found_extractable_segments:
-        raise HTTPException(status_code=400, detail="No extractable text found in uploaded files.")
+        raise HTTPException(status_code=400, detail="No extractable content found in uploaded files.")
     if not extracted_results:
         raise HTTPException(status_code=400, detail="No processable document content found.")
 

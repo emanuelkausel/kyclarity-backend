@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, patch
 import httpx
 from fastapi.testclient import TestClient
 from openai import APIConnectionError, APIStatusError, APITimeoutError
+from PIL import Image
 
 os.environ.setdefault("OPENAI_API_KEY", "test-openai-key")
 
@@ -76,12 +77,30 @@ async def fake_llm_process_chunk(_chunk):
     )
 
 
-async def fake_process_single_document_call(_segments):
+async def fake_process_single_document_call(_segments, _visual_pages=None):
     return await fake_llm_process_chunk(None)
 
 
 async def fake_process_chunked_document_call(_segments):
     return await fake_llm_process_chunk(None)
+
+
+def sample_visual_page(**overrides):
+    payload = {
+        "source_file": "test.png",
+        "page": 1,
+        "mime_type": "image/png",
+        "data_url": "data:image/png;base64,ZmFrZQ==",
+    }
+    payload.update(overrides)
+    return main.VisualDocumentPage(**payload)
+
+
+def make_png_bytes():
+    buffer = io.BytesIO()
+    image = Image.new("RGB", (4, 4), color="white")
+    image.save(buffer, format="PNG")
+    return buffer.getvalue()
 
 
 async def fake_llm_final_ubo(_entities, _relationships, _ambiguities):
@@ -758,6 +777,81 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertEqual(strategy, "chunked")
         self.assertGreaterEqual(metrics.ocr_noise_score, main.OCR_NOISE_THRESHOLD)
 
+    def test_detect_input_kind_routes_text_image_and_pdf(self):
+        self.assertEqual(main.detect_input_kind("sample.txt", "text/plain"), "text")
+        self.assertEqual(main.detect_input_kind("chart.png", "image/png"), "image")
+        self.assertEqual(main.detect_input_kind("scan.pdf", "application/pdf"), "pdf")
+
+    def test_build_openai_input_parts_supports_multimodal_payload(self):
+        visual_pages = [sample_visual_page(page=2)]
+        payload = main.build_openai_input_parts(text_input="hello world", visual_pages=visual_pages)
+        self.assertIsInstance(payload, list)
+        content = payload[0]["content"]
+        self.assertEqual(content[0]["type"], "input_text")
+        self.assertTrue(any(part["type"] == "input_image" for part in content))
+
+    def test_route_uploaded_file_uses_text_pipeline_for_text_file(self):
+        plan = main.route_uploaded_file(b"Alice owns 75% of Acme GmbH.", "test.txt", "text/plain")
+        self.assertEqual(plan.pipeline, "text")
+        self.assertTrue(plan.segments)
+        self.assertEqual(plan.visual_pages, [])
+
+    def test_route_uploaded_file_uses_vision_pipeline_for_image_file(self):
+        plan = main.route_uploaded_file(make_png_bytes(), "chart.png", "image/png")
+        self.assertEqual(plan.pipeline, "vision")
+        self.assertFalse(plan.segments)
+        self.assertEqual(len(plan.visual_pages), 1)
+        self.assertTrue(plan.visual_pages[0].data_url.startswith("data:image/png;base64,"))
+
+    def test_route_uploaded_file_uses_text_pipeline_for_text_pdf(self):
+        inspection = main.PdfInspectionResult(
+            text_segments=[main.DocumentSegment(source_file="doc.pdf", page=1, text="Acme GmbH shareholder register")],
+            total_text_chars=1200,
+            page_count=2,
+            low_text_pages=[],
+            substantial_text_pages=[1, 2],
+            pipeline="text",
+        )
+        with patch.object(main, "inspect_pdf_character", return_value=inspection):
+            with patch.object(main, "render_pdf_pages_to_images") as render_mock:
+                plan = main.route_uploaded_file(b"%PDF", "doc.pdf", "application/pdf")
+        self.assertEqual(plan.pipeline, "text")
+        self.assertEqual(plan.visual_pages, [])
+        render_mock.assert_not_called()
+
+    def test_route_uploaded_file_uses_vision_pipeline_for_scanned_pdf(self):
+        inspection = main.PdfInspectionResult(
+            text_segments=[],
+            total_text_chars=20,
+            page_count=3,
+            low_text_pages=[1, 2, 3],
+            substantial_text_pages=[],
+            pipeline="vision",
+        )
+        with patch.object(main, "inspect_pdf_character", return_value=inspection):
+            with patch.object(main, "render_pdf_pages_to_images", return_value=[sample_visual_page(source_file="doc.pdf", page=1)]) as render_mock:
+                plan = main.route_uploaded_file(b"%PDF", "doc.pdf", "application/pdf")
+        self.assertEqual(plan.pipeline, "vision")
+        self.assertEqual(len(plan.visual_pages), 1)
+        render_mock.assert_called_once()
+
+    def test_route_uploaded_file_uses_hybrid_pipeline_for_mixed_pdf(self):
+        inspection = main.PdfInspectionResult(
+            text_segments=[main.DocumentSegment(source_file="doc.pdf", page=1, text="Acme GmbH shareholder register")],
+            total_text_chars=500,
+            page_count=3,
+            low_text_pages=[2, 3],
+            substantial_text_pages=[1],
+            pipeline="hybrid",
+        )
+        with patch.object(main, "inspect_pdf_character", return_value=inspection):
+            with patch.object(main, "render_pdf_pages_to_images", return_value=[sample_visual_page(source_file="doc.pdf", page=2)]) as render_mock:
+                plan = main.route_uploaded_file(b"%PDF", "doc.pdf", "application/pdf")
+        self.assertEqual(plan.pipeline, "hybrid")
+        self.assertTrue(plan.relevant_segments)
+        self.assertEqual(len(plan.visual_pages), 1)
+        render_mock.assert_called_once()
+
     def test_adaptive_chunking_uses_small_overlap_and_preserves_provenance(self):
         segments = [
             main.DocumentSegment(source_file="doc.pdf", page=1, text="Alice owns 75% of Acme GmbH.\n" * 30),
@@ -818,6 +912,25 @@ class ExtractHardeningTests(unittest.TestCase):
 
         self.assertEqual(response.status_code, 200)
         single_mock.assert_awaited_once()
+        chunked_mock.assert_not_awaited()
+
+    def test_extract_routes_png_to_vision_single_call(self):
+        single_mock = AsyncMock(return_value=ChunkExtractionResult.model_validate(fake_chunk_payload()))
+        chunked_mock = AsyncMock(return_value=ChunkExtractionResult(entities=[], relationships=[], ambiguities=[]))
+        for patcher in reversed(self.default_patches):
+            patcher.stop()
+        with patch.object(main, "process_single_document_call", single_mock):
+            with patch.object(main, "process_chunked_document_call", chunked_mock):
+                with patch.object(main, "llm_final_ubo", fake_llm_final_ubo):
+                    response = self.upload(files={"files": ("chart.png", io.BytesIO(make_png_bytes()), "image/png")})
+        for patcher in self.default_patches:
+            patcher.start()
+
+        self.assertEqual(response.status_code, 200)
+        single_mock.assert_awaited_once()
+        args = single_mock.await_args.args
+        self.assertEqual(args[0], [])
+        self.assertEqual(len(args[1]), 1)
         chunked_mock.assert_not_awaited()
 
     def test_extract_routes_large_document_to_chunked(self):
