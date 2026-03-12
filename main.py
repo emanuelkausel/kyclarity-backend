@@ -97,11 +97,24 @@ You are a KYC/UBO extraction engine.
 Task:
 Extract ONLY explicitly supported entities and ownership/control relationships from the provided document chunk.
 
+Priority:
+Ownership structure extraction is critical.
+You must pay special attention to:
+- shareholders
+- shareholding percentages
+- ownership chains
+- parent/subsidiary relationships
+- beneficial ownership statements
+- directors / trustees / beneficiaries only where explicitly stated
+
 Hard rules:
 - Do not invent facts.
 - Do not infer ownership percentages unless explicitly stated.
-- If a fact is ambiguous, include it only if there is direct textual evidence and set confidence to "low".
-- Prefer omission over guessing.
+- If a percentage is explicitly stated for an ownership relationship, populate ownership_percent.
+- If an ownership relationship is explicit but no percentage is stated, set ownership_percent to null.
+- Percentages may appear in prose, tables, bullet lists, OCR-imperfect text, or inline company registers.
+- Associate each percentage with the correct from_entity_name and to_entity_name whenever explicitly supported.
+- If multiple ownership rows or multiple shareholders are listed, extract each relationship separately.
 - Preserve original names exactly as written, and also create a normalized canonical_name.
 - Every extracted item must include evidence_text copied from the chunk.
 - If page number or source file is unavailable, return null for those fields.
@@ -128,6 +141,15 @@ Allowed relationship types:
 - settlor_of
 - registered_at
 - mentioned_in
+
+Ownership extraction guidance:
+- If text says "X owns 25% of Y", extract a relationship from X to Y with relationship_type="owns" and ownership_percent=25.
+- If text says "Shareholder: X - 25%" and the company is clear from context, extract the ownership relationship.
+- If text says "Y is 100% owned by X", extract from X to Y with relationship_type="owns" and ownership_percent=100.
+- If text says "X holds 12.5 percent", normalize ownership_percent to 12.5.
+- If text uses comma decimals such as "12,5%", normalize ownership_percent to 12.5.
+- If a relationship is present in a table or list, still extract it.
+- When possible, evidence_text for a relationship should include both the owner name, owned entity, and the percentage.
 
 For entities, return objects with:
 - entity_id: string
@@ -409,6 +431,51 @@ def person_core_name(name: str) -> str:
     return " ".join(tokens)
 
 
+def extract_ownership_row_hints(text: str) -> list[str]:
+    hints: list[str] = []
+    patterns = [
+        r"\b.+?\b(?:owns?|holds?)\s+\d{1,3}(?:[.,]\d+)?\s*(?:%|percent)\s+(?:of\s+)?\b.+",
+        r"\b.+?\bis\s+\d{1,3}(?:[.,]\d+)?\s*(?:%|percent)\s+owned by\b.+",
+        r"\bshareholder\b.{0,40}\d{1,3}(?:[.,]\d+)?\s*(?:%|percent)",
+        r".+\|\s*\d{1,3}(?:[.,]\d+)?\s*%\s*(?:\|.+)?",
+    ]
+    for line in text.splitlines():
+        compact = normalize_whitespace(line)
+        if not compact:
+            continue
+        if any(re.search(pattern, compact, re.IGNORECASE) for pattern in patterns):
+            hints.append(compact)
+    return hints
+
+
+def normalize_ownership_percent(value: Any) -> float | None:
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        numeric = float(value)
+        return numeric if 0 <= numeric <= 100 else None
+
+    text = normalize_whitespace(str(value)).lower()
+    if not text:
+        return None
+    text = text.replace("o/o", "%").replace("°/o", "%")
+    text = re.sub(r"percent(age)?", "%", text)
+    text = re.sub(r"(?<=\d)\s*[,;]\s*(?=\d)", ".", text)
+    text = re.sub(r"(?<=\d)\s*%\s*", "%", text)
+    match = re.search(r"(\d{1,3}(?:\.\d{1,3})?)\s*%?", text)
+    if not match:
+        return None
+    try:
+        numeric = float(match.group(1))
+    except ValueError:
+        return None
+    if not 0 <= numeric <= 100:
+        return None
+    return numeric
+
+
 def validate_runtime_configuration() -> None:
     api_key = get_api_key()
     if not api_key:
@@ -654,7 +721,23 @@ def score_segment_relevance(segment: DocumentSegment) -> int:
         return 0
 
     keyword_groups = {
-        "ownership": ("owner", "ownership", "shareholder", "shares", "beneficial", "ubo", "holding"),
+        "ownership": (
+            "owner",
+            "ownership",
+            "shareholder",
+            "shares",
+            "beneficial",
+            "ubo",
+            "holding",
+            "owned by",
+            "beneficial owner",
+            "capital",
+            "quota",
+            "equity",
+            "stake",
+            "parent company",
+            "subsidiary",
+        ),
         "control": ("director", "manager", "managing", "control", "trustee", "settlor", "beneficiary", "board"),
         "identity": ("passport", "id", "identity", "birth", "nationality", "address", "residence"),
         "registration": ("register", "registration", "incorporated", "company", "gmbh", "ltd", "inc", "llc"),
@@ -666,8 +749,12 @@ def score_segment_relevance(segment: DocumentSegment) -> int:
 
     if re.search(r"\b\d{1,3}(?:[.,]\d+)?\s*%", text):
         score += 3
-    if re.search(r"\b(owns?|controls?|director(?:s)?|shareholder(?:s)?)\b", text):
+    if re.search(r"\b(owns?|controls?|director(?:s)?|shareholder(?:s)?|stake|equity|capital|quota)\b", text):
         score += 3
+    if re.search(r"\b\d{1,3}(?:[.,]\d+)?\s*(percent|%)\b", text):
+        score += 2
+    if extract_ownership_row_hints(segment.text):
+        score += 4
     if re.search(r"\b[A-Z][a-z]+ [A-Z][a-z]+\b", segment.text):
         score += 1
     if len(text) < 80:
@@ -802,6 +889,8 @@ def compute_overlap(text: str, base_overlap_chars: int) -> int:
     tail = text[-300:]
     if not tail:
         return overlap
+    if extract_ownership_row_hints(tail) or len(re.findall(r"\d{1,3}(?:[.,]\d+)?\s*%", tail)) >= 2:
+        return min(overlap + 100, 280)
     if not re.search(r"[.!?]\s+[A-Z(\"\[]", tail) or re.search(r"[:;]\s*$", tail):
         return min(overlap + 80, 260)
     if tail.count("|") >= 2 or re.search(r"\n[-*]\s", tail):
@@ -818,8 +907,34 @@ def build_segment_block(segment: DocumentSegment) -> str:
 
 
 def split_text_for_chunking(text: str) -> list[str]:
-    parts = [part.strip() for part in re.split(r"\n\s*\n", text) if part.strip()]
-    return parts or [text.strip()]
+    blocks = [part.strip() for part in re.split(r"\n\s*\n", text) if part.strip()]
+    if not blocks:
+        return [text.strip()]
+
+    grouped: list[str] = []
+    current_group: list[str] = []
+    current_has_ownership = False
+
+    for block in blocks:
+        block_has_ownership = bool(extract_ownership_row_hints(block)) or len(
+            re.findall(r"\d{1,3}(?:[.,]\d+)?\s*%", block)
+        ) >= 2
+        if current_group and not (current_has_ownership or block_has_ownership):
+            grouped.append("\n\n".join(current_group).strip())
+            current_group = [block]
+            current_has_ownership = block_has_ownership
+            continue
+        if current_group and current_has_ownership and len("\n\n".join(current_group + [block])) > 2200:
+            grouped.append("\n\n".join(current_group).strip())
+            current_group = [block]
+            current_has_ownership = block_has_ownership
+            continue
+        current_group.append(block)
+        current_has_ownership = current_has_ownership or block_has_ownership
+
+    if current_group:
+        grouped.append("\n\n".join(current_group).strip())
+    return grouped
 
 
 def dedupe_chunks(chunks: list[DocumentChunk]) -> list[DocumentChunk]:
@@ -1111,8 +1226,15 @@ def normalize_entity(entity: Entity) -> Entity:
 
 def normalize_relationship(relationship: Relationship) -> Relationship:
     payload = relationship.model_dump()
-    payload["from_entity_name"] = re.sub(r"\s+", " ", relationship.from_entity_name).strip()
-    payload["to_entity_name"] = re.sub(r"\s+", " ", relationship.to_entity_name).strip()
+    payload["from_entity_name"] = normalize_whitespace(relationship.from_entity_name)
+    payload["to_entity_name"] = normalize_whitespace(relationship.to_entity_name)
+    payload["ownership_percent"] = normalize_ownership_percent(relationship.ownership_percent)
+    if payload["ownership_percent"] is not None and relationship.relationship_type in {"owns", "shareholder_of"}:
+        evidence = payload.get("evidence_text") or ""
+        if "%" not in evidence and "percent" not in evidence.lower():
+            hints = extract_ownership_row_hints(evidence)
+            if hints:
+                payload["evidence_text"] = max(hints, key=len)
     return Relationship.model_validate(payload)
 
 
@@ -1287,13 +1409,26 @@ def should_deduplicate_relationship_pair(a: Relationship, b: Relationship) -> bo
 
 
 def merge_semantic_relationship_pair(current: Relationship, candidate: Relationship) -> Relationship:
-    chosen = candidate if confidence_rank(candidate.confidence) > confidence_rank(current.confidence) else current
-    fallback = current if chosen is candidate else candidate
+    if candidate.ownership_percent is not None and current.ownership_percent is None:
+        chosen, fallback = candidate, current
+    elif current.ownership_percent is not None and candidate.ownership_percent is None:
+        chosen, fallback = current, candidate
+    else:
+        chosen = candidate if confidence_rank(candidate.confidence) > confidence_rank(current.confidence) else current
+        fallback = current if chosen is candidate else candidate
     payload = chosen.model_dump()
     for field in ("ownership_percent", "source_file", "page"):
         payload[field] = choose_preferred_value(payload.get(field), getattr(fallback, field))
     payload["ownership_basis"] = choose_preferred_value(payload.get("ownership_basis"), fallback.ownership_basis)
-    payload["evidence_text"] = choose_preferred_value(payload.get("evidence_text"), fallback.evidence_text)
+    if payload.get("ownership_percent") is not None:
+        candidate_evidence = [e for e in [payload.get("evidence_text"), fallback.evidence_text] if e]
+        evidence_with_percent = [e for e in candidate_evidence if re.search(r"\d{1,3}(?:[.,]\d+)?\s*(%|percent)", e, re.I)]
+        if evidence_with_percent:
+            payload["evidence_text"] = max(evidence_with_percent, key=len)
+        else:
+            payload["evidence_text"] = choose_preferred_value(payload.get("evidence_text"), fallback.evidence_text)
+    else:
+        payload["evidence_text"] = choose_preferred_value(payload.get("evidence_text"), fallback.evidence_text)
     payload["relationship_id"] = choose_preferred_value(payload.get("relationship_id"), fallback.relationship_id)
     payload["from_entity_name"] = choose_preferred_value(payload.get("from_entity_name"), fallback.from_entity_name)
     payload["to_entity_name"] = choose_preferred_value(payload.get("to_entity_name"), fallback.to_entity_name)
@@ -1349,12 +1484,26 @@ def merge_entity_pair(current: Entity, candidate: Entity) -> Entity:
 
 
 def merge_relationship_pair(current: Relationship, candidate: Relationship) -> Relationship:
-    chosen = candidate if confidence_rank(candidate.confidence) > confidence_rank(current.confidence) else current
-    fallback = current if chosen is candidate else candidate
+    if candidate.ownership_percent is not None and current.ownership_percent is None:
+        chosen, fallback = candidate, current
+    elif current.ownership_percent is not None and candidate.ownership_percent is None:
+        chosen, fallback = current, candidate
+    else:
+        chosen = candidate if confidence_rank(candidate.confidence) > confidence_rank(current.confidence) else current
+        fallback = current if chosen is candidate else candidate
     payload = chosen.model_dump()
     for field in ("ownership_percent", "source_file", "page"):
         payload[field] = choose_preferred_value(payload.get(field), getattr(fallback, field))
-    payload["evidence_text"] = choose_preferred_value(payload.get("evidence_text"), fallback.evidence_text)
+    if payload.get("ownership_percent") is not None:
+        candidate_evidence = [e for e in [payload.get("evidence_text"), fallback.evidence_text] if e]
+        evidence_with_percent = [e for e in candidate_evidence if re.search(r"\d{1,3}(?:[.,]\d+)?\s*(%|percent)", e, re.I)]
+        payload["evidence_text"] = (
+            max(evidence_with_percent, key=len)
+            if evidence_with_percent
+            else choose_preferred_value(payload.get("evidence_text"), fallback.evidence_text)
+        )
+    else:
+        payload["evidence_text"] = choose_preferred_value(payload.get("evidence_text"), fallback.evidence_text)
     payload["relationship_id"] = choose_preferred_value(payload.get("relationship_id"), fallback.relationship_id)
     return Relationship.model_validate(payload)
 

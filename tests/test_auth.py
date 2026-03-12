@@ -479,6 +479,81 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertEqual(len(deduped), 1)
         self.assertEqual(deduped[0].page, 2)
 
+    def test_normalize_ownership_percent_handles_common_formats(self):
+        self.assertEqual(main.normalize_ownership_percent("75%"), 75.0)
+        self.assertEqual(main.normalize_ownership_percent("12,5 %"), 12.5)
+        self.assertEqual(main.normalize_ownership_percent("12.5 percent"), 12.5)
+        self.assertEqual(main.normalize_ownership_percent(100), 100.0)
+        self.assertIsNone(main.normalize_ownership_percent("150%"))
+
+    def test_normalize_relationship_normalizes_percent_and_endpoints(self):
+        relationship = sample_relationship().model_copy(
+            update={
+                "from_entity_name": " Alice Holdings Ltd. ",
+                "to_entity_name": " Beta GmbH ",
+                "ownership_percent": "12,5 %",
+            }
+        )
+        normalized = main.normalize_relationship(relationship)
+        self.assertEqual(normalized.from_entity_name, "Alice Holdings Ltd.")
+        self.assertEqual(normalized.to_entity_name, "Beta GmbH")
+        self.assertEqual(normalized.ownership_percent, 12.5)
+
+    def test_merge_relationship_prefers_record_with_ownership_percent(self):
+        without_percent = sample_relationship(relationship_id="r1", ownership_percent=None, confidence="high")
+        with_percent = sample_relationship(relationship_id="r2", ownership_percent=60.0, confidence="medium")
+        merged = main.merge_relationship_pair(without_percent, with_percent)
+        self.assertEqual(merged.ownership_percent, 60.0)
+
+    def test_merge_relationship_keeps_evidence_with_percentage(self):
+        plain = sample_relationship(
+            relationship_id="r1",
+            ownership_percent=60.0,
+            evidence_text="Alice Holdings Ltd owns Beta GmbH.",
+        )
+        percent = sample_relationship(
+            relationship_id="r2",
+            ownership_percent=60.0,
+            evidence_text="Alice Holdings Ltd owns 60% of Beta GmbH according to the register.",
+        )
+        merged = main.merge_relationship_pair(plain, percent)
+        self.assertIn("60%", merged.evidence_text)
+
+    def test_semantic_relationship_dedupe_keeps_conflicting_percentages(self):
+        relationships = [
+            sample_relationship(
+                relationship_id="r1",
+                from_entity_name="Alice Holdings Ltd",
+                to_entity_name="Beta GmbH",
+                ownership_percent=60.0,
+            ),
+            sample_relationship(
+                relationship_id="r2",
+                from_entity_name="Alice Holdings Ltd.",
+                to_entity_name="Beta GmbH",
+                ownership_percent=70.0,
+            ),
+        ]
+        deduped = main.deduplicate_relationships(relationships)
+        self.assertEqual(len(deduped), 2)
+
+    def test_ownership_heavy_segment_scores_high(self):
+        segment = main.DocumentSegment(
+            source_file="register.txt",
+            page=1,
+            text="Shareholder | Percentage\nAlice Holdings Ltd | 60%\nBob Capital GmbH | 40%",
+        )
+        self.assertGreater(main.score_segment_relevance(segment), 0)
+
+    def test_split_text_for_chunking_keeps_shareholder_table_grouped(self):
+        text = (
+            "[source_file=doc.pdf page=1]\n"
+            "Shareholder | Percentage\nAlice Holdings Ltd | 60%\nBob Capital GmbH | 40%\n\n"
+            "Other section text"
+        )
+        blocks = main.split_text_for_chunking(text)
+        self.assertTrue(any("Alice Holdings Ltd | 60%" in block and "Bob Capital GmbH | 40%" in block for block in blocks))
+
     def test_pipeline_runs_semantic_dedupe_before_exact_merge(self):
         with patch.object(main, "deduplicate_entities", wraps=main.deduplicate_entities) as entity_dedupe_mock:
             with patch.object(main, "deduplicate_relationships", wraps=main.deduplicate_relationships) as rel_dedupe_mock:
