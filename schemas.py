@@ -1,3 +1,13 @@
+"""Pydantic schemas for the strict extraction and response contracts.
+
+These models serve two roles:
+- they define the internal validation boundary for LLM output
+- they guarantee the shape used by the deterministic post-processing stages
+
+The external API payload is derived from these models, so changes here should
+be treated as contract changes even when the endpoint path stays the same.
+"""
+
 from __future__ import annotations
 
 from typing import Literal
@@ -48,6 +58,8 @@ CHAIN_BASIS = ("direct", "indirect", "control_only")
 
 
 class Entity(BaseModel):
+    """One extracted entity with mandatory provenance and confidence."""
+
     model_config = ConfigDict(extra="forbid")
 
     entity_id: str
@@ -72,6 +84,12 @@ class Entity(BaseModel):
 
 
 class Relationship(BaseModel):
+    """One extracted relationship between two entity names.
+
+    Relationships are keyed by names rather than IDs because the model often
+    emits edges before deduplication has reconciled entity identity.
+    """
+
     model_config = ConfigDict(extra="forbid")
 
     relationship_id: str
@@ -108,6 +126,8 @@ class Relationship(BaseModel):
 
 
 class ChunkExtractionResult(BaseModel):
+    """Structured fact extraction output produced directly by the LLM."""
+
     model_config = ConfigDict(extra="forbid")
 
     entities: list[Entity] = Field(default_factory=list)
@@ -116,6 +136,8 @@ class ChunkExtractionResult(BaseModel):
 
 
 class UBOListItem(BaseModel):
+    """Normalized UBO record returned after deterministic graph analysis."""
+
     model_config = ConfigDict(extra="forbid")
 
     person_name: str
@@ -145,6 +167,8 @@ class UBOChain(BaseModel):
 
 
 class UBOAnalysis(BaseModel):
+    """Deterministic UBO analysis built from normalized entities and relationships."""
+
     model_config = ConfigDict(extra="forbid")
 
     target_entity: str | None = None
@@ -160,6 +184,8 @@ class UBOAnalysis(BaseModel):
 
 
 class FinalUBOResult(BaseModel):
+    """Final internal result before conversion to the frontend response shape."""
+
     model_config = ConfigDict(extra="forbid")
 
     entities: list[Entity] = Field(default_factory=list)

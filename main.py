@@ -1,3 +1,11 @@
+"""KYClarity backend entrypoint and orchestration layer.
+
+This module wires together upload validation, document ingestion, OpenAI
+structured extraction, post-processing, and deterministic UBO analysis. The
+domain-specific parsing lives in helper modules, while this file keeps the
+request lifecycle and operational safeguards visible in one place.
+"""
+
 from __future__ import annotations
 
 import asyncio
@@ -43,9 +51,8 @@ from config.jurisdictions import (
 from parsers import share_capital as share_capital_parser
 from schemas import ChunkExtractionResult, Entity, FinalUBOResult, Relationship
 
-# =============================================================================
-# CONFIG
-# =============================================================================
+# These runtime knobs are intentionally centralized because they affect cost,
+# latency, timeout behavior, and extraction quality across multiple stages.
 
 PARALLEL_LLM_CALLS = 6
 CHUNK_CHAR_LIMIT = 8000
@@ -61,10 +68,13 @@ PDF_MIN_TEXT_CHARS_TOTAL = int(os.getenv("PDF_MIN_TEXT_CHARS_TOTAL", "400"))
 PDF_SUBSTANTIAL_TEXT_PAGE_CHARS = int(os.getenv("PDF_SUBSTANTIAL_TEXT_PAGE_CHARS", "180"))
 PDF_LOW_TEXT_PAGE_CHARS = int(os.getenv("PDF_LOW_TEXT_PAGE_CHARS", "60"))
 PDF_RENDER_DPI = int(os.getenv("PDF_RENDER_DPI", "144"))
-MAX_VISUAL_PAGES = int(os.getenv("MAX_VISUAL_PAGES", "20"))
+MAX_VISUAL_PAGES = int(os.getenv("MAX_VISUAL_PAGES", "8"))
+MAX_VISUAL_PAGES_PER_CALL = int(os.getenv("MAX_VISUAL_PAGES_PER_CALL", "4"))
+MAX_VISUAL_PAGES_VISION = int(os.getenv("MAX_VISUAL_PAGES_VISION", str(MAX_VISUAL_PAGES)))
+MAX_VISUAL_PAGES_HYBRID = int(os.getenv("MAX_VISUAL_PAGES_HYBRID", str(MAX_VISUAL_PAGES_PER_CALL)))
 OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-5.2")
 OPENAI_SERVICE_TIER = os.getenv("OPENAI_SERVICE_TIER", "flex")
-OPENAI_TIMEOUT_SECONDS = float(os.getenv("OPENAI_TIMEOUT_SECONDS", "60"))
+OPENAI_TIMEOUT_SECONDS = float(os.getenv("OPENAI_TIMEOUT_SECONDS", "90"))
 OPENAI_MAX_RETRIES = int(os.getenv("OPENAI_MAX_RETRIES", "2"))
 OPENAI_PROMPT_CACHE_RETENTION = os.getenv("OPENAI_PROMPT_CACHE_RETENTION", "24h")
 MAX_UPLOAD_SIZE_BYTES = int(os.getenv("MAX_UPLOAD_SIZE_BYTES", str(10 * 1024 * 1024)))
@@ -372,6 +382,8 @@ Return exactly this JSON shape:
 
 @dataclass
 class DocumentSegment:
+    """A provenance-aware text fragment derived from one uploaded document."""
+
     source_file: str | None
     page: int | None
     text: str
@@ -379,6 +391,8 @@ class DocumentSegment:
 
 @dataclass
 class DocumentChunk:
+    """A chunk prepared for one text-only LLM extraction call."""
+
     source_file: str | None
     page: int | None
     text: str
@@ -386,6 +400,8 @@ class DocumentChunk:
 
 @dataclass
 class VisualDocumentPage:
+    """A rendered or uploaded image page prepared for multimodal extraction."""
+
     source_file: str | None
     page: int | None
     mime_type: str
@@ -394,6 +410,12 @@ class VisualDocumentPage:
 
 @dataclass
 class FileIngestionPlan:
+    """Normalized ingestion result for one uploaded file.
+
+    Downstream extraction code works exclusively with this structure so file
+    type specific handling stays localized to the routing layer.
+    """
+
     pipeline: str
     segments: list[DocumentSegment]
     visual_pages: list[VisualDocumentPage]
@@ -403,6 +425,8 @@ class FileIngestionPlan:
 
 @dataclass
 class PdfInspectionResult:
+    """Heuristic PDF characterization used to choose text, vision, or hybrid flow."""
+
     text_segments: list[DocumentSegment]
     total_text_chars: int
     page_count: int
@@ -420,6 +444,8 @@ class ParsedMoneyAmount:
 
 @dataclass
 class ProcessingStrategyMetrics:
+    """Deterministic signals used to choose single-call versus chunked extraction."""
+
     relevant_char_count: int
     page_count: int
     segment_count: int
@@ -454,6 +480,8 @@ class JsonFormatter(logging.Formatter):
 
 
 def configure_logging() -> logging.Logger:
+    """Initialize structured JSON logging for application and request events."""
+
     logger = logging.getLogger("kyclarity")
     logger.setLevel(logging.INFO)
     handler = logging.StreamHandler()
@@ -540,6 +568,8 @@ def is_production_environment() -> bool:
 
 
 def canonicalize_name(name: str) -> str:
+    """Build a stable comparison key while preserving display names elsewhere."""
+
     normalized = re.sub(r"[^\w\s]", " ", name or "")
     normalized = re.sub(r"\s+", " ", normalized).strip().lower()
     return normalized
@@ -782,6 +812,8 @@ def validate_runtime_configuration() -> None:
 
 
 class RequestContextMiddleware(BaseHTTPMiddleware):
+    """Attach request-scoped metadata so logs and error responses stay correlated."""
+
     async def dispatch(self, request: Request, call_next):
         request_id = request.headers.get(REQUEST_ID_HEADER) or str(uuid.uuid4())
         request.state.request_id = request_id
@@ -977,6 +1009,8 @@ def extract_text_from_generic_bytes(raw: bytes, filename: str, content_type: str
 
 
 def detect_input_kind(filename: str, content_type: str) -> str:
+    """Map an upload to the coarse ingestion family used by the routing layer."""
+
     ext = os.path.splitext((filename or "").lower())[1]
     content_type = (content_type or "").lower()
     if ext == ".pdf" or content_type == "application/pdf":
@@ -987,6 +1021,8 @@ def detect_input_kind(filename: str, content_type: str) -> str:
 
 
 def extract_text_from_text_file(raw: bytes, filename: str, content_type: str) -> list[DocumentSegment]:
+    """Wrap plain-text extraction in the same segment structure used for PDFs."""
+
     text = extract_text_from_generic_bytes(raw, filename, content_type).strip()
     if not text:
         return []
@@ -1018,6 +1054,8 @@ def build_visual_page_from_image(raw: bytes, filename: str) -> VisualDocumentPag
 
 
 def extract_text_from_pdf(raw: bytes, filename: str) -> list[DocumentSegment]:
+    """Extract machine-readable PDF text without invoking OCR or vision."""
+
     pages = extract_text_with_pdfplumber(raw)
     return [
         DocumentSegment(source_file=filename or None, page=index + 1, text=page_text.strip())
@@ -1026,17 +1064,26 @@ def extract_text_from_pdf(raw: bytes, filename: str) -> list[DocumentSegment]:
     ]
 
 
-def render_pdf_pages_to_images(raw: bytes, filename: str, pages: list[int], *, dpi: int = PDF_RENDER_DPI) -> list[VisualDocumentPage]:
+def render_pdf_pages_to_images(
+    raw: bytes,
+    filename: str,
+    pages: list[int],
+    *,
+    dpi: int = PDF_RENDER_DPI,
+    max_pages: int = MAX_VISUAL_PAGES,
+) -> list[VisualDocumentPage]:
+    """Render selected PDF pages to images while enforcing hard safety limits."""
+
     rendered_pages: list[VisualDocumentPage] = []
     selected_pages = list(pages)
     total_pages = len(selected_pages)
-    if total_pages > MAX_VISUAL_PAGES:
-        selected_pages = selected_pages[:MAX_VISUAL_PAGES]
+    if total_pages > max_pages:
+        selected_pages = selected_pages[:max_pages]
         log_event(
             logging.INFO,
             (
                 f"Truncated rendered visual pages from {total_pages} to {len(selected_pages)} "
-                f"(max_visual_pages={MAX_VISUAL_PAGES})"
+                f"(max_visual_pages={max_pages})"
             ),
             step="visual_pages_truncated",
             status="ok",
@@ -1069,6 +1116,8 @@ def render_pdf_pages_to_images(raw: bytes, filename: str, pages: list[int], *, d
 
 
 def inspect_pdf_character(raw: bytes, filename: str) -> PdfInspectionResult:
+    """Classify a PDF as text, vision, or hybrid using cheap deterministic signals."""
+
     pages = extract_text_with_pdfplumber(raw)
     page_count = len(pages)
     text_segments = [
@@ -1101,6 +1150,8 @@ def inspect_pdf_character(raw: bytes, filename: str) -> PdfInspectionResult:
 
 
 def route_uploaded_file(raw: bytes, filename: str, content_type: str) -> FileIngestionPlan:
+    """Normalize one upload into a routing plan for the downstream pipeline."""
+
     input_kind = detect_input_kind(filename, content_type)
     if input_kind == "image":
         visual_page = build_visual_page_from_image(raw, filename)
@@ -1116,19 +1167,24 @@ def route_uploaded_file(raw: bytes, filename: str, content_type: str) -> FileIng
     if input_kind == "pdf":
         inspection = inspect_pdf_character(raw, filename)
         relevant_segments = filter_relevant_segments(inspection.text_segments) if inspection.text_segments else []
+        pipeline_visual_limit = MAX_VISUAL_PAGES_VISION if inspection.pipeline == "vision" else MAX_VISUAL_PAGES_HYBRID
         visual_candidates = inspection.low_text_pages or list(range(1, inspection.page_count + 1))
-        if len(visual_candidates) > MAX_VISUAL_PAGES:
+        if len(visual_candidates) > pipeline_visual_limit:
             log_event(
                 logging.INFO,
                 (
-                    f"Truncated visual page candidates from {len(visual_candidates)} to {MAX_VISUAL_PAGES} "
-                    f"(total_pdf_pages={inspection.page_count})"
+                    f"Truncated visual page candidates from {len(visual_candidates)} to {pipeline_visual_limit} "
+                    f"(total_pdf_pages={inspection.page_count}, pipeline={inspection.pipeline})"
                 ),
                 step="visual_pages_truncated",
                 status="ok",
             )
-            visual_candidates = visual_candidates[:MAX_VISUAL_PAGES]
-        visual_pages = render_pdf_pages_to_images(raw, filename, visual_candidates) if inspection.pipeline != "text" else []
+            visual_candidates = visual_candidates[:pipeline_visual_limit]
+        visual_pages = (
+            render_pdf_pages_to_images(raw, filename, visual_candidates, max_pages=pipeline_visual_limit)
+            if inspection.pipeline != "text"
+            else []
+        )
         log_event(
             logging.INFO,
             (
@@ -1157,33 +1213,9 @@ def route_uploaded_file(raw: bytes, filename: str, content_type: str) -> FileIng
         relevant_segments=relevant_segments,
     )
 
-
-def extract_document_segments(raw: bytes, filename: str, content_type: str) -> list[DocumentSegment]:
-    filename_lower = (filename or "").lower()
-    content_type = (content_type or "").lower()
-
-    if filename_lower.endswith(".pdf") or content_type == "application/pdf":
-        pages = extract_text_with_pdfplumber(raw)
-        combined = "\n".join(pages).strip()
-        if len(combined) <= 300:
-            log_event(logging.INFO, "Falling back to OCR", step="extract_best_text", status="fallback")
-            pages = extract_text_with_ocr(raw)
-        else:
-            log_event(logging.INFO, "Using pdfplumber output", step="extract_best_text", status="ok")
-
-        return [
-            DocumentSegment(source_file=filename or None, page=index + 1, text=page_text.strip())
-            for index, page_text in enumerate(pages)
-            if page_text.strip()
-        ]
-
-    text = extract_text_from_generic_bytes(raw, filename_lower, content_type).strip()
-    if not text:
-        return []
-    return [DocumentSegment(source_file=filename or None, page=None, text=text)]
-
-
 def score_segment_relevance(segment: DocumentSegment) -> int:
+    """Cheap relevance scoring used to avoid wasting model calls on obvious noise."""
+
     text = normalize_whitespace(segment.text).lower()
     if not text:
         return 0
@@ -1273,6 +1305,8 @@ def score_segment_relevance(segment: DocumentSegment) -> int:
 
 
 def filter_relevant_segments(segments: list[DocumentSegment]) -> list[DocumentSegment]:
+    """Keep relevant segments conservatively; fall back to all segments on uncertainty."""
+
     relevant = [segment for segment in segments if score_segment_relevance(segment) > 0]
     if not relevant:
         log_event(logging.INFO, "Segment pre-filter kept all segments", step="segment_filter", status="fallback")
@@ -1351,6 +1385,8 @@ def collect_processing_strategy_metrics(segments: list[DocumentSegment]) -> Proc
 
 
 def choose_processing_strategy(segments: list[DocumentSegment]) -> tuple[str, ProcessingStrategyMetrics]:
+    """Choose single-call versus chunked processing without involving another model."""
+
     metrics = collect_processing_strategy_metrics(segments)
     chunked_reasons = [
         metrics.relevant_char_count > SINGLE_CALL_MAX_RELEVANT_CHARS,
@@ -1417,6 +1453,8 @@ def build_segment_block(segment: DocumentSegment) -> str:
 
 
 def split_text_for_chunking(text: str) -> list[str]:
+    """Split on readable boundaries while protecting ownership-heavy blocks."""
+
     blocks = [part.strip() for part in re.split(r"\n\s*\n", text) if part.strip()]
     if not blocks:
         return [text.strip()]
@@ -1474,6 +1512,8 @@ def adaptive_chunk_segments(
     max_chars: int,
     overlap_chars: int,
 ) -> list[DocumentChunk]:
+    """Create chunks that balance coherence, provenance, and token efficiency."""
+
     chunks: list[DocumentChunk] = []
     current_parts: list[str] = []
     current_len = 0
@@ -1592,6 +1632,8 @@ def call_openai_structured(
     schema_name: str,
     step: str,
 ) -> str:
+    """Perform one structured Responses API call with centralized error mapping."""
+
     started = time.perf_counter()
     try:
         response = client.responses.create(
@@ -1678,6 +1720,8 @@ def call_openai_structured(
 
 
 def validate_structured_payload(raw: str, schema: type[BaseModel], *, step: str) -> BaseModel:
+    """Validate model output locally even after upstream JSON Schema enforcement."""
+
     if not raw or not raw.strip():
         raise ValueError("Upstream response was empty")
     data = json.loads(raw)
@@ -1747,6 +1791,8 @@ def normalize_entity(entity: Entity) -> Entity:
 
 
 def normalize_relationship(relationship: Relationship) -> Relationship:
+    """Normalize relationship payloads without inventing unsupported ownership facts."""
+
     payload = relationship.model_dump()
     payload["from_entity_name"] = normalize_whitespace(relationship.from_entity_name)
     payload["to_entity_name"] = normalize_whitespace(relationship.to_entity_name)
@@ -1901,6 +1947,8 @@ def base_entity_key(entity: Entity) -> tuple[str, str]:
 
 
 def deduplicate_entities(entities: list[Entity]) -> list[Entity]:
+    """Apply conservative semantic deduplication before exact merging."""
+
     buckets: dict[tuple[str, str], list[Entity]] = {}
     for entity in entities:
         normalized = normalize_entity(entity)
@@ -1985,6 +2033,8 @@ def relationship_similarity_key(relationship: Relationship) -> tuple[str, str, s
 
 
 def deduplicate_relationships(relationships: list[Relationship]) -> list[Relationship]:
+    """Collapse semantically duplicate edges while preserving the best evidence."""
+
     buckets: dict[tuple[str, str, str, float | None], list[Relationship]] = {}
     for relationship in relationships:
         normalized = normalize_relationship(relationship)
@@ -2074,6 +2124,8 @@ def merge_relationships(relationships: list[Relationship]) -> list[Relationship]
 
 
 def filter_irrelevant_relationships(relationships: list[Relationship], entities: list[Entity]) -> list[Relationship]:
+    """Remove noisy or low-value edges before percentage derivation and UBO reasoning."""
+
     entity_lookup = {entity.name: entity for entity in entities}
     filtered: list[Relationship] = []
     for relationship in relationships:
@@ -2138,6 +2190,8 @@ def apply_share_capital_relationship_updates(
     share_capital: float | None,
     contributions: list[dict[str, Any]],
 ) -> list[Relationship]:
+    """Reconcile parsed capital contributions with extracted ownership relationships."""
+
     if share_capital is None or share_capital <= 0:
         return relationships
 
@@ -2263,6 +2317,13 @@ def build_ubo_analysis(
     capital_evidence: str | None,
     ambiguities: list[str],
 ) -> Any:
+    """Derive UBOs deterministically from the normalized relationship graph.
+
+    Extraction only collects objective structure. Legal classification happens
+    here in Python so ownership, foundation control, and fallback logic remain
+    reproducible and auditable.
+    """
+
     entity_by_name = {entity.name: entity for entity in entities}
     incoming_ownership: dict[str, list[Relationship]] = defaultdict(list)
     outgoing_role_edges: dict[str, list[Relationship]] = defaultdict(list)
@@ -2530,6 +2591,8 @@ def post_process_final_output(
     segments: list[DocumentSegment],
     ambiguities: list[str],
 ) -> FinalUBOResult:
+    """Finalize raw extraction output into the stable API response model."""
+
     normalized_entities = [normalize_person_entity(normalize_entity(entity)) for entity in result.entities]
     capital_result = share_capital_parser.extract_share_capital_details(segments)
     contribution_entries = share_capital_parser.extract_shareholder_contributions_details(segments)
@@ -2573,6 +2636,8 @@ def post_process_final_output(
 
 
 async def llm_process_chunk(chunk: DocumentChunk) -> ChunkExtractionResult:
+    """Run one text chunk through the extraction prompt and normalize the result."""
+
     user_content = (
         "Document chunk metadata:\n"
         f"- source_file: {chunk.source_file or 'null'}\n"
@@ -2601,18 +2666,26 @@ def build_openai_input_parts(
     *,
     text_input: str | None = None,
     visual_pages: list[VisualDocumentPage] | None = None,
+    max_visual_pages_in_call: int | None = None,
 ) -> list[dict[str, Any]] | str:
+    """Build the exact user payload sent to the Responses API.
+
+    Vision and hybrid calls include lightweight metadata blocks before each
+    image so provenance can be reconstructed even when the model omits it.
+    """
+
     visual_pages = visual_pages or []
     if not visual_pages:
         return text_input or ""
 
+    max_visual_pages_in_call = max_visual_pages_in_call or MAX_VISUAL_PAGES_PER_CALL
     total_visual_pages = len(visual_pages)
-    if total_visual_pages > MAX_VISUAL_PAGES:
+    if total_visual_pages > max_visual_pages_in_call:
         log_event(
             logging.INFO,
             (
-                f"Truncated visual inputs from {total_visual_pages} to {MAX_VISUAL_PAGES} "
-                f"(max_visual_pages={MAX_VISUAL_PAGES})"
+                f"Truncated visual inputs from {total_visual_pages} to {max_visual_pages_in_call} "
+                f"(max_visual_pages_per_call={max_visual_pages_in_call})"
             ),
             step="visual_pages_truncated",
             status="ok",
@@ -2628,7 +2701,7 @@ def build_openai_input_parts(
                 "text": "Analyze the provided visual document pages directly and extract only evidence-backed facts.",
             }
         )
-    for visual_page in visual_pages[:MAX_VISUAL_PAGES]:
+    for visual_page in visual_pages[:max_visual_pages_in_call]:
         metadata = (
             f"Visual page metadata:\n"
             f"- source_file: {visual_page.source_file or 'null'}\n"
@@ -2644,6 +2717,8 @@ def select_extraction_prompt(
     has_text: bool,
     has_visual_pages: bool,
 ) -> str:
+    """Choose the narrowest prompt variant that matches the active modality."""
+
     if has_text and has_visual_pages:
         return HYBRID_EXTRACTION_PROMPT
     if has_visual_pages:
@@ -2651,14 +2726,59 @@ def select_extraction_prompt(
     return TEXT_EXTRACTION_PROMPT
 
 
-async def process_single_document_call(
-    segments: list[DocumentSegment],
-    visual_pages: list[VisualDocumentPage] | None = None,
+def estimate_multimodal_timeout_risk(*, text_input: str | None, visual_pages_in_call: int, pipeline: str) -> str:
+    text_length = len(text_input or "")
+    risk_score = visual_pages_in_call * 2
+    if text_length > 4000:
+        risk_score += 1
+    if text_length > 10000:
+        risk_score += 1
+    if pipeline == "hybrid":
+        risk_score += 1
+    if risk_score >= 8:
+        return "high"
+    if risk_score >= 4:
+        return "medium"
+    return "low"
+
+
+def chunk_visual_pages(visual_pages: list[VisualDocumentPage], batch_size: int) -> list[list[VisualDocumentPage]]:
+    if batch_size <= 0:
+        return [visual_pages] if visual_pages else []
+    return [visual_pages[index : index + batch_size] for index in range(0, len(visual_pages), batch_size)]
+
+
+async def execute_structured_extraction_call(
+    *,
+    input_text: str | None,
+    visual_pages: list[VisualDocumentPage],
+    step: str,
+    pipeline: str,
+    strategy: str,
 ) -> ChunkExtractionResult:
-    visual_pages = visual_pages or []
-    input_text = build_single_call_input(segments) if segments else None
-    input_payload = build_openai_input_parts(text_input=input_text, visual_pages=visual_pages)
-    result = await retry_openai_call(
+    """Execute one multimodal extraction call with timeout-risk observability."""
+
+    timeout_risk = estimate_multimodal_timeout_risk(
+        text_input=input_text,
+        visual_pages_in_call=len(visual_pages),
+        pipeline=pipeline,
+    )
+    log_event(
+        logging.INFO,
+        (
+            f"Preparing multimodal extraction call "
+            f"(pipeline={pipeline}, strategy={strategy}, visual_pages_total={len(visual_pages)}, "
+            f"visual_pages_in_call={len(visual_pages)}, timeout_seconds={OPENAI_TIMEOUT_SECONDS}, timeout_risk={timeout_risk})"
+        ),
+        step="multimodal_call",
+        status="ok",
+    )
+    input_payload = build_openai_input_parts(
+        text_input=input_text,
+        visual_pages=visual_pages,
+        max_visual_pages_in_call=max(len(visual_pages), 1),
+    )
+    return await retry_openai_call(
         instructions=select_extraction_prompt(
             has_text=bool(input_text and input_text.strip()),
             has_visual_pages=bool(visual_pages),
@@ -2666,8 +2786,92 @@ async def process_single_document_call(
         input_payload=input_payload,
         schema=ChunkExtractionResult,
         schema_name="chunk_extraction_result",
-        step="llm_single",
+        step=step,
     )
+
+
+async def process_single_document_call(
+    segments: list[DocumentSegment],
+    visual_pages: list[VisualDocumentPage] | None = None,
+) -> ChunkExtractionResult:
+    """Process one document in as few model calls as safely possible."""
+
+    visual_pages = visual_pages or []
+    input_text = build_single_call_input(segments) if segments else None
+    pipeline = "hybrid" if input_text and visual_pages else ("vision" if visual_pages else "text")
+    strategy = "single_call"
+    if not visual_pages:
+        result = await execute_structured_extraction_call(
+            input_text=input_text,
+            visual_pages=[],
+            step="llm_single",
+            pipeline=pipeline,
+            strategy=strategy,
+        )
+    else:
+        batch_size = min(
+            MAX_VISUAL_PAGES_PER_CALL,
+            MAX_VISUAL_PAGES_HYBRID if pipeline == "hybrid" else MAX_VISUAL_PAGES_VISION,
+            len(visual_pages),
+        )
+        while True:
+            try:
+                batch_results: list[ChunkExtractionResult] = []
+                visual_batches = chunk_visual_pages(visual_pages, batch_size)
+                for index, visual_batch in enumerate(visual_batches):
+                    batch_text = input_text if index == 0 else None
+                    batch_results.append(
+                        await execute_structured_extraction_call(
+                            input_text=batch_text,
+                            visual_pages=visual_batch,
+                            step="llm_single",
+                            pipeline=pipeline,
+                            strategy=strategy,
+                        )
+                    )
+                result = ChunkExtractionResult(
+                    entities=[entity for batch in batch_results for entity in batch.entities],
+                    relationships=[relationship for batch in batch_results for relationship in batch.relationships],
+                    ambiguities=[ambiguity for batch in batch_results for ambiguity in batch.ambiguities],
+                )
+                break
+            except HTTPException as exc:
+                if (
+                    exc.status_code in {502, 504}
+                    and batch_size > 1
+                    and visual_pages
+                ):
+                    next_batch_size = max(1, batch_size // 2)
+                    log_event(
+                        logging.INFO,
+                        (
+                            f"Reducing multimodal batch size from {batch_size} to {next_batch_size} "
+                            f"(pipeline={pipeline}, strategy={strategy}, fallback_stage=batch_resize)"
+                        ),
+                        step="strategy_fallback",
+                        status="fallback",
+                    )
+                    batch_size = next_batch_size
+                    continue
+                if exc.status_code in {502, 504} and input_text and pipeline == "hybrid":
+                    log_event(
+                        logging.INFO,
+                        (
+                            "Hybrid multimodal extraction failed after batch reduction; "
+                            "falling back to text-only extraction (fallback_stage=text_only_last_resort)"
+                        ),
+                        step="strategy_fallback",
+                        status="fallback",
+                    )
+                    result = await execute_structured_extraction_call(
+                        input_text=input_text,
+                        visual_pages=[],
+                        step="llm_single",
+                        pipeline="text",
+                        strategy="single_call",
+                    )
+                    break
+                raise
 
     source_file = next((segment.source_file for segment in segments if segment.source_file), None) or next(
         (visual_page.source_file for visual_page in visual_pages if visual_page.source_file),
@@ -2690,6 +2894,8 @@ async def process_single_document_call(
 
 
 async def process_chunked_document_call(segments: list[DocumentSegment]) -> ChunkExtractionResult:
+    """Run the chunked text pipeline with bounded parallelism."""
+
     chunks = adaptive_chunk_segments(
         segments,
         target_chars=min(CHUNK_TARGET_CHARS, CHUNK_MAX_CHARS),
@@ -2715,6 +2921,8 @@ async def process_chunked_document_call(segments: list[DocumentSegment]) -> Chun
 
 
 def enrich_missing_provenance(result: ChunkExtractionResult, chunk: DocumentChunk) -> ChunkExtractionResult:
+    """Backfill provenance omitted by the model using the source chunk metadata."""
+
     entities = []
     for entity in result.entities:
         payload = entity.model_dump()
@@ -2731,30 +2939,9 @@ def enrich_missing_provenance(result: ChunkExtractionResult, chunk: DocumentChun
 
     return ChunkExtractionResult(entities=entities, relationships=relationships, ambiguities=result.ambiguities)
 
-
-async def llm_final_ubo(entities: list[Entity], relationships: list[Relationship], ambiguities: list[str]) -> FinalUBOResult:
-    payload = {
-        "entities": [entity.model_dump(mode="json") for entity in entities],
-        "relationships": [relationship.model_dump(mode="json") for relationship in relationships],
-        "ambiguities": ambiguities,
-    }
-    result = await retry_openai_call(
-        instructions=UBO_PROMPT,
-        input_payload=json.dumps(payload, ensure_ascii=False),
-        schema=FinalUBOResult,
-        schema_name="final_ubo_result",
-        step="llm_final",
-    )
-    merged_entities = merge_entities(result.entities)
-    merged_relationships = merge_relationships(result.relationships)
-    return FinalUBOResult(
-        entities=merged_entities,
-        relationships=merged_relationships,
-        ubo_analysis=result.ubo_analysis,
-    )
-
-
 def build_response_payload(result: FinalUBOResult) -> dict[str, Any]:
+    """Translate internal schema objects to the stable frontend response shape."""
+
     return {
         "entities": [
             {

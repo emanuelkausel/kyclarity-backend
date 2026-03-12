@@ -1,3 +1,10 @@
+"""Central jurisdiction-specific heuristics used across extraction and parsing.
+
+The rest of the codebase should avoid hardcoding country-specific legal forms,
+register number formats, or role labels. Adding a new jurisdiction should
+mostly be a matter of extending this file.
+"""
+
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -6,6 +13,8 @@ import re
 
 @dataclass(frozen=True)
 class JurisdictionProfile:
+    """Language and registry hints for one supported jurisdiction."""
+
     code: str
     name: str
     legal_forms: tuple[str, ...]
@@ -57,6 +66,8 @@ JURISDICTIONS_CONFIG: dict[str, JurisdictionProfile] = {
     ),
 }
 
+# Capital labels and ownership verbs are kept separate from jurisdiction
+# profiles because they are reused by both parser-based and LLM-based logic.
 CAPITAL_LABEL_PATTERNS = (
     r"stammkapital",
     r"grundkapital",
@@ -93,6 +104,8 @@ PERSON_TITLE_PATTERN = re.compile(
 
 
 def all_legal_forms() -> tuple[str, ...]:
+    """Return all known legal forms in longest-first order for regex stability."""
+
     seen: list[str] = []
     for profile in JURISDICTIONS_CONFIG.values():
         for legal_form in profile.legal_forms:
@@ -102,6 +115,8 @@ def all_legal_forms() -> tuple[str, ...]:
 
 
 def build_legal_form_pattern() -> re.Pattern[str]:
+    """Compile one shared pattern so legal form recognition stays consistent."""
+
     escaped = [re.escape(value).replace(r"\ ", r"\s+") for value in all_legal_forms()]
     return re.compile(r"\b(?:" + "|".join(escaped) + r")\b", re.I)
 
@@ -133,6 +148,8 @@ def extract_registration_number_with_jurisdiction(text: str | None) -> tuple[str
 
 
 def infer_jurisdiction(*texts: str | None) -> str | None:
+    """Infer jurisdiction from register numbers first, then softer document hints."""
+
     for text in texts:
         reg_number, jurisdiction = extract_registration_number_with_jurisdiction(text)
         if reg_number and jurisdiction:

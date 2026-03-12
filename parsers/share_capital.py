@@ -1,3 +1,11 @@
+"""Deterministic share-capital and contribution parsing helpers.
+
+The LLM can identify candidate shareholders and roles, but corporate registers
+often encode ownership through capital contributions rather than explicit
+percentages. This module recovers those values with conservative heuristics so
+downstream UBO logic does not depend on model guesses.
+"""
+
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -73,6 +81,8 @@ class SegmentLike(Protocol):
 
 @dataclass(frozen=True)
 class ParsedMoneyAmount:
+    """A parsed money candidate plus the trace of why it was chosen."""
+
     amount: Decimal
     currency: str | None
     raw_text: str
@@ -82,6 +92,8 @@ class ParsedMoneyAmount:
 
 @dataclass(frozen=True)
 class ShareCapitalExtraction:
+    """The best capital amount found for a document plus provenance metadata."""
+
     amount: Decimal | None
     evidence_text: str | None
     source_kind: str | None
@@ -90,6 +102,8 @@ class ShareCapitalExtraction:
 
 @dataclass(frozen=True)
 class RawShareholderEntry:
+    """A document-near shareholder contribution candidate before normalization."""
+
     name: str
     amount: Decimal
     currency: str | None
@@ -103,6 +117,8 @@ class RawShareholderEntry:
 
 @dataclass(frozen=True)
 class SharePercentageDecision:
+    """Final ownership percentage decision for one shareholder candidate."""
+
     percent: Decimal
     source_kind: str
     decision_trace: tuple[str, ...]
@@ -113,6 +129,8 @@ def normalize_whitespace(text: str) -> str:
 
 
 def detect_currency(value: str | None) -> str | None:
+    """Detect the first supported currency marker in a free-form string."""
+
     text = normalize_whitespace(value or "")
     if not text:
         return None
@@ -327,6 +345,13 @@ def extract_money_amount_candidates(value: str | None) -> list[ParsedMoneyAmount
 
 
 def select_best_money_amount(value: str | None) -> ParsedMoneyAmount | None:
+    """Choose the most plausible amount from one noisy text fragment.
+
+    Register exports often mix line numbers, repeated totals, and real money
+    values on the same line. The scoring intentionally prefers currency-bound
+    numbers and larger capital-like amounts over small ordinals.
+    """
+
     candidates = extract_money_amount_candidates(value)
     if not candidates:
         return None
@@ -355,6 +380,8 @@ def parse_money_amount(value: str | None) -> ParsedMoneyAmount | None:
 
 
 def extract_share_capital_details(segments: Sequence[SegmentLike]) -> ShareCapitalExtraction:
+    """Extract total share capital from document segments with conservative fallbacks."""
+
     best_match: ParsedMoneyAmount | None = None
     best_evidence: str | None = None
     best_trace: tuple[str, ...] = ()
@@ -386,6 +413,8 @@ def extract_share_capital_details(segments: Sequence[SegmentLike]) -> ShareCapit
 
 
 def extract_shareholder_contributions_details(segments: Sequence[SegmentLike]) -> list[RawShareholderEntry]:
+    """Recover shareholder contribution rows from register-style text layouts."""
+
     contributions: list[RawShareholderEntry] = []
     header_seen = False
     current_holder: dict[str, Any] | None = None
@@ -502,6 +531,8 @@ def compute_share_percentage_decisions(
     share_capital: Decimal | float | int | None,
     contributions: Sequence[RawShareholderEntry | dict[str, Any]],
 ) -> dict[str, SharePercentageDecision]:
+    """Prefer plausible document percentages, otherwise compute them from capital."""
+
     capital = coerce_share_capital_decimal(share_capital)
     if capital is None or capital <= 0:
         return {}

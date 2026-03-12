@@ -1,3 +1,10 @@
+"""High-signal regression tests for extraction flow, hardening, and UBO logic.
+
+The suite intentionally mixes endpoint tests and targeted helper tests because
+many regressions only show up when parsing, routing, and post-processing are
+composed together.
+"""
+
 import io
 import json
 import os
@@ -20,6 +27,8 @@ from schemas import ChunkExtractionResult, Entity, FinalUBOResult, Relationship,
 
 
 def make_openai_response(content: str):
+    """Build a minimal fake Responses API object for unit tests."""
+
     return SimpleNamespace(
         output_text=content,
         output=[],
@@ -106,49 +115,10 @@ def make_png_bytes():
     return buffer.getvalue()
 
 
-async def fake_llm_final_ubo(_entities, _relationships, _ambiguities):
-    return FinalUBOResult(
-        entities=[
-            sample_entity(entity_id="entity-1", name="Acme GmbH", canonical_name="acme gmbh"),
-            sample_entity(
-                entity_id="entity-2",
-                entity_type="person",
-                name="Alice Example",
-                canonical_name="alice example",
-                jurisdiction=None,
-                source_file="test.txt",
-                evidence_text="Alice Example",
-            ),
-        ],
-        relationships=[sample_relationship()],
-        ubo_analysis=UBOAnalysis(
-            ubo_list=[
-                {
-                    "person_name": "Alice Example",
-                    "canonical_name": "alice example",
-                    "total_effective_ownership_percent": 75.0,
-                    "control_basis": ["direct_ownership"],
-                    "chains": ["Alice Example -> Acme GmbH"],
-                    "is_fallback_ubo": False,
-                    "confidence": "high",
-                }
-            ],
-            chains=[
-                {
-                    "ubo_name": "Alice Example",
-                    "path": ["Alice Example", "Acme GmbH"],
-                    "effective_ownership_percent": 75.0,
-                    "basis": "direct",
-                }
-            ],
-            notes=[],
-            unresolved_ambiguities=[],
-        ),
-    )
-
-
 class ExtractHardeningTests(unittest.TestCase):
     def setUp(self):
+        # The default patches keep endpoint tests focused on backend orchestration
+        # rather than external OpenAI calls or file parsing side effects.
         os.environ["KYCLARITY_API_KEY"] = "test-secret"
         self.client = TestClient(main.app, raise_server_exceptions=False)
         self.base_headers = {"X-API-Key": "test-secret"}
@@ -156,7 +126,6 @@ class ExtractHardeningTests(unittest.TestCase):
             patch.object(main, "extract_text_from_generic_bytes", lambda *_: "hello world " * 5),
             patch.object(main, "process_single_document_call", fake_process_single_document_call),
             patch.object(main, "process_chunked_document_call", fake_process_chunked_document_call),
-            patch.object(main, "llm_final_ubo", fake_llm_final_ubo),
         ]
         for patcher in self.default_patches:
             patcher.start()
@@ -1162,11 +1131,7 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertTrue(all(item.control_basis == ["foundation_control"] for item in analysis.foundation_ubos))
 
     def test_extract_endpoint_uses_python_ubo_engine_without_final_llm_call(self):
-        async def fail_llm_final(*_args, **_kwargs):
-            raise AssertionError("llm_final_ubo should not be called")
-
-        with patch.object(main, "llm_final_ubo", fail_llm_final):
-            response = self.upload(headers={"X-API-Key": "test-secret"})
+        response = self.upload(headers={"X-API-Key": "test-secret"})
 
         self.assertEqual(response.status_code, 200)
         payload = response.json()
@@ -1228,11 +1193,11 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertTrue(any(part["type"] == "input_image" for part in content))
 
     def test_build_openai_input_parts_truncates_to_max_visual_pages(self):
-        visual_pages = [sample_visual_page(page=index + 1) for index in range(main.MAX_VISUAL_PAGES + 3)]
+        visual_pages = [sample_visual_page(page=index + 1) for index in range(main.MAX_VISUAL_PAGES_PER_CALL + 3)]
         payload = main.build_openai_input_parts(text_input="hello world", visual_pages=visual_pages)
         content = payload[0]["content"]
         image_parts = [part for part in content if part["type"] == "input_image"]
-        self.assertEqual(len(image_parts), main.MAX_VISUAL_PAGES)
+        self.assertEqual(len(image_parts), main.MAX_VISUAL_PAGES_PER_CALL)
 
     def test_select_extraction_prompt_uses_modality_specific_variants(self):
         self.assertEqual(
@@ -1329,7 +1294,32 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertEqual(plan.pipeline, "vision")
         render_mock.assert_called_once()
         rendered_pages = render_mock.call_args.args[2]
-        self.assertEqual(len(rendered_pages), main.MAX_VISUAL_PAGES)
+        self.assertEqual(len(rendered_pages), main.MAX_VISUAL_PAGES_VISION)
+
+    def test_process_single_document_call_batches_visual_pages(self):
+        captured_calls = []
+
+        async def fake_retry_openai_call(**kwargs):
+            captured_calls.append(kwargs)
+            return ChunkExtractionResult(entities=[], relationships=[], ambiguities=[])
+
+        self.default_patches[1].stop()
+        try:
+            with patch.object(main, "retry_openai_call", fake_retry_openai_call):
+                main.asyncio.run(
+                    main.process_single_document_call(
+                        [],
+                        [sample_visual_page(page=index + 1) for index in range(main.MAX_VISUAL_PAGES_PER_CALL + 2)],
+                    )
+                )
+        finally:
+            self.default_patches[1].start()
+
+        self.assertEqual(len(captured_calls), 2)
+        first_payload = captured_calls[0]["input_payload"][0]["content"]
+        second_payload = captured_calls[1]["input_payload"][0]["content"]
+        self.assertEqual(len([part for part in first_payload if part["type"] == "input_image"]), main.MAX_VISUAL_PAGES_PER_CALL)
+        self.assertEqual(len([part for part in second_payload if part["type"] == "input_image"]), 2)
 
     def test_process_single_document_call_uses_vision_prompt_for_visual_only_input(self):
         captured = {}
@@ -1402,8 +1392,7 @@ class ExtractHardeningTests(unittest.TestCase):
         ):
             with patch.object(main, "process_single_document_call", single_mock):
                 with patch.object(main, "process_chunked_document_call", chunked_mock):
-                    with patch.object(main, "llm_final_ubo", fake_llm_final_ubo):
-                        response = self.upload()
+                    response = self.upload()
         for patcher in self.default_patches:
             patcher.start()
 
@@ -1418,8 +1407,7 @@ class ExtractHardeningTests(unittest.TestCase):
             patcher.stop()
         with patch.object(main, "process_single_document_call", single_mock):
             with patch.object(main, "process_chunked_document_call", chunked_mock):
-                with patch.object(main, "llm_final_ubo", fake_llm_final_ubo):
-                    response = self.upload(files={"files": ("chart.png", io.BytesIO(make_png_bytes()), "image/png")})
+                response = self.upload(files={"files": ("chart.png", io.BytesIO(make_png_bytes()), "image/png")})
         for patcher in self.default_patches:
             patcher.start()
 
@@ -1438,8 +1426,7 @@ class ExtractHardeningTests(unittest.TestCase):
         with patch.object(main, "extract_text_from_generic_bytes", lambda *_: "Alice owns 75% of Acme GmbH.\n" * 800):
             with patch.object(main, "process_single_document_call", single_mock):
                 with patch.object(main, "process_chunked_document_call", chunked_mock):
-                    with patch.object(main, "llm_final_ubo", fake_llm_final_ubo):
-                        response = self.upload()
+                    response = self.upload()
         for patcher in self.default_patches:
             patcher.start()
 
@@ -1468,8 +1455,7 @@ class ExtractHardeningTests(unittest.TestCase):
                             "extract_text_from_generic_bytes",
                             lambda *_: "Alice Example owns 75% of Acme GmbH.",
                         ):
-                            with patch.object(main, "llm_final_ubo", fake_llm_final_ubo):
-                                response = self.upload()
+                            response = self.upload()
         for patcher in self.default_patches:
             patcher.start()
 
@@ -1498,8 +1484,7 @@ class ExtractHardeningTests(unittest.TestCase):
                             "extract_text_from_generic_bytes",
                             lambda *_: "Alice Example owns 75% of Acme GmbH.",
                         ):
-                            with patch.object(main, "llm_final_ubo", fake_llm_final_ubo):
-                                response = self.upload()
+                            response = self.upload()
         for patcher in self.default_patches:
             patcher.start()
 
