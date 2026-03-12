@@ -1920,6 +1920,11 @@ def filter_irrelevant_relationships(relationships: list[Relationship], entities:
             continue
         if source_entity and source_entity.entity_type == "government_body":
             continue
+        if relationship.relationship_type == "shareholder_of":
+            if not share_capital_parser.is_valid_shareholder_candidate(relationship.from_entity_name, relationship.evidence_text):
+                continue
+            if relationship.ownership_percent is None and not share_capital_parser.has_ownership_context(relationship.evidence_text):
+                continue
         payload = relationship.model_dump()
         if relationship.relationship_type == "director_of" and re.search(r"geschäftsführer|geschaeftsfuehrer", evidence, re.I):
             payload["relationship_type"] = "managing_director_of"
@@ -1986,6 +1991,14 @@ def apply_share_capital_relationship_updates(
         updated.append(Relationship.model_validate(payload))
 
     for contribution in contributions:
+        if not share_capital_parser.is_valid_shareholder_candidate(contribution.get("name"), contribution.get("evidence_text")):
+            log_event(
+                logging.INFO,
+                f"Rejected synthetic shareholder candidate '{contribution.get('name')}' due to low-confidence contribution evidence",
+                step="shareholder_parse",
+                status="filtered",
+            )
+            continue
         contribution_key = (canonicalize_name(contribution["name"]), canonicalize_name(company.name))
         if contribution_key in seen_keys:
             continue

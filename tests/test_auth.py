@@ -769,6 +769,22 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertEqual(len(contributions), 2)
         self.assertEqual({item["name"] for item in contributions}, {"Alice Example", "Bob Example"})
 
+    def test_extract_shareholder_contributions_ignores_administrative_lines(self):
+        segments = [
+            main.DocumentSegment(
+                source_file="fb.pdf",
+                page=3,
+                text=(
+                    "GESELLSCHAFTER/IN STAMMEINLAGE HIERAUF GELEISTET\n"
+                    "Seite 2 von 3\n"
+                    "Antrag auf Änderung eingelangt am 30.10.2007\n"
+                    "zum 17.12.2025 gültige EUID: ATBRA.154350-000\n"
+                ),
+            )
+        ]
+        contributions = main.extract_shareholder_contributions(segments)
+        self.assertEqual(contributions, [])
+
     def test_compute_share_percentages_prefers_plausible_document_percent(self):
         contributions = [
             {"name": "Alice Example", "amount": 21000.0, "ownership_percent": 60.0},
@@ -843,6 +859,38 @@ class ExtractHardeningTests(unittest.TestCase):
         processed = main.post_process_final_output(final_output, segments, [])
         self.assertIsNone(processed.relationships[0].ownership_percent)
         self.assertTrue(any("Stammkapital" in note for note in processed.ubo_analysis.notes))
+
+    def test_filter_irrelevant_relationships_removes_administrative_shareholder_noise(self):
+        entities = [sample_entity(entity_id="c1", name="Hubert Sponring GmbH", canonical_name="hubert sponring gmbh")]
+        relationships = [
+            sample_relationship(
+                relationship_id="r-admin-1",
+                from_entity_name="Se",
+                to_entity_name="Hubert Sponring GmbH",
+                relationship_type="shareholder_of",
+                ownership_percent=0.0081,
+                evidence_text="Seite 2 von 3",
+            ),
+            sample_relationship(
+                relationship_id="r-admin-2",
+                from_entity_name="Antrag auf Änderung eingelangt am",
+                to_entity_name="Hubert Sponring GmbH",
+                relationship_type="shareholder_of",
+                ownership_percent=None,
+                evidence_text="Antrag auf Änderung eingelangt am 30.10.2007",
+            ),
+            sample_relationship(
+                relationship_id="r-valid",
+                from_entity_name="Martin Sponring",
+                to_entity_name="Hubert Sponring GmbH",
+                relationship_type="shareholder_of",
+                ownership_percent=94.0,
+                evidence_text="GESELLSCHAFTER/IN STAMMEINLAGE HIERAUF GELEISTET Martin Sponring EUR 34.626,23",
+            ),
+        ]
+        filtered = main.filter_irrelevant_relationships(relationships, entities)
+        self.assertEqual(len(filtered), 1)
+        self.assertEqual(filtered[0].from_entity_name, "Martin Sponring")
 
     def test_normalize_entity_cleans_person_name(self):
         entity = sample_entity(

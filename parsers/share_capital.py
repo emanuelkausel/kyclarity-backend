@@ -42,6 +42,31 @@ TOTAL_LINE_PATTERNS = (
     r"^totale:",
 )
 
+ADMINISTRATIVE_LINE_PATTERNS = (
+    r"^seite\s+\d+\s+von\s+\d+$",
+    r"^antrag auf\b",
+    r"\beingetragen am\b",
+    r"\beingelangt am\b",
+    r"\bgeschäftsfall\b",
+    r"\bgültige identnummer\b",
+    r"\bgültige euid\b",
+    r"\beuid:\b",
+    r"\bidentnummer:\b",
+    r"\bzum\s+\d{1,2}[./-]\d{1,2}[./-]\d{2,4}\b",
+)
+
+OWNERSHIP_CONTEXT_PATTERNS = (
+    r"\bgesellschafter",
+    r"\bstammeinlage",
+    r"\bshareholder",
+    r"\bcapital contribution",
+    r"\bapports?\b",
+    r"\bowns?\b",
+    r"\bholds?\b",
+    r"\bownership\b",
+    r"\bowned by\b",
+)
+
 CURRENCY_SYMBOL_TO_CODE = {
     "€": "EUR",
     "$": "USD",
@@ -131,6 +156,50 @@ def normalize_shareholder_name_candidate(text: str) -> str:
     return normalize_whitespace(cleaned.strip(" ,-:;|"))
 
 
+def is_administrative_line(text: str | None) -> bool:
+    compact = normalize_whitespace(text or "")
+    if not compact:
+        return False
+    return any(re.search(pattern, compact, re.I) for pattern in ADMINISTRATIVE_LINE_PATTERNS)
+
+
+def is_plausible_shareholder_name(name: str | None) -> bool:
+    cleaned = normalize_shareholder_name_candidate(name or "")
+    if not cleaned:
+        return False
+    if is_administrative_line(cleaned):
+        return False
+    lowered = cleaned.lower()
+    if re.fullmatch(r"[a-z]{1,4}", lowered):
+        return False
+    tokens = [token for token in re.split(r"\s+", lowered) if token]
+    alpha_tokens = [token for token in tokens if re.search(r"[a-zà-ÿ]", token)]
+    if len(alpha_tokens) >= 2:
+        return True
+    if len(alpha_tokens) == 1:
+        token = alpha_tokens[0]
+        if len(token) < 5:
+            return False
+        if re.search(r"(gmbh|gesmbh|ag|ltd|limited|llc|inc|corp|corporation|plc|sa|sarl|oy|ab|kg|kgaa|bv|nv)$", token):
+            return True
+    return False
+
+
+def has_ownership_context(text: str | None) -> bool:
+    compact = normalize_whitespace(text or "")
+    if not compact:
+        return False
+    return any(re.search(pattern, compact, re.I) for pattern in OWNERSHIP_CONTEXT_PATTERNS)
+
+
+def is_valid_shareholder_candidate(name: str | None, evidence_text: str | None) -> bool:
+    if not is_plausible_shareholder_name(name):
+        return False
+    if is_administrative_line(evidence_text):
+        return False
+    return True
+
+
 def is_total_line(text: str) -> bool:
     return any(re.search(pattern, text or "", re.I) for pattern in TOTAL_LINE_PATTERNS)
 
@@ -146,6 +215,8 @@ def looks_like_capital_line(text: str) -> bool:
 def looks_like_shareholder_name_line(text: str) -> bool:
     compact = normalize_whitespace(text)
     if not compact or is_total_line(compact) or looks_like_capital_line(compact):
+        return False
+    if is_administrative_line(compact):
         return False
     if re.search(r"\bgeb(?:oren)?\.?\b|\bgeboren am\b", compact, re.I):
         return True
@@ -363,25 +434,30 @@ def extract_shareholder_contributions_details(segments: Sequence[SegmentLike]) -
             cleaned = re.sub(r"\bhierauf geleistet\b.*$", "", cleaned, flags=re.I)
             cleaned = normalize_whitespace(cleaned.strip(" |-:;"))
             if current_holder and not cleaned:
-                contributions.append(
-                    RawShareholderEntry(
-                        name=current_holder["name"],
-                        amount=parsed_amount.amount,
-                        currency=parsed_amount.currency,
-                        ownership_percent=extract_inline_percentage(line),
-                        evidence_text=normalize_whitespace(f"{current_holder['evidence_text']} {line}"),
-                        page=current_holder["page"],
-                        source_file=current_holder["source_file"],
-                        source_kind="document_explicit",
-                        decision_trace=("stateful_name_then_amount", *parsed_amount.decision_trace),
+                evidence = normalize_whitespace(f"{current_holder['evidence_text']} {line}")
+                if is_valid_shareholder_candidate(current_holder["name"], evidence):
+                    contributions.append(
+                        RawShareholderEntry(
+                            name=current_holder["name"],
+                            amount=parsed_amount.amount,
+                            currency=parsed_amount.currency,
+                            ownership_percent=extract_inline_percentage(line),
+                            evidence_text=evidence,
+                            page=current_holder["page"],
+                            source_file=current_holder["source_file"],
+                            source_kind="document_explicit",
+                            decision_trace=("stateful_name_then_amount", *parsed_amount.decision_trace),
+                        )
                     )
-                )
                 continue
             if not cleaned:
                 continue
+            candidate_name = normalize_shareholder_name_candidate(cleaned)
+            if not is_valid_shareholder_candidate(candidate_name, line):
+                continue
             contributions.append(
                 RawShareholderEntry(
-                    name=normalize_shareholder_name_candidate(cleaned),
+                    name=candidate_name,
                     amount=parsed_amount.amount,
                     currency=parsed_amount.currency,
                     ownership_percent=extract_inline_percentage(line),
