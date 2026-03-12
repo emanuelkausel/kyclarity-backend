@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import difflib
 import hashlib
 import io
 import json
@@ -9,6 +10,7 @@ import os
 import re
 import secrets
 import time
+import unicodedata
 import uuid
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -38,6 +40,11 @@ CHUNK_CHAR_LIMIT = 8000
 CHUNK_TARGET_CHARS = int(os.getenv("CHUNK_TARGET_CHARS", "3200"))
 CHUNK_MAX_CHARS = int(os.getenv("CHUNK_MAX_CHARS", "5000"))
 CHUNK_OVERLAP_CHARS = int(os.getenv("CHUNK_OVERLAP_CHARS", "150"))
+SINGLE_CALL_MAX_RELEVANT_CHARS = int(os.getenv("SINGLE_CALL_MAX_RELEVANT_CHARS", "10000"))
+SINGLE_CALL_MAX_PAGES = int(os.getenv("SINGLE_CALL_MAX_PAGES", "5"))
+SINGLE_CALL_MAX_SEGMENTS = int(os.getenv("SINGLE_CALL_MAX_SEGMENTS", "6"))
+OCR_NOISE_THRESHOLD = float(os.getenv("OCR_NOISE_THRESHOLD", "0.32"))
+COMPLEXITY_THRESHOLD = float(os.getenv("COMPLEXITY_THRESHOLD", "4.0"))
 OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-5.2")
 OPENAI_SERVICE_TIER = os.getenv("OPENAI_SERVICE_TIER", "flex")
 OPENAI_TIMEOUT_SECONDS = float(os.getenv("OPENAI_TIMEOUT_SECONDS", "60"))
@@ -75,6 +82,10 @@ ALLOWED_CONTENT_TYPES = {
     "image/bmp",
 }
 CONFIDENCE_ORDER = {"high": 3, "medium": 2, "low": 1}
+PERSON_SUFFIX_TOKENS = {"jr", "sr", "ii", "iii", "iv"}
+COMPANY_SUFFIX_PATTERN = re.compile(
+    r"\b(gmbh|mbh|ag|ltd|limited|llc|inc|incorporated|corp|corporation|plc|sa|sarl|oy|ab|kg|kgaa|bv|nv)\b"
+)
 
 request_id_ctx: ContextVar[str] = ContextVar("request_id", default="-")
 request_method_ctx: ContextVar[str] = ContextVar("request_method", default="-")
@@ -220,6 +231,15 @@ class DocumentChunk:
     text: str
 
 
+@dataclass
+class ProcessingStrategyMetrics:
+    relevant_char_count: int
+    page_count: int
+    segment_count: int
+    ocr_noise_score: float
+    complexity_score: float
+
+
 class JsonFormatter(logging.Formatter):
     def format(self, record: logging.LogRecord) -> str:
         payload = {
@@ -344,6 +364,49 @@ def confidence_rank(value: str | None) -> int:
 
 def normalize_whitespace(text: str) -> str:
     return re.sub(r"\s+", " ", text or "").strip()
+
+
+def strip_diacritics(text: str) -> str:
+    normalized = unicodedata.normalize("NFKD", text or "")
+    return "".join(char for char in normalized if not unicodedata.combining(char))
+
+
+def transliterate_text(text: str) -> str:
+    raw = (text or "").lower()
+    raw = raw.replace("ä", "ae").replace("ö", "oe").replace("ü", "ue").replace("ß", "ss")
+    return strip_diacritics(raw)
+
+
+def normalize_company_suffixes(name: str) -> str:
+    normalized = transliterate_text(name)
+    normalized = re.sub(r"[^\w\s]", " ", normalized)
+    normalized = normalize_whitespace(normalized)
+    tokens = normalized.split()
+    while tokens and COMPANY_SUFFIX_PATTERN.fullmatch(tokens[-1]):
+        tokens.pop()
+    return " ".join(tokens)
+
+
+def normalize_person_name(name: str) -> str:
+    normalized = transliterate_text(name)
+    normalized = re.sub(r"[^\w\s]", " ", normalized)
+    normalized = normalize_whitespace(normalized)
+    return normalized
+
+
+def person_name_tokens(name: str) -> list[str]:
+    return [token for token in normalize_person_name(name).split() if token]
+
+
+def company_core_name(name: str) -> str:
+    return normalize_company_suffixes(name)
+
+
+def person_core_name(name: str) -> str:
+    tokens = person_name_tokens(name)
+    if len(tokens) >= 3 and len(tokens[1]) == 1:
+        tokens = [tokens[0], *tokens[2:]]
+    return " ".join(tokens)
 
 
 def validate_runtime_configuration() -> None:
@@ -624,6 +687,114 @@ def filter_relevant_segments(segments: list[DocumentSegment]) -> list[DocumentSe
         status="ok",
     )
     return relevant
+
+
+def estimate_ocr_noise(segments: list[DocumentSegment]) -> float:
+    text = "\n".join(segment.text for segment in segments if segment.text).strip()
+    if not text:
+        return 0.0
+
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    tokens = re.findall(r"\b\S+\b", text)
+    short_lines = sum(1 for line in lines if len(line) < 24)
+    broken_tokens = sum(1 for token in tokens if len(token) <= 2 or re.search(r"[A-Za-z]\d|\d[A-Za-z]", token))
+    symbol_bursts = len(re.findall(r"[^\w\s]{2,}", text))
+    non_alnum_chars = sum(1 for char in text if not char.isalnum() and not char.isspace())
+
+    line_ratio = short_lines / max(len(lines), 1)
+    broken_ratio = broken_tokens / max(len(tokens), 1)
+    symbol_ratio = symbol_bursts / max(len(lines), 1)
+    noise_ratio = non_alnum_chars / max(len(text), 1)
+    return min(1.0, (line_ratio * 0.35) + (broken_ratio * 0.35) + (symbol_ratio * 0.2) + (noise_ratio * 0.1))
+
+
+def has_table_or_list_heaviness(segments: list[DocumentSegment]) -> bool:
+    lines = [line.strip() for segment in segments for line in segment.text.splitlines() if line.strip()]
+    if not lines:
+        return False
+
+    table_like = sum(1 for line in lines if line.count("|") >= 2 or re.search(r"\S+\s{3,}\S+", line))
+    list_like = sum(1 for line in lines if re.match(r"^([-*•]|\d+[.)]|[a-zA-Z][.)])\s+", line))
+    heading_like = sum(1 for line in lines if re.match(r"^[A-Z][A-Z0-9\s/&-]{6,}$", line))
+    dense_colons = sum(1 for line in lines if line.count(":") >= 2)
+    heavy_lines = table_like + list_like + heading_like + dense_colons
+    return (heavy_lines / max(len(lines), 1)) >= 0.18
+
+
+def estimate_document_complexity(segments: list[DocumentSegment]) -> float:
+    if not segments:
+        return 0.0
+
+    lines = [normalize_whitespace(line) for segment in segments for line in segment.text.splitlines() if line.strip()]
+    normalized_lines = [line.lower() for line in lines if len(line) >= 40]
+    repeated_lines = len(normalized_lines) - len(set(normalized_lines))
+    repeated_ratio = repeated_lines / max(len(normalized_lines), 1)
+    multi_page = len({segment.page for segment in segments if segment.page is not None})
+    section_breaks = sum(segment.text.count("\n\n") for segment in segments)
+    complexity = (
+        (1.5 if has_table_or_list_heaviness(segments) else 0.0)
+        + min(2.0, section_breaks / 8.0)
+        + min(1.5, repeated_ratio * 4.0)
+        + min(2.0, multi_page / 3.0)
+        + min(1.5, len(segments) / 6.0)
+    )
+    return round(complexity, 2)
+
+
+def collect_processing_strategy_metrics(segments: list[DocumentSegment]) -> ProcessingStrategyMetrics:
+    relevant_char_count = sum(len(segment.text) for segment in segments)
+    page_count = len({segment.page for segment in segments if segment.page is not None})
+    return ProcessingStrategyMetrics(
+        relevant_char_count=relevant_char_count,
+        page_count=page_count,
+        segment_count=len(segments),
+        ocr_noise_score=round(estimate_ocr_noise(segments), 3),
+        complexity_score=estimate_document_complexity(segments),
+    )
+
+
+def choose_processing_strategy(segments: list[DocumentSegment]) -> tuple[str, ProcessingStrategyMetrics]:
+    metrics = collect_processing_strategy_metrics(segments)
+    chunked_reasons = [
+        metrics.relevant_char_count > SINGLE_CALL_MAX_RELEVANT_CHARS,
+        metrics.page_count > SINGLE_CALL_MAX_PAGES,
+        metrics.segment_count > SINGLE_CALL_MAX_SEGMENTS,
+        metrics.ocr_noise_score >= OCR_NOISE_THRESHOLD,
+        metrics.complexity_score >= COMPLEXITY_THRESHOLD,
+        has_table_or_list_heaviness(segments),
+    ]
+    strategy = "chunked" if any(chunked_reasons) else "single_call"
+    log_event(
+        logging.INFO,
+        (
+            f"Strategy selected={strategy} "
+            f"(relevant_chars={metrics.relevant_char_count}, pages={metrics.page_count}, "
+            f"segments={metrics.segment_count}, complexity={metrics.complexity_score}, "
+            f"ocr_noise={metrics.ocr_noise_score})"
+        ),
+        step="strategy_choice",
+        status="ok",
+    )
+    return strategy, metrics
+
+
+def build_single_call_input(segments: list[DocumentSegment]) -> str:
+    source_files = sorted({segment.source_file for segment in segments if segment.source_file})
+    pages = sorted({segment.page for segment in segments if segment.page is not None})
+    page_span = f"{pages[0]}-{pages[-1]}" if pages else "null"
+    combined_blocks = "\n\n".join(build_segment_block(segment) for segment in segments if segment.text.strip())
+    return (
+        "Document file metadata:\n"
+        f"- source_files: {', '.join(source_files) if source_files else 'null'}\n"
+        f"- page_span: {page_span}\n"
+        f"- segment_count: {len(segments)}\n\n"
+        "Document content:\n"
+        f"{combined_blocks}"
+    )
+
+
+def single_call_payload_too_large(input_text: str) -> bool:
+    return len(input_text) > min(CHUNK_CHAR_LIMIT, SINGLE_CALL_MAX_RELEVANT_CHARS + 1500)
 
 
 def compute_overlap(text: str, base_overlap_chars: int) -> int:
@@ -957,6 +1128,214 @@ def choose_preferred_value(current: Any, candidate: Any) -> Any:
     return current
 
 
+def entity_similarity(a: Entity, b: Entity) -> float:
+    if a.entity_type != b.entity_type:
+        return 0.0
+    if a.entity_type == "person":
+        return difflib.SequenceMatcher(None, person_core_name(a.name), person_core_name(b.name)).ratio()
+    return difflib.SequenceMatcher(None, company_core_name(a.name), company_core_name(b.name)).ratio()
+
+
+def person_names_conflict(a: Entity, b: Entity) -> bool:
+    a_tokens = person_name_tokens(a.name)
+    b_tokens = person_name_tokens(b.name)
+    if not a_tokens or not b_tokens:
+        return True
+    if (a_tokens[-1] in PERSON_SUFFIX_TOKENS) != (b_tokens[-1] in PERSON_SUFFIX_TOKENS):
+        return True
+    if a_tokens[-1] != b_tokens[-1] and a_tokens[-1] not in PERSON_SUFFIX_TOKENS and b_tokens[-1] not in PERSON_SUFFIX_TOKENS:
+        return True
+    a_base = [token for token in a_tokens if token not in PERSON_SUFFIX_TOKENS]
+    b_base = [token for token in b_tokens if token not in PERSON_SUFFIX_TOKENS]
+    if not a_base or not b_base:
+        return True
+    if a_base[0] != b_base[0] or a_base[-1] != b_base[-1]:
+        return True
+    return False
+
+
+def company_names_conflict(a: Entity, b: Entity) -> bool:
+    a_core = company_core_name(a.name)
+    b_core = company_core_name(b.name)
+    if not a_core or not b_core:
+        return True
+    a_tokens = a_core.split()
+    b_tokens = b_core.split()
+    shared = set(a_tokens) & set(b_tokens)
+    return not shared
+
+
+def metadata_blocks_entity_dedupe(a: Entity, b: Entity) -> bool:
+    if a.registration_number and b.registration_number and a.registration_number != b.registration_number:
+        return True
+    if a.entity_type == "person":
+        if a.jurisdiction and b.jurisdiction and a.jurisdiction != b.jurisdiction:
+            return True
+        if a.address and b.address and normalize_whitespace(a.address).lower() != normalize_whitespace(b.address).lower():
+            return True
+    if (
+        a.jurisdiction
+        and b.jurisdiction
+        and a.jurisdiction != b.jurisdiction
+        and entity_similarity(a, b) < 0.98
+    ):
+        return True
+    if a.address and b.address and normalize_whitespace(a.address).lower() != normalize_whitespace(b.address).lower():
+        return entity_similarity(a, b) < 0.98
+    return False
+
+
+def should_deduplicate_entity_pair(a: Entity, b: Entity) -> bool:
+    if a.entity_type != b.entity_type or metadata_blocks_entity_dedupe(a, b):
+        return False
+    if a.canonical_name == b.canonical_name:
+        return True
+
+    if a.entity_type == "person":
+        if person_names_conflict(a, b):
+            return False
+        return (
+            person_core_name(a.name) == person_core_name(b.name)
+            or entity_similarity(a, b) >= 0.95
+            or (
+                a.address
+                and b.address
+                and normalize_whitespace(a.address).lower() == normalize_whitespace(b.address).lower()
+                and entity_similarity(a, b) >= 0.93
+            )
+        )
+
+    if company_names_conflict(a, b):
+        return False
+    return (
+        company_core_name(a.name) == company_core_name(b.name)
+        or entity_similarity(a, b) >= 0.93
+        or (
+            a.registration_number
+            and b.registration_number
+            and a.registration_number == b.registration_number
+        )
+    )
+
+
+def merge_semantic_entity_pair(current: Entity, candidate: Entity) -> Entity:
+    chosen = candidate if confidence_rank(candidate.confidence) > confidence_rank(current.confidence) else current
+    fallback = current if chosen is candidate else candidate
+    if not chosen.registration_number and fallback.registration_number:
+        chosen, fallback = fallback, chosen
+    payload = chosen.model_dump()
+    for field in ("registration_number", "jurisdiction", "address", "source_file", "page"):
+        payload[field] = choose_preferred_value(payload.get(field), getattr(fallback, field))
+    payload["evidence_text"] = choose_preferred_value(payload.get("evidence_text"), fallback.evidence_text)
+    payload["name"] = choose_preferred_value(payload.get("name"), fallback.name)
+    payload["entity_id"] = choose_preferred_value(payload.get("entity_id"), fallback.entity_id)
+    payload["canonical_name"] = choose_preferred_value(payload.get("canonical_name"), fallback.canonical_name)
+    return Entity.model_validate(payload)
+
+
+def base_entity_key(entity: Entity) -> tuple[str, str]:
+    key = person_core_name(entity.name) if entity.entity_type == "person" else company_core_name(entity.name)
+    return entity.entity_type, key[:12]
+
+
+def deduplicate_entities(entities: list[Entity]) -> list[Entity]:
+    buckets: dict[tuple[str, str], list[Entity]] = {}
+    for entity in entities:
+        normalized = normalize_entity(entity)
+        buckets.setdefault(base_entity_key(normalized), []).append(normalized)
+
+    deduped: list[Entity] = []
+    for bucket in buckets.values():
+        bucket_deduped: list[Entity] = []
+        for entity in bucket:
+            for index, current in enumerate(bucket_deduped):
+                if should_deduplicate_entity_pair(current, entity):
+                    bucket_deduped[index] = merge_semantic_entity_pair(current, entity)
+                    break
+            else:
+                bucket_deduped.append(entity)
+        deduped.extend(bucket_deduped)
+
+    log_event(
+        logging.INFO,
+        f"Entity semantic dedupe reduced {len(entities)} to {len(deduped)}",
+        step="entity_dedupe",
+        status="ok",
+    )
+    return deduped
+
+
+def normalize_relationship_endpoint_name(name: str) -> str:
+    normalized = canonicalize_name(transliterate_text(name))
+    return normalize_company_suffixes(normalized)
+
+
+def should_deduplicate_relationship_pair(a: Relationship, b: Relationship) -> bool:
+    if a.relationship_type != b.relationship_type:
+        return False
+    if a.ownership_percent != b.ownership_percent:
+        return False
+    if a.ownership_basis != b.ownership_basis and "unknown" not in {a.ownership_basis, b.ownership_basis}:
+        return False
+    from_similarity = difflib.SequenceMatcher(
+        None, normalize_relationship_endpoint_name(a.from_entity_name), normalize_relationship_endpoint_name(b.from_entity_name)
+    ).ratio()
+    to_similarity = difflib.SequenceMatcher(
+        None, normalize_relationship_endpoint_name(a.to_entity_name), normalize_relationship_endpoint_name(b.to_entity_name)
+    ).ratio()
+    return from_similarity >= 0.95 and to_similarity >= 0.95
+
+
+def merge_semantic_relationship_pair(current: Relationship, candidate: Relationship) -> Relationship:
+    chosen = candidate if confidence_rank(candidate.confidence) > confidence_rank(current.confidence) else current
+    fallback = current if chosen is candidate else candidate
+    payload = chosen.model_dump()
+    for field in ("ownership_percent", "source_file", "page"):
+        payload[field] = choose_preferred_value(payload.get(field), getattr(fallback, field))
+    payload["ownership_basis"] = choose_preferred_value(payload.get("ownership_basis"), fallback.ownership_basis)
+    payload["evidence_text"] = choose_preferred_value(payload.get("evidence_text"), fallback.evidence_text)
+    payload["relationship_id"] = choose_preferred_value(payload.get("relationship_id"), fallback.relationship_id)
+    payload["from_entity_name"] = choose_preferred_value(payload.get("from_entity_name"), fallback.from_entity_name)
+    payload["to_entity_name"] = choose_preferred_value(payload.get("to_entity_name"), fallback.to_entity_name)
+    return Relationship.model_validate(payload)
+
+
+def relationship_similarity_key(relationship: Relationship) -> tuple[str, str, str, float | None]:
+    return (
+        normalize_relationship_endpoint_name(relationship.from_entity_name)[:14],
+        normalize_relationship_endpoint_name(relationship.to_entity_name)[:14],
+        relationship.relationship_type,
+        relationship.ownership_percent,
+    )
+
+
+def deduplicate_relationships(relationships: list[Relationship]) -> list[Relationship]:
+    buckets: dict[tuple[str, str, str, float | None], list[Relationship]] = {}
+    for relationship in relationships:
+        normalized = normalize_relationship(relationship)
+        buckets.setdefault(relationship_similarity_key(normalized), []).append(normalized)
+
+    deduped: list[Relationship] = []
+    for bucket in buckets.values():
+        bucket_deduped: list[Relationship] = []
+        for relationship in bucket:
+            for index, current in enumerate(bucket_deduped):
+                if should_deduplicate_relationship_pair(current, relationship):
+                    bucket_deduped[index] = merge_semantic_relationship_pair(current, relationship)
+                    break
+            else:
+                bucket_deduped.append(relationship)
+        deduped.extend(bucket_deduped)
+
+    log_event(
+        logging.INFO,
+        f"Relationship semantic dedupe reduced {len(relationships)} to {len(deduped)}",
+        step="relationship_dedupe",
+        status="ok",
+    )
+    return deduped
+
+
 def merge_entity_pair(current: Entity, candidate: Entity) -> Entity:
     chosen = candidate if confidence_rank(candidate.confidence) > confidence_rank(current.confidence) else current
     fallback = current if chosen is candidate else candidate
@@ -1027,6 +1406,56 @@ async def llm_process_chunk(chunk: DocumentChunk) -> ChunkExtractionResult:
         entities=normalized_entities,
         relationships=normalized_relationships,
         ambiguities=result.ambiguities,
+    )
+
+
+async def process_single_document_call(segments: list[DocumentSegment]) -> ChunkExtractionResult:
+    input_text = build_single_call_input(segments)
+    result = await retry_openai_call(
+        instructions=CHUNK_PROMPT,
+        input_text=input_text,
+        schema=ChunkExtractionResult,
+        schema_name="chunk_extraction_result",
+        step="llm_single",
+    )
+
+    source_file = next((segment.source_file for segment in segments if segment.source_file), None)
+    pages = {segment.page for segment in segments if segment.page is not None}
+    fallback_chunk = DocumentChunk(
+        source_file=source_file,
+        page=next(iter(pages)) if len(pages) == 1 else None,
+        text=input_text,
+    )
+    normalized = ChunkExtractionResult(
+        entities=[normalize_entity(entity) for entity in result.entities],
+        relationships=[normalize_relationship(relationship) for relationship in result.relationships],
+        ambiguities=result.ambiguities,
+    )
+    return enrich_missing_provenance(normalized, fallback_chunk)
+
+
+async def process_chunked_document_call(segments: list[DocumentSegment]) -> ChunkExtractionResult:
+    chunks = adaptive_chunk_segments(
+        segments,
+        target_chars=min(CHUNK_TARGET_CHARS, CHUNK_MAX_CHARS),
+        max_chars=min(CHUNK_MAX_CHARS, CHUNK_CHAR_LIMIT),
+        overlap_chars=CHUNK_OVERLAP_CHARS,
+    )
+    if not chunks:
+        return ChunkExtractionResult(entities=[], relationships=[], ambiguities=[])
+
+    sem = asyncio.Semaphore(PARALLEL_LLM_CALLS)
+
+    async def guarded_chunk_call(chunk: DocumentChunk) -> ChunkExtractionResult:
+        async with sem:
+            result = await llm_process_chunk(chunk)
+            return enrich_missing_provenance(result, chunk)
+
+    results = await asyncio.gather(*(guarded_chunk_call(chunk) for chunk in chunks))
+    return ChunkExtractionResult(
+        entities=[entity for result in results for entity in result.entities],
+        relationships=[relationship for result in results for relationship in result.relationships],
+        ambiguities=[ambiguity for result in results for ambiguity in result.ambiguities],
     )
 
 
@@ -1175,7 +1604,8 @@ async def extract(files: list[UploadFile] = File(...)):
     if not files:
         raise HTTPException(status_code=400, detail="No files uploaded.")
 
-    segments: list[DocumentSegment] = []
+    extracted_results: list[ChunkExtractionResult] = []
+    found_extractable_segments = False
     for uploaded_file in files:
         raw = await read_upload_bytes(uploaded_file)
         validate_upload(uploaded_file, raw)
@@ -1187,32 +1617,58 @@ async def extract(files: list[UploadFile] = File(...)):
             step="upload_validate",
             status="ok",
         )
-        segments.extend(extract_document_segments(raw, filename, content_type))
+        segments = extract_document_segments(raw, filename, content_type)
+        if not segments:
+            continue
 
-    if not segments:
+        found_extractable_segments = True
+        filtered_segments = filter_relevant_segments(segments)
+        strategy, metrics = choose_processing_strategy(filtered_segments)
+
+        single_call_input = build_single_call_input(filtered_segments)
+        if strategy == "single_call" and single_call_payload_too_large(single_call_input):
+            log_event(
+                logging.INFO,
+                (
+                    f"Single-call input exceeded safe limit; falling back to chunked "
+                    f"(relevant_chars={metrics.relevant_char_count}, segments={metrics.segment_count})"
+                ),
+                step="strategy_fallback",
+                status="fallback",
+            )
+            strategy = "chunked"
+
+        if strategy == "single_call":
+            try:
+                result = await process_single_document_call(filtered_segments)
+            except HTTPException as exc:
+                if exc.status_code == 502 and exc.detail == "Invalid upstream response.":
+                    log_event(
+                        logging.INFO,
+                        "Single-call extraction failed validation; falling back to chunked",
+                        step="strategy_fallback",
+                        status="fallback",
+                    )
+                    result = await process_chunked_document_call(filtered_segments)
+                else:
+                    raise
+        else:
+            result = await process_chunked_document_call(filtered_segments)
+
+        extracted_results.append(result)
+
+    if not found_extractable_segments:
         raise HTTPException(status_code=400, detail="No extractable text found in uploaded files.")
-
-    filtered_segments = filter_relevant_segments(segments)
-    chunks = adaptive_chunk_segments(
-        filtered_segments,
-        target_chars=min(CHUNK_TARGET_CHARS, CHUNK_MAX_CHARS),
-        max_chars=min(CHUNK_MAX_CHARS, CHUNK_CHAR_LIMIT),
-        overlap_chars=CHUNK_OVERLAP_CHARS,
-    )
-    if not chunks:
+    if not extracted_results:
         raise HTTPException(status_code=400, detail="No processable document content found.")
 
-    sem = asyncio.Semaphore(PARALLEL_LLM_CALLS)
-
-    async def guarded_chunk_call(chunk: DocumentChunk) -> ChunkExtractionResult:
-        async with sem:
-            result = await llm_process_chunk(chunk)
-            return enrich_missing_provenance(result, chunk)
-
-    results = await asyncio.gather(*(guarded_chunk_call(chunk) for chunk in chunks))
-    merged_entities = merge_entities([entity for result in results for entity in result.entities])
-    merged_relationships = merge_relationships([relationship for result in results for relationship in result.relationships])
-    ambiguities = [ambiguity for result in results for ambiguity in result.ambiguities]
+    deduped_entities = deduplicate_entities([entity for result in extracted_results for entity in result.entities])
+    deduped_relationships = deduplicate_relationships(
+        [relationship for result in extracted_results for relationship in result.relationships]
+    )
+    merged_entities = merge_entities(deduped_entities)
+    merged_relationships = merge_relationships(deduped_relationships)
+    ambiguities = [ambiguity for result in extracted_results for ambiguity in result.ambiguities]
 
     final_output = await llm_final_ubo(merged_entities, merged_relationships, ambiguities)
     payload = build_response_payload(final_output)

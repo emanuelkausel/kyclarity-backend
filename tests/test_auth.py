@@ -3,7 +3,7 @@ import json
 import os
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import httpx
 from fastapi.testclient import TestClient
@@ -76,6 +76,14 @@ async def fake_llm_process_chunk(_chunk):
     )
 
 
+async def fake_process_single_document_call(_segments):
+    return await fake_llm_process_chunk(None)
+
+
+async def fake_process_chunked_document_call(_segments):
+    return await fake_llm_process_chunk(None)
+
+
 async def fake_llm_final_ubo(_entities, _relationships, _ambiguities):
     return FinalUBOResult(
         entities=[
@@ -123,7 +131,8 @@ class ExtractHardeningTests(unittest.TestCase):
         self.base_headers = {"X-API-Key": "test-secret"}
         self.default_patches = [
             patch.object(main, "extract_text_from_generic_bytes", lambda *_: "hello world " * 5),
-            patch.object(main, "llm_process_chunk", fake_llm_process_chunk),
+            patch.object(main, "process_single_document_call", fake_process_single_document_call),
+            patch.object(main, "process_chunked_document_call", fake_process_chunked_document_call),
             patch.object(main, "llm_final_ubo", fake_llm_final_ubo),
         ]
         for patcher in self.default_patches:
@@ -309,14 +318,22 @@ class ExtractHardeningTests(unittest.TestCase):
             patcher.stop()
 
         invalid_chunk = json_string({"entities": [{}], "relationships": [], "ambiguities": []})
+        chunked_metrics = main.ProcessingStrategyMetrics(
+            relevant_char_count=20000,
+            page_count=6,
+            segment_count=8,
+            ocr_noise_score=0.1,
+            complexity_score=5.0,
+        )
         with patch.object(main, "OPENAI_MAX_RETRIES", 1):
             with patch.object(main, "extract_text_from_generic_bytes", lambda *_: "hello world " * 5):
-                with patch.object(
-                    main.client.responses,
-                    "create",
-                    side_effect=[make_openai_response(invalid_chunk), make_openai_response(invalid_chunk)],
-                ):
-                    response = self.upload()
+                with patch.object(main, "choose_processing_strategy", return_value=("chunked", chunked_metrics)):
+                    with patch.object(
+                        main.client.responses,
+                        "create",
+                        side_effect=[make_openai_response(invalid_chunk), make_openai_response(invalid_chunk)],
+                    ):
+                        response = self.upload()
 
         for patcher in self.default_patches:
             patcher.start()
@@ -341,12 +358,176 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertEqual(len(merged_relationships), 1)
         self.assertEqual(merged_relationships[0].confidence, "high")
 
+    def test_semantic_entity_dedupe_merges_company_case_and_suffix_variants(self):
+        entities = [
+            sample_entity(entity_id="a", name="ACME GmbH", canonical_name="acme gmbh"),
+            sample_entity(entity_id="b", name="Acme GMBH", canonical_name="acme gmbh", confidence="high"),
+        ]
+        deduped = main.deduplicate_entities(entities)
+        self.assertEqual(len(deduped), 1)
+
+    def test_semantic_entity_dedupe_merges_transliterated_company_name(self):
+        entities = [
+            sample_entity(entity_id="a", name="Müller Holdings Ltd.", canonical_name="muller holdings ltd"),
+            sample_entity(entity_id="b", name="Mueller Holdings Limited", canonical_name="mueller holdings limited"),
+        ]
+        deduped = main.deduplicate_entities(entities)
+        self.assertEqual(len(deduped), 1)
+
+    def test_semantic_entity_dedupe_merges_person_with_middle_initial_difference(self):
+        entities = [
+            sample_entity(entity_id="a", entity_type="person", name="John A Smith", canonical_name="john a smith"),
+            sample_entity(entity_id="b", entity_type="person", name="John Smith", canonical_name="john smith"),
+        ]
+        deduped = main.deduplicate_entities(entities)
+        self.assertEqual(len(deduped), 1)
+
+    def test_semantic_entity_dedupe_keeps_person_suffix_distinction(self):
+        entities = [
+            sample_entity(entity_id="a", entity_type="person", name="John Smith", canonical_name="john smith"),
+            sample_entity(entity_id="b", entity_type="person", name="John Smith Jr", canonical_name="john smith jr"),
+        ]
+        deduped = main.deduplicate_entities(entities)
+        self.assertEqual(len(deduped), 2)
+
+    def test_semantic_entity_dedupe_blocks_conflicting_registration_numbers(self):
+        entities = [
+            sample_entity(entity_id="a", registration_number="FN-1"),
+            sample_entity(entity_id="b", registration_number="FN-2", name="ACME GMBH"),
+        ]
+        deduped = main.deduplicate_entities(entities)
+        self.assertEqual(len(deduped), 2)
+
+    def test_semantic_entity_dedupe_preserves_best_metadata(self):
+        entities = [
+            sample_entity(entity_id="a", registration_number=None, confidence="medium", evidence_text="Acme"),
+            sample_entity(
+                entity_id="b",
+                name="ACME GmbH",
+                registration_number="FN-123",
+                address="Vienna",
+                confidence="high",
+                evidence_text="Acme GmbH FN-123 Vienna",
+            ),
+        ]
+        deduped = main.deduplicate_entities(entities)
+        self.assertEqual(len(deduped), 1)
+        self.assertEqual(deduped[0].registration_number, "FN-123")
+        self.assertEqual(deduped[0].address, "Vienna")
+
+    def test_semantic_entity_dedupe_keeps_weak_person_match_with_conflicting_metadata(self):
+        entities = [
+            sample_entity(
+                entity_id="a",
+                entity_type="person",
+                name="John Smith",
+                canonical_name="john smith",
+                jurisdiction="AT",
+                address="Vienna",
+            ),
+            sample_entity(
+                entity_id="b",
+                entity_type="person",
+                name="John Smith",
+                canonical_name="john smith",
+                jurisdiction="US",
+                address="New York",
+            ),
+        ]
+        deduped = main.deduplicate_entities(entities)
+        self.assertEqual(len(deduped), 2)
+
+    def test_semantic_relationship_dedupe_merges_duplicate_relationship(self):
+        relationships = [
+            sample_relationship(relationship_id="r1", from_entity_name="ACME GmbH", to_entity_name="Müller Holdings Ltd."),
+            sample_relationship(
+                relationship_id="r2",
+                from_entity_name="Acme GMBH",
+                to_entity_name="Mueller Holdings Limited",
+                evidence_text="Alice Example owns 75% of Acme GmbH according to the shareholder register excerpt.",
+            ),
+        ]
+        deduped = main.deduplicate_relationships(relationships)
+        self.assertEqual(len(deduped), 1)
+        self.assertEqual(
+            deduped[0].evidence_text,
+            "Alice Example owns 75% of Acme GmbH according to the shareholder register excerpt.",
+        )
+
+    def test_semantic_relationship_dedupe_keeps_different_percent(self):
+        relationships = [
+            sample_relationship(relationship_id="r1", ownership_percent=60.0),
+            sample_relationship(relationship_id="r2", ownership_percent=75.0),
+        ]
+        deduped = main.deduplicate_relationships(relationships)
+        self.assertEqual(len(deduped), 2)
+
+    def test_semantic_relationship_dedupe_keeps_different_type(self):
+        relationships = [
+            sample_relationship(relationship_id="r1", relationship_type="owns"),
+            sample_relationship(relationship_id="r2", relationship_type="controls"),
+        ]
+        deduped = main.deduplicate_relationships(relationships)
+        self.assertEqual(len(deduped), 2)
+
+    def test_semantic_relationship_dedupe_preserves_better_provenance(self):
+        relationships = [
+            sample_relationship(relationship_id="r1", source_file=None, page=None, confidence="medium"),
+            sample_relationship(relationship_id="r2", source_file="test.txt", page=2, confidence="high"),
+        ]
+        deduped = main.deduplicate_relationships(relationships)
+        self.assertEqual(len(deduped), 1)
+        self.assertEqual(deduped[0].page, 2)
+
+    def test_pipeline_runs_semantic_dedupe_before_exact_merge(self):
+        with patch.object(main, "deduplicate_entities", wraps=main.deduplicate_entities) as entity_dedupe_mock:
+            with patch.object(main, "deduplicate_relationships", wraps=main.deduplicate_relationships) as rel_dedupe_mock:
+                response = self.upload(headers={"X-API-Key": "test-secret"})
+        self.assertEqual(response.status_code, 200)
+        entity_dedupe_mock.assert_called_once()
+        rel_dedupe_mock.assert_called_once()
+
     def test_prefilter_keeps_relevant_segments_and_skips_noise(self):
         relevant = main.DocumentSegment(source_file="a.pdf", page=1, text="Alice owns 75% of Acme GmbH.")
         noise = main.DocumentSegment(source_file="a.pdf", page=2, text="This page contains decorative footer text only.")
         filtered = main.filter_relevant_segments([relevant, noise])
         self.assertEqual(len(filtered), 1)
         self.assertEqual(filtered[0].page, 1)
+
+    def test_choose_processing_strategy_prefers_single_call_for_small_clean_doc(self):
+        segments = [
+            main.DocumentSegment(
+                source_file="doc.pdf",
+                page=1,
+                text="Alice Example owns 75% of Acme GmbH and is listed as shareholder.",
+            )
+        ]
+        strategy, metrics = main.choose_processing_strategy(segments)
+        self.assertEqual(strategy, "single_call")
+        self.assertLess(metrics.relevant_char_count, main.SINGLE_CALL_MAX_RELEVANT_CHARS)
+
+    def test_choose_processing_strategy_prefers_chunked_for_large_doc(self):
+        segments = [
+            main.DocumentSegment(
+                source_file="doc.pdf",
+                page=index + 1,
+                text=("Alice Example owns 75% of Acme GmbH.\n" * 120),
+            )
+            for index in range(6)
+        ]
+        strategy, metrics = main.choose_processing_strategy(segments)
+        self.assertEqual(strategy, "chunked")
+        self.assertGreater(metrics.page_count, main.SINGLE_CALL_MAX_PAGES)
+
+    def test_choose_processing_strategy_prefers_chunked_for_noisy_doc(self):
+        noisy = main.DocumentSegment(
+            source_file="scan.pdf",
+            page=1,
+            text="A1 !\nB2 ??\nC3 %%\nD4 //\nAlice owns 75% of Acme GmbH\n@@ ##\n" * 15,
+        )
+        strategy, metrics = main.choose_processing_strategy([noisy])
+        self.assertEqual(strategy, "chunked")
+        self.assertGreaterEqual(metrics.ocr_noise_score, main.OCR_NOISE_THRESHOLD)
 
     def test_adaptive_chunking_uses_small_overlap_and_preserves_provenance(self):
         segments = [
@@ -388,6 +569,104 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertNotIn("from_entity_name", payload["relationships"][0])
         self.assertNotIn("to_entity_name", payload["relationships"][0])
         self.assertNotIn("relationship_type", payload["relationships"][0])
+
+    def test_extract_routes_small_clean_document_to_single_call(self):
+        single_mock = AsyncMock(return_value=ChunkExtractionResult.model_validate(fake_chunk_payload()))
+        chunked_mock = AsyncMock(return_value=ChunkExtractionResult(entities=[], relationships=[], ambiguities=[]))
+        for patcher in reversed(self.default_patches):
+            patcher.stop()
+        with patch.object(
+            main,
+            "extract_text_from_generic_bytes",
+            lambda *_: "Alice Example owns 75% of Acme GmbH and is the shareholder.",
+        ):
+            with patch.object(main, "process_single_document_call", single_mock):
+                with patch.object(main, "process_chunked_document_call", chunked_mock):
+                    with patch.object(main, "llm_final_ubo", fake_llm_final_ubo):
+                        response = self.upload()
+        for patcher in self.default_patches:
+            patcher.start()
+
+        self.assertEqual(response.status_code, 200)
+        single_mock.assert_awaited_once()
+        chunked_mock.assert_not_awaited()
+
+    def test_extract_routes_large_document_to_chunked(self):
+        single_mock = AsyncMock(return_value=ChunkExtractionResult.model_validate(fake_chunk_payload()))
+        chunked_mock = AsyncMock(return_value=ChunkExtractionResult.model_validate(fake_chunk_payload()))
+        for patcher in reversed(self.default_patches):
+            patcher.stop()
+        with patch.object(main, "extract_text_from_generic_bytes", lambda *_: "Alice owns 75% of Acme GmbH.\n" * 800):
+            with patch.object(main, "process_single_document_call", single_mock):
+                with patch.object(main, "process_chunked_document_call", chunked_mock):
+                    with patch.object(main, "llm_final_ubo", fake_llm_final_ubo):
+                        response = self.upload()
+        for patcher in self.default_patches:
+            patcher.start()
+
+        self.assertEqual(response.status_code, 200)
+        chunked_mock.assert_awaited_once()
+        single_mock.assert_not_awaited()
+
+    def test_extract_falls_back_to_chunked_when_single_payload_is_too_large(self):
+        metrics = main.ProcessingStrategyMetrics(
+            relevant_char_count=200,
+            page_count=1,
+            segment_count=1,
+            ocr_noise_score=0.0,
+            complexity_score=0.0,
+        )
+        single_mock = AsyncMock(return_value=ChunkExtractionResult.model_validate(fake_chunk_payload()))
+        chunked_mock = AsyncMock(return_value=ChunkExtractionResult.model_validate(fake_chunk_payload()))
+        for patcher in reversed(self.default_patches):
+            patcher.stop()
+        with patch.object(main, "choose_processing_strategy", return_value=("single_call", metrics)):
+            with patch.object(main, "single_call_payload_too_large", return_value=True):
+                with patch.object(main, "process_single_document_call", single_mock):
+                    with patch.object(main, "process_chunked_document_call", chunked_mock):
+                        with patch.object(
+                            main,
+                            "extract_text_from_generic_bytes",
+                            lambda *_: "Alice Example owns 75% of Acme GmbH.",
+                        ):
+                            with patch.object(main, "llm_final_ubo", fake_llm_final_ubo):
+                                response = self.upload()
+        for patcher in self.default_patches:
+            patcher.start()
+
+        self.assertEqual(response.status_code, 200)
+        chunked_mock.assert_awaited_once()
+        single_mock.assert_not_awaited()
+
+    def test_extract_falls_back_to_chunked_when_single_call_validation_fails(self):
+        metrics = main.ProcessingStrategyMetrics(
+            relevant_char_count=200,
+            page_count=1,
+            segment_count=1,
+            ocr_noise_score=0.0,
+            complexity_score=0.0,
+        )
+        single_mock = AsyncMock(side_effect=main.HTTPException(status_code=502, detail="Invalid upstream response."))
+        chunked_mock = AsyncMock(return_value=ChunkExtractionResult.model_validate(fake_chunk_payload()))
+        for patcher in reversed(self.default_patches):
+            patcher.stop()
+        with patch.object(main, "choose_processing_strategy", return_value=("single_call", metrics)):
+            with patch.object(main, "single_call_payload_too_large", return_value=False):
+                with patch.object(main, "process_single_document_call", single_mock):
+                    with patch.object(main, "process_chunked_document_call", chunked_mock):
+                        with patch.object(
+                            main,
+                            "extract_text_from_generic_bytes",
+                            lambda *_: "Alice Example owns 75% of Acme GmbH.",
+                        ):
+                            with patch.object(main, "llm_final_ubo", fake_llm_final_ubo):
+                                response = self.upload()
+        for patcher in self.default_patches:
+            patcher.start()
+
+        self.assertEqual(response.status_code, 200)
+        single_mock.assert_awaited_once()
+        chunked_mock.assert_awaited_once()
 
     def test_unexpected_exception_returns_500(self):
         def explode(*_args, **_kwargs):
@@ -437,6 +716,25 @@ def awaitable_final_payload():
             unresolved_ambiguities=[],
         ),
     ).model_dump(mode="json")
+
+
+def fake_chunk_payload():
+    return {
+        "entities": [
+            sample_entity(entity_id="entity-1", name="Acme GmbH", canonical_name="acme gmbh").model_dump(mode="json"),
+            sample_entity(
+                entity_id="entity-2",
+                entity_type="person",
+                name="Alice Example",
+                canonical_name="alice example",
+                jurisdiction=None,
+                source_file="test.txt",
+                evidence_text="Alice Example",
+            ).model_dump(mode="json"),
+        ],
+        "relationships": [sample_relationship().model_dump(mode="json")],
+        "ambiguities": [],
+    }
 
 
 def json_string(payload):
