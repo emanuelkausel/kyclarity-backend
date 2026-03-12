@@ -146,11 +146,11 @@ request_id_ctx: ContextVar[str] = ContextVar("request_id", default="-")
 request_method_ctx: ContextVar[str] = ContextVar("request_method", default="-")
 request_path_ctx: ContextVar[str] = ContextVar("request_path", default="-")
 
-CHUNK_PROMPT = """
+BASE_EXTRACTION_PROMPT = """
 You are a KYC/UBO extraction engine.
 
 Task:
-Extract ONLY explicitly supported entities and ownership/control relationships from the provided document chunk.
+Extract ONLY explicitly supported entities and objective ownership/control/role relationships from the provided document chunk.
 
 Priority:
 Ownership structure extraction is critical.
@@ -159,17 +159,21 @@ You must pay special attention to:
 - shareholding percentages
 - ownership chains
 - parent/subsidiary relationships
+- corporate structure diagrams
+- foundation and trust control roles
 - beneficial ownership statements
 - directors / trustees / beneficiaries only where explicitly stated
 
 Hard rules:
 - Do not invent facts.
+- Do not perform legal UBO classification.
 - Do not infer ownership percentages unless explicitly stated.
-- If a percentage is explicitly stated for an ownership relationship, populate ownership_percent.
-- If an ownership relationship is explicit but no percentage is stated, set ownership_percent to null.
+- Only use ownership_percent for relationship_type="owns".
+- If an ownership or shareholder relationship is explicit but no percentage is stated, keep the relationship and set ownership_percent to null.
 - Percentages may appear in prose, tables, bullet lists, OCR-imperfect text, or inline company registers.
 - Associate each percentage with the correct from_entity_name and to_entity_name whenever explicitly supported.
 - If multiple ownership rows or multiple shareholders are listed, extract each relationship separately.
+- Extract role relationships even when no percentage is present.
 - Preserve original names exactly as written, and also create a normalized canonical_name.
 - Every extracted item must include evidence_text copied from the chunk.
 - If page number or source file is unavailable, return null for those fields.
@@ -187,14 +191,16 @@ Allowed entity types:
 
 Allowed relationship types:
 - owns
-- controls
-- manages
-- director_of
-- managing_director_of
 - shareholder_of
-- beneficiary_of
-- trustee_of
-- settlor_of
+- managing_director_of
+- limited_partner_of
+- general_partner_of
+- foundation_board_member_of
+- founder_of_foundation
+- beneficiary_of_foundation
+- supervisory_board_member_of
+- controls
+- other_role
 - registered_at
 - mentioned_in
 - merged_with
@@ -202,12 +208,15 @@ Allowed relationship types:
 
 Ownership extraction guidance:
 - If text says "X owns 25% of Y", extract a relationship from X to Y with relationship_type="owns" and ownership_percent=25.
-- If text says "Shareholder: X - 25%" and the company is clear from context, extract the ownership relationship.
+- If text says "Shareholder: X - 25%" and the company is clear from context, extract relationship_type="owns" with ownership_percent=25.
 - If text says "Y is 100% owned by X", extract from X to Y with relationship_type="owns" and ownership_percent=100.
 - If text says "X holds 12.5 percent", normalize ownership_percent to 12.5.
 - If text uses comma decimals such as "12,5%", normalize ownership_percent to 12.5.
 - If a relationship is present in a table or list, still extract it.
 - When possible, evidence_text for a relationship should include both the owner name, owned entity, and the percentage.
+- If the source shows a role without an explicit percentage, use the matching role relationship type and keep ownership_percent null.
+- For diagrams: company boxes are legal entities, person boxes are natural persons, arrows/lines imply relationships, and labels such as GF, Kommanditist, Stiftungsvorstand, Begünstigter, Stifter, Aufsichtsrat must be mapped to the closest supported relationship type.
+- If a diagram relationship is unclear, keep the ambiguity in ambiguities instead of guessing.
 
 For entities, return objects with:
 - entity_id: string
@@ -241,6 +250,44 @@ Return exactly this JSON shape:
   "ambiguities": []
 }
 """.strip()
+
+TEXT_EXTRACTION_PROMPT = (
+    BASE_EXTRACTION_PROMPT
+    + "\n\n"
+    + """
+Input modality guidance:
+- The input is text-first.
+- Rely on the provided text content and preserve evidence_text as directly quoted document text where possible.
+- Do not assume missing visual structure beyond what is explicitly reflected in the text.
+""".strip()
+)
+
+VISION_EXTRACTION_PROMPT = (
+    BASE_EXTRACTION_PROMPT
+    + "\n\n"
+    + """
+Input modality guidance:
+- The input is image-first.
+- Read the visible document pages directly instead of assuming OCR has already extracted the content.
+- Use visible layout cues such as rows, columns, boxes, headers, tables, charts, registry fields, and organigram structures.
+- Only extract facts that are visibly supported in the page images.
+- If text is blurry or unreadable, stay conservative.
+- evidence_text may be a short visible text excerpt or concise visual evidence grounded in the image.
+""".strip()
+)
+
+HYBRID_EXTRACTION_PROMPT = (
+    BASE_EXTRACTION_PROMPT
+    + "\n\n"
+    + """
+Input modality guidance:
+- The input combines document text and page images.
+- Use both sources together and prefer the combination that yields the clearest evidence.
+- Use the text for exact wording where available, and use the images for tables, charts, layout, and text that may be incomplete in extraction.
+- Do not duplicate facts just because they appear in both text and image input.
+- evidence_text should prefer the clearest grounded excerpt available from the combined input.
+""".strip()
+)
 
 UBO_PROMPT = """
 You are a KYC/UBO resolution engine.
@@ -1603,7 +1650,21 @@ def normalize_relationship(relationship: Relationship) -> Relationship:
     payload["from_entity_name"] = normalize_whitespace(relationship.from_entity_name)
     payload["to_entity_name"] = normalize_whitespace(relationship.to_entity_name)
     payload["ownership_percent"] = normalize_ownership_percent(relationship.ownership_percent)
-    if payload["ownership_percent"] is not None and relationship.relationship_type in {"owns", "shareholder_of"}:
+    evidence_lower = (payload.get("evidence_text") or "").lower()
+    if relationship.relationship_type == "director_of" and re.search(r"geschäftsführer|geschaeftsfuehrer|\bgf\b", evidence_lower, re.I):
+        payload["relationship_type"] = "managing_director_of"
+    if relationship.relationship_type == "beneficiary_of" and re.search(r"stiftung|foundation", evidence_lower, re.I):
+        payload["relationship_type"] = "beneficiary_of_foundation"
+    if relationship.relationship_type == "trustee_of" and re.search(r"stiftungsvorstand|foundation board", evidence_lower, re.I):
+        payload["relationship_type"] = "foundation_board_member_of"
+    if relationship.relationship_type == "settlor_of" and re.search(r"stifter|founder", evidence_lower, re.I):
+        payload["relationship_type"] = "founder_of_foundation"
+    if payload["ownership_percent"] is not None and payload["relationship_type"] != "owns":
+        if payload["relationship_type"] == "shareholder_of":
+            payload["relationship_type"] = "owns"
+        else:
+            payload["ownership_percent"] = None
+    if payload["ownership_percent"] is not None and payload["relationship_type"] == "owns":
         evidence = payload.get("evidence_text") or ""
         if "%" not in evidence and "percent" not in evidence.lower():
             hints = extract_ownership_row_hints(evidence)
@@ -1928,6 +1989,16 @@ def filter_irrelevant_relationships(relationships: list[Relationship], entities:
         payload = relationship.model_dump()
         if relationship.relationship_type == "director_of" and re.search(r"geschäftsführer|geschaeftsfuehrer", evidence, re.I):
             payload["relationship_type"] = "managing_director_of"
+        if relationship.relationship_type == "director_of" and re.search(r"stiftungsvorstand|foundation board", evidence, re.I):
+            payload["relationship_type"] = "foundation_board_member_of"
+        if relationship.relationship_type == "director_of" and re.search(r"aufsichtsrat|supervisory board", evidence, re.I):
+            payload["relationship_type"] = "supervisory_board_member_of"
+        if relationship.relationship_type in {"beneficiary_of", "other_role"} and re.search(
+            r"begünstig|beneficiar", evidence, re.I
+        ):
+            payload["relationship_type"] = "beneficiary_of_foundation"
+        if relationship.relationship_type in {"settlor_of", "other_role"} and re.search(r"stifter|founder", evidence, re.I):
+            payload["relationship_type"] = "founder_of_foundation"
         if re.search(r"\bverschmelz", evidence, re.I):
             payload["relationship_type"] = "merged_with"
         if re.search(r"\buebertragende gesellschaft\b|\bübertragende gesellschaft\b", evidence, re.I):
@@ -1980,13 +2051,14 @@ def apply_share_capital_relationship_updates(
                 derived = contribution_percentages.get(canonicalize_name(payload["from_entity_name"]))
                 if derived is not None and parsed_percent is None:
                     payload["ownership_percent"] = derived
-                    payload["relationship_type"] = "shareholder_of"
+                    payload["relationship_type"] = "owns"
                     payload["ownership_basis"] = "direct"
                     payload["evidence_text"] = choose_preferred_value(evidence, contribution["evidence_text"])
                     payload["source_file"] = choose_preferred_value(payload.get("source_file"), contribution["source_file"])
                     payload["page"] = choose_preferred_value(payload.get("page"), contribution["page"])
             elif parsed_percent is not None:
                 payload["ownership_percent"] = parsed_percent
+                payload["relationship_type"] = "owns"
             seen_keys.add((canonicalize_name(payload["from_entity_name"]), canonicalize_name(payload["to_entity_name"])))
         updated.append(Relationship.model_validate(payload))
 
@@ -2011,7 +2083,7 @@ def apply_share_capital_relationship_updates(
                     "relationship_id": f"rel-{uuid.uuid4()}",
                     "from_entity_name": contribution["name"],
                     "to_entity_name": company.name,
-                    "relationship_type": "shareholder_of",
+                    "relationship_type": "owns",
                     "ownership_percent": derived,
                     "ownership_basis": "direct",
                     "source_file": contribution["source_file"],
@@ -2038,6 +2110,43 @@ def add_fn_ambiguity_notes(entities: list[Entity], ambiguities: list[str]) -> li
     return sorted(set(note for note in notes if note))
 
 
+def resolve_target_entity(entities: list[Entity]) -> Entity | None:
+    preferred_types = {"company", "foundation", "trust"}
+    candidates = [entity for entity in entities if entity.entity_type in preferred_types]
+    if not candidates:
+        return None
+    candidates.sort(
+        key=lambda entity: (
+            entity.entity_type == "company",
+            entity.registration_number is not None,
+            len(entity.evidence_text or ""),
+            confidence_rank(entity.confidence),
+        ),
+        reverse=True,
+    )
+    return candidates[0]
+
+
+def make_ubo_item(
+    *,
+    person_name: str,
+    percent: float | None,
+    control_basis: str,
+    chains: list[str],
+    confidence: str,
+    is_fallback_ubo: bool = False,
+) -> dict[str, Any]:
+    return {
+        "person_name": person_name,
+        "canonical_name": canonicalize_name(person_name),
+        "total_effective_ownership_percent": round(percent, 4) if percent is not None else None,
+        "control_basis": [control_basis],
+        "chains": sorted(set(chains)),
+        "is_fallback_ubo": is_fallback_ubo,
+        "confidence": confidence,
+    }
+
+
 def build_ubo_analysis(
     entities: list[Entity],
     relationships: list[Relationship],
@@ -2047,31 +2156,33 @@ def build_ubo_analysis(
 ) -> Any:
     entity_by_name = {entity.name: entity for entity in entities}
     incoming_ownership: dict[str, list[Relationship]] = defaultdict(list)
-    management_edges: dict[str, list[Relationship]] = defaultdict(list)
+    outgoing_role_edges: dict[str, list[Relationship]] = defaultdict(list)
     for relationship in relationships:
-        if relationship.relationship_type in {"owns", "shareholder_of"}:
-            incoming_ownership[relationship.to_entity_name].append(relationship)
-        elif relationship.relationship_type in {"director_of", "managing_director_of", "controls"}:
-            management_edges[relationship.from_entity_name].append(relationship)
+        normalized = normalize_relationship(relationship)
+        if normalized.relationship_type == "owns" and normalized.ownership_percent is not None:
+            incoming_ownership[normalized.to_entity_name].append(normalized)
+        else:
+            outgoing_role_edges[normalized.from_entity_name].append(normalized)
 
-    target_company = resolve_company_entity(entities)
+    target_entity = resolve_target_entity(entities)
     chains: list[dict[str, Any]] = []
     ownership_totals: defaultdict[str, float] = defaultdict(float)
-    control_only_people: set[str] = set()
+    ownership_chain_strings: defaultdict[str, list[str]] = defaultdict(list)
+    foundation_chain_strings: defaultdict[str, list[str]] = defaultdict(list)
+    control_chain_strings: defaultdict[str, list[str]] = defaultdict(list)
+    foundation_exposure: dict[str, float | None] = {}
 
-    def walk_company(company_name: str, current_percent: float | None, path: list[str], visited: set[str]) -> None:
-        if company_name in visited:
+    def walk_ownership(target_name: str, current_percent: float | None, path: list[str], visited: set[str]) -> None:
+        if target_name in visited:
             return
-        visited = visited | {company_name}
-        for relationship in incoming_ownership.get(company_name, []):
+        visited = visited | {target_name}
+        for relationship in incoming_ownership.get(target_name, []):
             owner_name = relationship.from_entity_name
             owner_entity = entity_by_name.get(owner_name)
             if not owner_entity:
                 continue
-            next_percent = relationship.ownership_percent if current_percent is None else (
-                round((current_percent * relationship.ownership_percent) / 100, 4)
-                if relationship.ownership_percent is not None
-                else None
+            effective_percent = relationship.ownership_percent if current_percent is None else round(
+                (current_percent * relationship.ownership_percent) / 100, 4
             )
             next_path = [owner_name, *path]
             if owner_entity.entity_type == "person":
@@ -2080,70 +2191,190 @@ def build_ubo_analysis(
                     {
                         "ubo_name": owner_name,
                         "path": next_path,
-                        "effective_ownership_percent": next_percent,
+                        "effective_ownership_percent": effective_percent,
                         "basis": basis,
                     }
                 )
-                if next_percent is not None:
-                    ownership_totals[owner_name] += next_percent
-            elif owner_entity.entity_type == "company":
-                walk_company(owner_name, next_percent, next_path, visited)
+                ownership_totals[owner_name] += effective_percent
+                ownership_chain_strings[owner_name].append(" -> ".join(next_path))
+            else:
+                if owner_entity.entity_type in {"foundation", "trust"}:
+                    existing = foundation_exposure.get(owner_name)
+                    foundation_exposure[owner_name] = (
+                        effective_percent
+                        if existing is None
+                        else max(existing, effective_percent)
+                    )
+                walk_ownership(owner_name, effective_percent, next_path, visited)
 
-    if target_company:
-        walk_company(target_company.name, None, [target_company.name], set())
+    if target_entity:
+        walk_ownership(target_entity.name, None, [target_entity.name], set())
 
-    for person_name, rels in management_edges.items():
-        entity = entity_by_name.get(person_name)
-        if entity and entity.entity_type == "person" and person_name not in ownership_totals:
-            control_only_people.add(person_name)
+    ownership_ubos: list[dict[str, Any]] = []
+    for person_name, total_percent in sorted(ownership_totals.items()):
+        if total_percent < 25:
+            continue
+        basis = "direct_ownership" if all(len(chain.split(" -> ")) == 2 for chain in ownership_chain_strings[person_name]) else "indirect_ownership"
+        confidence = "high" if share_capital is not None else "medium"
+        ownership_ubos.append(
+            make_ubo_item(
+                person_name=person_name,
+                percent=total_percent,
+                control_basis=basis,
+                chains=ownership_chain_strings[person_name],
+                confidence=confidence,
+            )
+        )
+
+    foundation_ubos: list[dict[str, Any]] = []
+    foundation_role_types = {
+        "foundation_board_member_of",
+        "founder_of_foundation",
+        "beneficiary_of_foundation",
+        "supervisory_board_member_of",
+        "controls",
+    }
+    relevant_foundations: set[str] = set()
+    if target_entity and target_entity.entity_type == "foundation":
+        relevant_foundations.add(target_entity.name)
+    for foundation_name, exposure in foundation_exposure.items():
+        if exposure is None or exposure >= 25:
+            relevant_foundations.add(foundation_name)
+    for foundation_name in relevant_foundations:
+        for relationship in relationships:
+            normalized = normalize_relationship(relationship)
+            if normalized.relationship_type not in foundation_role_types:
+                continue
+            if canonicalize_name(normalized.to_entity_name) != canonicalize_name(foundation_name):
+                continue
+            person = entity_by_name.get(normalized.from_entity_name)
+            if not person or person.entity_type != "person":
+                continue
+            chain_parts = [person.name, foundation_name]
+            if target_entity and foundation_name != target_entity.name:
+                chain_parts.append(target_entity.name)
+            chain_str = " -> ".join(chain_parts)
+            foundation_chain_strings[person.name].append(chain_str)
             chains.append(
                 {
-                    "ubo_name": person_name,
-                    "path": [person_name, rels[0].to_entity_name],
+                    "ubo_name": person.name,
+                    "path": chain_parts,
+                    "effective_ownership_percent": foundation_exposure.get(foundation_name),
+                    "basis": "control_only",
+                }
+            )
+            foundation_ubos.append(
+                make_ubo_item(
+                    person_name=person.name,
+                    percent=None,
+                    control_basis="foundation_control",
+                    chains=[chain_str],
+                    confidence="high",
+                )
+            )
+
+    control_ubos: list[dict[str, Any]] = []
+    control_role_types = {"controls", "general_partner_of"}
+    for relationship in relationships:
+        normalized = normalize_relationship(relationship)
+        if normalized.relationship_type not in control_role_types:
+            continue
+        person = entity_by_name.get(normalized.from_entity_name)
+        if not person or person.entity_type != "person":
+            continue
+        if target_entity and canonicalize_name(normalized.to_entity_name) != canonicalize_name(target_entity.name):
+            continue
+        chain_str = f"{person.name} -> {normalized.to_entity_name}"
+        control_chain_strings[person.name].append(chain_str)
+        chains.append(
+            {
+                "ubo_name": person.name,
+                "path": [person.name, normalized.to_entity_name],
+                "effective_ownership_percent": None,
+                "basis": "control_only",
+            }
+        )
+        control_ubos.append(
+            make_ubo_item(
+                person_name=person.name,
+                percent=None,
+                control_basis="other_control",
+                chains=[chain_str],
+                confidence="medium",
+            )
+        )
+
+    seen_ubo_keys = {canonicalize_name(item["person_name"]) for item in ownership_ubos + foundation_ubos + control_ubos}
+    fallback_ubos: list[dict[str, Any]] = []
+    if not seen_ubo_keys and target_entity:
+        for relationship in relationships:
+            normalized = normalize_relationship(relationship)
+            if normalized.relationship_type != "managing_director_of":
+                continue
+            if canonicalize_name(normalized.to_entity_name) != canonicalize_name(target_entity.name):
+                continue
+            person = entity_by_name.get(normalized.from_entity_name)
+            if not person or person.entity_type != "person":
+                continue
+            chains.append(
+                {
+                    "ubo_name": person.name,
+                    "path": [person.name, target_entity.name],
                     "effective_ownership_percent": None,
                     "basis": "control_only",
                 }
             )
+            fallback_ubos.append(
+                make_ubo_item(
+                    person_name=person.name,
+                    percent=None,
+                    control_basis="senior_managing_official",
+                    chains=[f"{person.name} -> {target_entity.name}"],
+                    confidence="medium",
+                    is_fallback_ubo=True,
+                )
+            )
 
-    ubo_list: list[dict[str, Any]] = []
-    for person_name, total_percent in ownership_totals.items():
-        ubo_list.append(
-            {
-                "person_name": person_name,
-                "canonical_name": canonicalize_name(person_name),
-                "total_effective_ownership_percent": round(total_percent, 4),
-                "control_basis": ["ownership"],
-                "chains": [" -> ".join(chain["path"]) for chain in chains if chain["ubo_name"] == person_name],
-                "confidence": "high" if share_capital is not None and total_percent > 0 else "medium",
-            }
-        )
-    for person_name in control_only_people:
-        ubo_list.append(
-            {
-                "person_name": person_name,
-                "canonical_name": canonicalize_name(person_name),
-                "total_effective_ownership_percent": None,
-                "control_basis": ["management_control"],
-                "chains": [" -> ".join(chain["path"]) for chain in chains if chain["ubo_name"] == person_name],
-                "confidence": "medium",
-            }
-        )
+    all_ubo_items = ownership_ubos + foundation_ubos + control_ubos + fallback_ubos
+    deduped_ubo_items: dict[str, dict[str, Any]] = {}
+    for item in all_ubo_items:
+        key = canonicalize_name(item["person_name"])
+        if key not in deduped_ubo_items:
+            deduped_ubo_items[key] = item
+            continue
+        current = deduped_ubo_items[key]
+        current["chains"] = sorted(set(current["chains"] + item["chains"]))
+        if current["total_effective_ownership_percent"] is None:
+            current["total_effective_ownership_percent"] = item["total_effective_ownership_percent"]
+        current["is_fallback_ubo"] = current["is_fallback_ubo"] and item["is_fallback_ubo"]
+        current["control_basis"] = sorted(set(current["control_basis"] + item["control_basis"]))
+        if confidence_rank(item["confidence"]) > confidence_rank(current["confidence"]):
+            current["confidence"] = item["confidence"]
 
     notes: list[str] = []
     if share_capital is None:
         notes.append("Stammkapital konnte nicht sicher erkannt werden; Prozentwerte bleiben teilweise null.")
     elif capital_evidence:
         notes.append(f"Stammkapital erkannt: {capital_evidence}")
+    if foundation_ubos:
+        notes.append("Foundation-related UBOs classified under WiEReG foundation control rules.")
+    if fallback_ubos:
+        notes.append("Senior managing official fallback applied because no ownership or control UBO could be established.")
 
-    unique_notes = sorted(set(note for note in notes if note))
     unresolved = add_fn_ambiguity_notes(entities, ambiguities)
     from schemas import UBOAnalysis
 
     return UBOAnalysis.model_validate(
         {
-            "ubo_list": ubo_list,
+            "target_entity": target_entity.name if target_entity else None,
+            "methodology_version": "python-ubo-engine-v2",
+            "ubo_list": list(deduped_ubo_items.values()),
+            "ownership_ubos": ownership_ubos,
+            "foundation_ubos": foundation_ubos,
+            "control_ubos": control_ubos,
+            "fallback_ubos": fallback_ubos,
             "chains": chains,
-            "notes": unique_notes,
+            "notes": sorted(set(note for note in notes if note)),
             "unresolved_ambiguities": unresolved,
         }
     )
@@ -2205,7 +2436,7 @@ async def llm_process_chunk(chunk: DocumentChunk) -> ChunkExtractionResult:
         f"{chunk.text}"
     )
     result = await retry_openai_call(
-        instructions=CHUNK_PROMPT,
+        instructions=select_extraction_prompt(has_text=True, has_visual_pages=False),
         input_payload=user_content,
         schema=ChunkExtractionResult,
         schema_name="chunk_extraction_result",
@@ -2251,6 +2482,18 @@ def build_openai_input_parts(
     return [{"role": "user", "content": content_parts}]
 
 
+def select_extraction_prompt(
+    *,
+    has_text: bool,
+    has_visual_pages: bool,
+) -> str:
+    if has_text and has_visual_pages:
+        return HYBRID_EXTRACTION_PROMPT
+    if has_visual_pages:
+        return VISION_EXTRACTION_PROMPT
+    return TEXT_EXTRACTION_PROMPT
+
+
 async def process_single_document_call(
     segments: list[DocumentSegment],
     visual_pages: list[VisualDocumentPage] | None = None,
@@ -2259,7 +2502,10 @@ async def process_single_document_call(
     input_text = build_single_call_input(segments) if segments else None
     input_payload = build_openai_input_parts(text_input=input_text, visual_pages=visual_pages)
     result = await retry_openai_call(
-        instructions=CHUNK_PROMPT,
+        instructions=select_extraction_prompt(
+            has_text=bool(input_text and input_text.strip()),
+            has_visual_pages=bool(visual_pages),
+        ),
         input_payload=input_payload,
         schema=ChunkExtractionResult,
         schema_name="chunk_extraction_result",
@@ -2539,8 +2785,28 @@ async def extract(files: list[UploadFile] = File(...)):
     merged_relationships = merge_relationships(deduped_relationships)
     ambiguities = [ambiguity for result in extracted_results for ambiguity in result.ambiguities]
 
-    final_output = await llm_final_ubo(merged_entities, merged_relationships, ambiguities)
-    final_output = post_process_final_output(final_output, all_segments, ambiguities)
+    final_output = post_process_final_output(
+        FinalUBOResult.model_validate(
+            {
+                "entities": [entity.model_dump(mode="json") for entity in merged_entities],
+                "relationships": [relationship.model_dump(mode="json") for relationship in merged_relationships],
+                "ubo_analysis": {
+                    "target_entity": None,
+                    "methodology_version": "python-ubo-engine-v2",
+                    "ubo_list": [],
+                    "ownership_ubos": [],
+                    "foundation_ubos": [],
+                    "control_ubos": [],
+                    "fallback_ubos": [],
+                    "chains": [],
+                    "notes": [],
+                    "unresolved_ambiguities": [],
+                },
+            }
+        ),
+        all_segments,
+        ambiguities,
+    )
     payload = build_response_payload(final_output)
 
     log_event(logging.INFO, "Extraction completed", step="response", status="ok")

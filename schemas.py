@@ -20,6 +20,12 @@ RELATIONSHIP_TYPES = (
     "director_of",
     "managing_director_of",
     "shareholder_of",
+    "limited_partner_of",
+    "general_partner_of",
+    "foundation_board_member_of",
+    "founder_of_foundation",
+    "beneficiary_of_foundation",
+    "supervisory_board_member_of",
     "beneficiary_of",
     "trustee_of",
     "settlor_of",
@@ -27,10 +33,17 @@ RELATIONSHIP_TYPES = (
     "mentioned_in",
     "merged_with",
     "absorbed_entity_of",
+    "other_role",
 )
 CONFIDENCE_LEVELS = ("high", "medium", "low")
 OWNERSHIP_BASIS = ("direct", "indirect", "unknown")
-CONTROL_BASIS = ("ownership", "voting_rights", "management_control", "other")
+CONTROL_BASIS = (
+    "direct_ownership",
+    "indirect_ownership",
+    "foundation_control",
+    "other_control",
+    "senior_managing_official",
+)
 CHAIN_BASIS = ("direct", "indirect", "control_only")
 
 
@@ -71,6 +84,12 @@ class Relationship(BaseModel):
         "director_of",
         "managing_director_of",
         "shareholder_of",
+        "limited_partner_of",
+        "general_partner_of",
+        "foundation_board_member_of",
+        "founder_of_foundation",
+        "beneficiary_of_foundation",
+        "supervisory_board_member_of",
         "beneficiary_of",
         "trustee_of",
         "settlor_of",
@@ -78,6 +97,7 @@ class Relationship(BaseModel):
         "mentioned_in",
         "merged_with",
         "absorbed_entity_of",
+        "other_role",
     ]
     ownership_percent: float | None = None
     ownership_basis: Literal["direct", "indirect", "unknown"]
@@ -101,10 +121,17 @@ class UBOListItem(BaseModel):
     person_name: str
     canonical_name: str
     total_effective_ownership_percent: float | None = None
-    control_basis: list[Literal["ownership", "voting_rights", "management_control", "other"]] = Field(
-        default_factory=list
-    )
+    control_basis: list[
+        Literal[
+            "direct_ownership",
+            "indirect_ownership",
+            "foundation_control",
+            "other_control",
+            "senior_managing_official",
+        ]
+    ] = Field(default_factory=list)
     chains: list[str] = Field(default_factory=list)
+    is_fallback_ubo: bool = False
     confidence: Literal["high", "medium", "low"]
 
 
@@ -120,7 +147,13 @@ class UBOChain(BaseModel):
 class UBOAnalysis(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    target_entity: str | None = None
+    methodology_version: str = "python-ubo-engine-v2"
     ubo_list: list[UBOListItem] = Field(default_factory=list)
+    ownership_ubos: list[UBOListItem] = Field(default_factory=list)
+    foundation_ubos: list[UBOListItem] = Field(default_factory=list)
+    control_ubos: list[UBOListItem] = Field(default_factory=list)
+    fallback_ubos: list[UBOListItem] = Field(default_factory=list)
     chains: list[UBOChain] = Field(default_factory=list)
     notes: list[str] = Field(default_factory=list)
     unresolved_ambiguities: list[str] = Field(default_factory=list)

@@ -126,8 +126,9 @@ async def fake_llm_final_ubo(_entities, _relationships, _ambiguities):
                     "person_name": "Alice Example",
                     "canonical_name": "alice example",
                     "total_effective_ownership_percent": 75.0,
-                    "control_basis": ["ownership"],
+                    "control_basis": ["direct_ownership"],
                     "chains": ["Alice Example -> Acme GmbH"],
+                    "is_fallback_ubo": False,
                     "confidence": "high",
                 }
             ],
@@ -313,15 +314,13 @@ class ExtractHardeningTests(unittest.TestCase):
                 "ambiguities": [],
             }
         )
-        final_json = json_string((awaitable_final_payload()))
-
         with patch.object(main, "OPENAI_MODEL", "gpt-5.2"):
             with patch.object(main, "OPENAI_SERVICE_TIER", "flex"):
                 with patch.object(main, "extract_text_from_generic_bytes", lambda *_: "hello world " * 5):
                     with patch.object(
                         main.client.responses,
                         "create",
-                        side_effect=[make_openai_response(chunk_json), make_openai_response(final_json)],
+                        side_effect=[make_openai_response(chunk_json)],
                     ) as create_mock:
                         response = self.upload()
 
@@ -329,7 +328,7 @@ class ExtractHardeningTests(unittest.TestCase):
             patcher.start()
 
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(create_mock.call_count, 2)
+        self.assertEqual(create_mock.call_count, 1)
         for call in create_mock.call_args_list:
             self.assertEqual(call.kwargs["model"], "gpt-5.2")
             self.assertEqual(call.kwargs["service_tier"], "flex")
@@ -677,7 +676,7 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertEqual(ownership_by_name["Gertraud Sponring"], 6.0)
         ubo_by_name = {item.person_name: item.total_effective_ownership_percent for item in processed.ubo_analysis.ubo_list}
         self.assertEqual(ubo_by_name["Martin Sponring"], 94.0)
-        self.assertEqual(ubo_by_name["Gertraud Sponring"], 6.0)
+        self.assertNotIn("Gertraud Sponring", ubo_by_name)
 
     def test_post_process_calculates_ownership_percent_from_stammkapital(self):
         segments = [
@@ -970,8 +969,117 @@ class ExtractHardeningTests(unittest.TestCase):
             ubo_analysis=UBOAnalysis(ubo_list=[], chains=[], notes=[], unresolved_ambiguities=[]),
         )
         processed = main.post_process_final_output(final_output, segments, [])
-        self.assertEqual(processed.ubo_analysis.ubo_list[0].control_basis, ["management_control"])
+        self.assertEqual(processed.ubo_analysis.fallback_ubos[0].control_basis, ["senior_managing_official"])
         self.assertIsNone(processed.ubo_analysis.ubo_list[0].total_effective_ownership_percent)
+
+    def test_build_ubo_analysis_marks_two_direct_owners_as_ubos(self):
+        entities = [
+            sample_entity(entity_id="c1", name="Beta GmbH", canonical_name="beta gmbh"),
+            sample_entity(entity_id="p1", entity_type="person", name="Alice Example", canonical_name="alice example"),
+            sample_entity(entity_id="p2", entity_type="person", name="Bob Example", canonical_name="bob example"),
+        ]
+        relationships = [
+            sample_relationship(
+                relationship_id="r1",
+                from_entity_name="Alice Example",
+                to_entity_name="Beta GmbH",
+                relationship_type="owns",
+                ownership_percent=50.0,
+            ),
+            sample_relationship(
+                relationship_id="r2",
+                from_entity_name="Bob Example",
+                to_entity_name="Beta GmbH",
+                relationship_type="owns",
+                ownership_percent=50.0,
+            ),
+        ]
+        analysis = main.build_ubo_analysis(entities, relationships, 100.0, "Share capital EUR 100", [])
+        self.assertEqual({item.person_name for item in analysis.ownership_ubos}, {"Alice Example", "Bob Example"})
+        self.assertTrue(all(item.control_basis == ["direct_ownership"] for item in analysis.ownership_ubos))
+
+    def test_build_ubo_analysis_computes_indirect_ownership(self):
+        entities = [
+            sample_entity(entity_id="c1", name="Target GmbH", canonical_name="target gmbh"),
+            sample_entity(entity_id="c2", name="Holding GmbH", canonical_name="holding gmbh"),
+            sample_entity(entity_id="p1", entity_type="person", name="Alice Example", canonical_name="alice example"),
+        ]
+        relationships = [
+            sample_relationship(
+                relationship_id="r1",
+                from_entity_name="Holding GmbH",
+                to_entity_name="Target GmbH",
+                relationship_type="owns",
+                ownership_percent=93.93,
+            ),
+            sample_relationship(
+                relationship_id="r2",
+                from_entity_name="Alice Example",
+                to_entity_name="Holding GmbH",
+                relationship_type="owns",
+                ownership_percent=100.0,
+            ),
+        ]
+        analysis = main.build_ubo_analysis(entities, relationships, 100.0, "Share capital EUR 100", [])
+        self.assertEqual(analysis.ownership_ubos[0].person_name, "Alice Example")
+        self.assertEqual(analysis.ownership_ubos[0].control_basis, ["indirect_ownership"])
+        self.assertAlmostEqual(analysis.ownership_ubos[0].total_effective_ownership_percent, 93.93, places=2)
+
+    def test_build_ubo_analysis_classifies_foundation_roles_under_wiereg(self):
+        entities = [
+            sample_entity(entity_id="c1", name="Target GmbH", canonical_name="target gmbh"),
+            sample_entity(entity_id="f1", entity_type="foundation", name="ACF Privatstiftung", canonical_name="acf privatstiftung"),
+            sample_entity(entity_id="p1", entity_type="person", name="Stifter A", canonical_name="stifter a"),
+            sample_entity(entity_id="p2", entity_type="person", name="Vorstand B", canonical_name="vorstand b"),
+            sample_entity(entity_id="p3", entity_type="person", name="Begünstigte C", canonical_name="begünstigte c"),
+        ]
+        relationships = [
+            sample_relationship(
+                relationship_id="r1",
+                from_entity_name="ACF Privatstiftung",
+                to_entity_name="Target GmbH",
+                relationship_type="owns",
+                ownership_percent=100.0,
+            ),
+            sample_relationship(
+                relationship_id="r2",
+                from_entity_name="Stifter A",
+                to_entity_name="ACF Privatstiftung",
+                relationship_type="founder_of_foundation",
+                ownership_percent=None,
+                evidence_text="Stifter A ist Stifter der ACF Privatstiftung",
+            ),
+            sample_relationship(
+                relationship_id="r3",
+                from_entity_name="Vorstand B",
+                to_entity_name="ACF Privatstiftung",
+                relationship_type="foundation_board_member_of",
+                ownership_percent=None,
+                evidence_text="Vorstand B ist Mitglied des Stiftungsvorstands",
+            ),
+            sample_relationship(
+                relationship_id="r4",
+                from_entity_name="Begünstigte C",
+                to_entity_name="ACF Privatstiftung",
+                relationship_type="beneficiary_of_foundation",
+                ownership_percent=None,
+                evidence_text="Begünstigte C ist Begünstigte der Privatstiftung",
+            ),
+        ]
+        analysis = main.build_ubo_analysis(entities, relationships, None, None, [])
+        self.assertEqual({item.person_name for item in analysis.foundation_ubos}, {"Stifter A", "Vorstand B", "Begünstigte C"})
+        self.assertTrue(all(item.control_basis == ["foundation_control"] for item in analysis.foundation_ubos))
+
+    def test_extract_endpoint_uses_python_ubo_engine_without_final_llm_call(self):
+        async def fail_llm_final(*_args, **_kwargs):
+            raise AssertionError("llm_final_ubo should not be called")
+
+        with patch.object(main, "llm_final_ubo", fail_llm_final):
+            response = self.upload(headers={"X-API-Key": "test-secret"})
+
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()
+        self.assertEqual(payload["ubo_analysis"]["methodology_version"], "python-ubo-engine-v2")
 
     def test_prefilter_keeps_relevant_segments_and_skips_noise(self):
         relevant = main.DocumentSegment(source_file="a.pdf", page=1, text="Alice owns 75% of Acme GmbH.")
@@ -1027,6 +1135,20 @@ class ExtractHardeningTests(unittest.TestCase):
         content = payload[0]["content"]
         self.assertEqual(content[0]["type"], "input_text")
         self.assertTrue(any(part["type"] == "input_image" for part in content))
+
+    def test_select_extraction_prompt_uses_modality_specific_variants(self):
+        self.assertEqual(
+            main.select_extraction_prompt(has_text=True, has_visual_pages=False),
+            main.TEXT_EXTRACTION_PROMPT,
+        )
+        self.assertEqual(
+            main.select_extraction_prompt(has_text=False, has_visual_pages=True),
+            main.VISION_EXTRACTION_PROMPT,
+        )
+        self.assertEqual(
+            main.select_extraction_prompt(has_text=True, has_visual_pages=True),
+            main.HYBRID_EXTRACTION_PROMPT,
+        )
 
     def test_route_uploaded_file_uses_text_pipeline_for_text_file(self):
         plan = main.route_uploaded_file(b"Alice owns 75% of Acme GmbH.", "test.txt", "text/plain")
@@ -1089,6 +1211,24 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertTrue(plan.relevant_segments)
         self.assertEqual(len(plan.visual_pages), 1)
         render_mock.assert_called_once()
+
+    def test_process_single_document_call_uses_vision_prompt_for_visual_only_input(self):
+        captured = {}
+
+        async def fake_retry_openai_call(**kwargs):
+            captured.update(kwargs)
+            return ChunkExtractionResult(entities=[], relationships=[], ambiguities=[])
+
+        self.default_patches[1].stop()
+        try:
+            with patch.object(main, "retry_openai_call", fake_retry_openai_call):
+                result = main.asyncio.run(main.process_single_document_call([], [sample_visual_page(page=1)]))
+        finally:
+            self.default_patches[1].start()
+
+        self.assertEqual(result.entities, [])
+        self.assertEqual(captured["instructions"], main.VISION_EXTRACTION_PROMPT)
+        self.assertIsInstance(captured["input_payload"], list)
 
     def test_adaptive_chunking_uses_small_overlap_and_preserves_provenance(self):
         segments = [
@@ -1279,8 +1419,9 @@ def awaitable_final_payload():
                     "person_name": "Alice Example",
                     "canonical_name": "alice example",
                     "total_effective_ownership_percent": 75.0,
-                    "control_basis": ["ownership"],
+                    "control_basis": ["direct_ownership"],
                     "chains": ["Alice Example -> Acme GmbH"],
+                    "is_fallback_ubo": False,
                     "confidence": "high",
                 }
             ],
