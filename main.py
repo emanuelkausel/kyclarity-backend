@@ -1,35 +1,325 @@
-import os
+from __future__ import annotations
+
+import asyncio
+import hashlib
 import io
 import json
 import logging
-import asyncio
+import os
+import re
 import secrets
-from typing import List, Dict, Any
-
-from fastapi import FastAPI, UploadFile, File, HTTPException, Header, Depends
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+import time
+import uuid
+from contextvars import ContextVar
+from dataclasses import dataclass
+from typing import Any
 
 import pdfplumber
 import pytesseract
-from pdf2image import convert_from_bytes
-from PIL import Image  # benötigt von pdf2image / Pillow
-
-from openai import OpenAI
+from fastapi import Depends, FastAPI, File, Header, HTTPException, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
+from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from openai import APIConnectionError, APIStatusError, APITimeoutError, OpenAI, OpenAIError
+from pdf2image import convert_from_bytes
+from PIL import Image
+from pydantic import BaseModel, ValidationError
+from starlette.middleware.base import BaseHTTPMiddleware
+
+from schemas import ChunkExtractionResult, Entity, FinalUBOResult, Relationship
 
 # =============================================================================
 # CONFIG
 # =============================================================================
 
-PARALLEL_LLM_CALLS = 6          # parallele GPT-Calls
-CHUNK_CHAR_LIMIT = 8000         # max. Zeichen pro Chunk
-FINAL_MODEL = "gpt-5.2"
+PARALLEL_LLM_CALLS = 6
+CHUNK_CHAR_LIMIT = 8000
+CHUNK_TARGET_CHARS = int(os.getenv("CHUNK_TARGET_CHARS", "3200"))
+CHUNK_MAX_CHARS = int(os.getenv("CHUNK_MAX_CHARS", "5000"))
+CHUNK_OVERLAP_CHARS = int(os.getenv("CHUNK_OVERLAP_CHARS", "150"))
+OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-5.2")
+OPENAI_SERVICE_TIER = os.getenv("OPENAI_SERVICE_TIER", "flex")
+OPENAI_TIMEOUT_SECONDS = float(os.getenv("OPENAI_TIMEOUT_SECONDS", "60"))
+OPENAI_MAX_RETRIES = int(os.getenv("OPENAI_MAX_RETRIES", "2"))
+OPENAI_PROMPT_CACHE_RETENTION = os.getenv("OPENAI_PROMPT_CACHE_RETENTION", "24h")
+MAX_UPLOAD_SIZE_BYTES = int(os.getenv("MAX_UPLOAD_SIZE_BYTES", str(10 * 1024 * 1024)))
+REQUEST_ID_HEADER = "X-Request-ID"
 
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger("kyclarity")
+ALLOWED_EXTENSIONS = {
+    ".pdf",
+    ".txt",
+    ".csv",
+    ".json",
+    ".md",
+    ".docx",
+    ".pptx",
+    ".jpg",
+    ".jpeg",
+    ".png",
+    ".tif",
+    ".tiff",
+    ".bmp",
+}
+ALLOWED_CONTENT_TYPES = {
+    "application/pdf",
+    "text/plain",
+    "text/csv",
+    "application/json",
+    "text/markdown",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    "image/jpeg",
+    "image/png",
+    "image/tiff",
+    "image/bmp",
+}
+CONFIDENCE_ORDER = {"high": 3, "medium": 2, "low": 1}
 
+request_id_ctx: ContextVar[str] = ContextVar("request_id", default="-")
+request_method_ctx: ContextVar[str] = ContextVar("request_method", default="-")
+request_path_ctx: ContextVar[str] = ContextVar("request_path", default="-")
+
+CHUNK_PROMPT = """
+You are a KYC/UBO extraction engine.
+
+Task:
+Extract ONLY explicitly supported entities and ownership/control relationships from the provided document chunk.
+
+Hard rules:
+- Do not invent facts.
+- Do not infer ownership percentages unless explicitly stated.
+- If a fact is ambiguous, include it only if there is direct textual evidence and set confidence to "low".
+- Prefer omission over guessing.
+- Preserve original names exactly as written, and also create a normalized canonical_name.
+- Every extracted item must include evidence_text copied from the chunk.
+- If page number or source file is unavailable, return null for those fields.
+- Return JSON only.
+- Do not include any explanatory text outside the JSON.
+
+Allowed entity types:
+- person
+- company
+- trust
+- foundation
+- government_body
+- address
+- document
+
+Allowed relationship types:
+- owns
+- controls
+- manages
+- director_of
+- shareholder_of
+- beneficiary_of
+- trustee_of
+- settlor_of
+- registered_at
+- mentioned_in
+
+For entities, return objects with:
+- entity_id: string
+- entity_type: one of the allowed entity types
+- name: string
+- canonical_name: string
+- jurisdiction: string or null
+- registration_number: string or null
+- address: string or null
+- source_file: string or null
+- page: integer or null
+- evidence_text: string
+- confidence: one of high, medium, low
+
+For relationships, return objects with:
+- relationship_id: string
+- from_entity_name: string
+- to_entity_name: string
+- relationship_type: one of the allowed relationship types
+- ownership_percent: number or null
+- ownership_basis: one of direct, indirect, unknown
+- source_file: string or null
+- page: integer or null
+- evidence_text: string
+- confidence: one of high, medium, low
+
+Return exactly this JSON shape:
+{
+  "entities": [],
+  "relationships": [],
+  "ambiguities": []
+}
+""".strip()
+
+UBO_PROMPT = """
+You are a KYC/UBO resolution engine.
+
+You will receive structured JSON with:
+- entities
+- relationships
+- ambiguities
+
+Task:
+1. deduplicate entities
+2. reconcile conflicting names into canonical entities
+3. compute direct and indirect ownership/control chains
+4. identify ultimate beneficial owners (UBOs)
+5. flag unresolved ambiguities
+6. produce a final graph
+
+Hard rules:
+- Do not invent missing links.
+- Only compute indirect ownership when the intermediate links are explicitly present.
+- If multiple interpretations are possible, keep all plausible interpretations in notes and mark them unresolved.
+- A UBO must be a natural person unless the data is insufficient.
+- Prefer explicit evidence over heuristic matching.
+- Return JSON only.
+- Do not include explanatory text outside the JSON.
+
+Return exactly this JSON shape:
+{
+  "entities": [],
+  "relationships": [],
+  "ubo_analysis": {
+    "ubo_list": [
+      {
+        "person_name": "string",
+        "canonical_name": "string",
+        "total_effective_ownership_percent": "number|null",
+        "control_basis": ["ownership", "voting_rights", "management_control", "other"],
+        "chains": ["string"],
+        "confidence": "high|medium|low"
+      }
+    ],
+    "chains": [
+      {
+        "ubo_name": "string",
+        "path": ["string"],
+        "effective_ownership_percent": "number|null",
+        "basis": "direct|indirect|control_only"
+      }
+    ],
+    "notes": [],
+    "unresolved_ambiguities": []
+  }
+}
+""".strip()
+
+
+@dataclass
+class DocumentSegment:
+    source_file: str | None
+    page: int | None
+    text: str
+
+
+@dataclass
+class DocumentChunk:
+    source_file: str | None
+    page: int | None
+    text: str
+
+
+class JsonFormatter(logging.Formatter):
+    def format(self, record: logging.LogRecord) -> str:
+        payload = {
+            "timestamp": self.formatTime(record, "%Y-%m-%dT%H:%M:%S%z"),
+            "level": record.levelname,
+            "logger": record.name,
+            "request_id": getattr(record, "request_id", request_id_ctx.get()),
+            "method": getattr(record, "method", request_method_ctx.get()),
+            "route": getattr(record, "route", request_path_ctx.get()),
+            "step": getattr(record, "step", "app"),
+            "status": getattr(record, "status", "unknown"),
+            "message": record.getMessage(),
+        }
+
+        error_type = getattr(record, "error_type", None)
+        duration_ms = getattr(record, "duration_ms", None)
+        if error_type:
+            payload["error_type"] = error_type
+        if duration_ms is not None:
+            payload["duration_ms"] = round(duration_ms, 2)
+        if record.exc_info:
+            payload["stacktrace"] = self.formatException(record.exc_info)
+
+        return json.dumps(payload, ensure_ascii=True)
+
+
+def configure_logging() -> logging.Logger:
+    logger = logging.getLogger("kyclarity")
+    logger.setLevel(logging.INFO)
+    handler = logging.StreamHandler()
+    handler.setFormatter(JsonFormatter())
+    logger.handlers = [handler]
+    logger.propagate = False
+    return logger
+
+
+logger = configure_logging()
 client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
+
+
+def error_code_for_status(status_code: int) -> str:
+    return {
+        400: "bad_request",
+        401: "unauthorized",
+        413: "payload_too_large",
+        415: "unsupported_media_type",
+        422: "validation_error",
+        429: "rate_limited",
+        500: "internal_server_error",
+        502: "upstream_error",
+        503: "upstream_unavailable",
+        504: "upstream_timeout",
+    }.get(status_code, "http_error")
+
+
+def log_event(
+    level: int,
+    message: str,
+    *,
+    step: str,
+    status: str,
+    request: Request | None = None,
+    error_type: str | None = None,
+    duration_ms: float | None = None,
+    exc_info: Any = None,
+) -> None:
+    request_id = request_id_ctx.get()
+    method = request_method_ctx.get()
+    route = request_path_ctx.get()
+    if request is not None:
+        request_id = get_request_id_from_state(request)
+        method = request.method
+        route = request.url.path
+
+    logger.log(
+        level,
+        message,
+        extra={
+            "request_id": request_id,
+            "method": method,
+            "route": route,
+            "step": step,
+            "status": status,
+            "error_type": error_type,
+            "duration_ms": duration_ms,
+        },
+        exc_info=exc_info,
+    )
+
+
+def build_error_response(status_code: int, code: str, message: str, request_id: str) -> JSONResponse:
+    return JSONResponse(
+        status_code=status_code,
+        content={"error": {"code": code, "message": message, "request_id": request_id}},
+        headers={REQUEST_ID_HEADER: request_id},
+    )
+
+
+def get_request_id_from_state(request: Request) -> str:
+    return getattr(request.state, "request_id", request_id_ctx.get())
 
 
 def get_api_key() -> str:
@@ -42,24 +332,70 @@ def is_production_environment() -> bool:
     return render or env == "production"
 
 
+def canonicalize_name(name: str) -> str:
+    normalized = re.sub(r"[^\w\s]", " ", name or "")
+    normalized = re.sub(r"\s+", " ", normalized).strip().lower()
+    return normalized
+
+
+def confidence_rank(value: str | None) -> int:
+    return CONFIDENCE_ORDER.get((value or "").lower(), 0)
+
+
+def normalize_whitespace(text: str) -> str:
+    return re.sub(r"\s+", " ", text or "").strip()
+
+
 def validate_runtime_configuration() -> None:
     api_key = get_api_key()
     if not api_key:
         msg = "Missing required environment variable: KYCLARITY_API_KEY"
         if is_production_environment():
-            logger.critical("%s. Refusing to start in production mode.", msg)
+            log_event(logging.CRITICAL, msg, step="startup", status="failed")
             raise RuntimeError(msg)
-        logger.warning("%s. Continuing in non-production mode.", msg)
+        log_event(logging.WARNING, msg, step="startup", status="degraded")
         return
 
-    logger.info("API key auth is active for /extract endpoint.")
+    log_event(logging.INFO, "API key auth is active for /extract endpoint", step="startup", status="ready")
+    log_event(
+        logging.INFO,
+        f"OpenAI request configuration active (model={OPENAI_MODEL}, service_tier={OPENAI_SERVICE_TIER})",
+        step="startup",
+        status="ready",
+    )
 
-# =============================================================================
-# FASTAPI APP
-# =============================================================================
+
+class RequestContextMiddleware(BaseHTTPMiddleware):
+    async def dispatch(self, request: Request, call_next):
+        request_id = request.headers.get(REQUEST_ID_HEADER) or str(uuid.uuid4())
+        request.state.request_id = request_id
+
+        request_token = request_id_ctx.set(request_id)
+        method_token = request_method_ctx.set(request.method)
+        path_token = request_path_ctx.set(request.url.path)
+        started = time.perf_counter()
+
+        log_event(logging.INFO, "Request started", step="request", status="started")
+        try:
+            response = await call_next(request)
+            duration_ms = (time.perf_counter() - started) * 1000
+            response.headers[REQUEST_ID_HEADER] = request_id
+            log_event(
+                logging.INFO,
+                f"Request completed with status {response.status_code}",
+                step="request",
+                status="completed",
+                duration_ms=duration_ms,
+            )
+            return response
+        finally:
+            request_id_ctx.reset(request_token)
+            request_method_ctx.reset(method_token)
+            request_path_ctx.reset(path_token)
+
 
 app = FastAPI(title="KYClarity Ultra-Fast KYC Backend")
-
+app.add_middleware(RequestContextMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -73,343 +409,654 @@ app.add_middleware(
 async def startup_event() -> None:
     validate_runtime_configuration()
 
-# =============================================================================
-# EXTRACTION — PDF (pdfplumber / OCR)
-# =============================================================================
+
+@app.exception_handler(HTTPException)
+async def http_exception_handler(request: Request, exc: HTTPException) -> JSONResponse:
+    request_id = get_request_id_from_state(request)
+    detail = exc.detail if isinstance(exc.detail, str) else "Request failed."
+    status_code = exc.status_code
+    log_event(
+        logging.WARNING if status_code < 500 else logging.ERROR,
+        detail,
+        step="http_exception",
+        status="failed",
+        request=request,
+        error_type=type(exc).__name__,
+    )
+    return build_error_response(status_code, error_code_for_status(status_code), detail, request_id)
 
 
-def extract_text_with_pdfplumber(pdf_bytes: bytes) -> List[str]:
-    """Seitenweise Text mit pdfplumber extrahieren."""
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
+    request_id = get_request_id_from_state(request)
+    sanitized_errors = [{"loc": err.get("loc"), "msg": err.get("msg"), "type": err.get("type")} for err in exc.errors()]
+    log_event(
+        logging.WARNING,
+        f"Validation failed: {sanitized_errors}",
+        step="validation",
+        status="failed",
+        request=request,
+        error_type=type(exc).__name__,
+    )
+    return build_error_response(422, error_code_for_status(422), "Invalid request payload.", request_id)
+
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+    request_id = get_request_id_from_state(request)
+    log_event(
+        logging.ERROR,
+        "Unhandled internal server error",
+        step="unhandled_exception",
+        status="failed",
+        request=request,
+        error_type=type(exc).__name__,
+        exc_info=True,
+    )
+    return build_error_response(500, "internal_server_error", "Internal server error.", request_id)
+
+
+def extract_text_with_pdfplumber(pdf_bytes: bytes) -> list[str]:
     try:
         with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
             pages = [page.extract_text() or "" for page in pdf.pages]
-        logger.info(
-            "pdfplumber: %d Seiten, %d Zeichen",
-            len(pages),
-            sum(len(p) for p in pages),
-        )
+        log_event(logging.INFO, f"pdfplumber extracted {len(pages)} pages", step="extract_pdf", status="ok")
         return pages
-    except Exception as e:
-        logger.error(f"pdfplumber error: {e}")
+    except Exception:
+        log_event(
+            logging.ERROR,
+            "pdfplumber extraction failed",
+            step="extract_pdf",
+            status="failed",
+            error_type="PDFExtractionError",
+            exc_info=True,
+        )
         return []
 
 
-def extract_text_with_ocr(pdf_bytes: bytes, lang: str = "deu+eng") -> List[str]:
-    """OCR-Fallback mit Tesseract."""
+def extract_text_with_ocr(pdf_bytes: bytes, lang: str = "deu+eng") -> list[str]:
     try:
         images = convert_from_bytes(pdf_bytes)
         texts = [pytesseract.image_to_string(img, lang=lang) for img in images]
-        logger.info(
-            "OCR: %d Seiten, %d Zeichen",
-            len(texts),
-            sum(len(t) for t in texts),
-        )
+        log_event(logging.INFO, f"OCR extracted {len(texts)} pages", step="extract_ocr", status="ok")
         return texts
-    except Exception as e:
-        logger.error(f"OCR error: {e}")
+    except Exception:
+        log_event(
+            logging.ERROR,
+            "OCR extraction failed",
+            step="extract_ocr",
+            status="failed",
+            error_type="OCRExtractionError",
+            exc_info=True,
+        )
         return []
 
 
-def extract_best_text(pdf_bytes: bytes) -> str:
-    """Erst pdfplumber, bei zu wenig Text OCR-Fallback."""
-    plumber_text = "\n".join(extract_text_with_pdfplumber(pdf_bytes))
-    if len(plumber_text.strip()) > 300:
-        logger.info(
-            "extract_best_text: pdfplumber ausreichend (%d Zeichen)",
-            len(plumber_text),
-        )
-        return plumber_text
-
-    logger.info("extract_best_text: pdfplumber zu wenig, OCR-Fallback")
-    ocr_text = "\n".join(extract_text_with_ocr(pdf_bytes))
-    return ocr_text
-
-
-# =============================================================================
-# EXTRACTION — GENERIC (TXT, DOCX, PPTX, IMAGES, …)
-# =============================================================================
-
-
 def extract_text_from_generic_bytes(raw: bytes, filename: str, content_type: str) -> str:
-    """
-    Extrahiert Text aus Nicht-PDF-Dateien (TXT, DOCX, PPTX, Bilder etc.).
-    Fällt bei unbekannten Formaten auf UTF-8-Decode zurück.
-    """
     filename = (filename or "").lower()
     content_type = (content_type or "").lower()
     ext = os.path.splitext(filename)[1]
 
-    # Klar text-basierte Formate
     if ext in {".txt", ".csv", ".json", ".md"} or content_type.startswith("text/"):
         try:
             return raw.decode("utf-8")
         except UnicodeDecodeError:
             return raw.decode("utf-8", errors="ignore")
 
-    # Word (DOCX)
     if ext == ".docx" or content_type == "application/vnd.openxmlformats-officedocument.wordprocessingml.document":
         try:
             from docx import Document
-            doc = Document(io.BytesIO(raw))
-            paragraphs = [p.text for p in doc.paragraphs if p.text.strip()]
-            return "\n".join(paragraphs)
-        except Exception as e:
-            logger.error(f"DOCX-Extraktion fehlgeschlagen: {e}")
 
-    # PowerPoint (PPTX)
+            doc = Document(io.BytesIO(raw))
+            return "\n".join(p.text for p in doc.paragraphs if p.text.strip())
+        except Exception:
+            log_event(
+                logging.ERROR,
+                "DOCX extraction failed",
+                step="extract_docx",
+                status="failed",
+                error_type="DocumentExtractionError",
+                exc_info=True,
+            )
+
     if ext == ".pptx" or content_type == "application/vnd.openxmlformats-officedocument.presentationml.presentation":
         try:
             from pptx import Presentation
+
             prs = Presentation(io.BytesIO(raw))
-            texts: List[str] = []
+            texts: list[str] = []
             for slide in prs.slides:
                 for shape in slide.shapes:
-                    # Viele Shapes (Textboxen, Tabellenzellen etc.) haben ein .text-Attribut
                     if hasattr(shape, "text") and shape.text:
                         texts.append(shape.text)
             return "\n".join(texts)
-        except Exception as e:
-            logger.error(f"PPTX-Extraktion fehlgeschlagen: {e}")
+        except Exception:
+            log_event(
+                logging.ERROR,
+                "PPTX extraction failed",
+                step="extract_pptx",
+                status="failed",
+                error_type="PresentationExtractionError",
+                exc_info=True,
+            )
 
-    # Bilder (JPEG, PNG, etc.) → OCR
     if content_type.startswith("image/") or ext in {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".bmp"}:
         try:
-            image = Image.open(io.BytesIO(raw)).convert("RGB")
-            text = pytesseract.image_to_string(image, lang="deu+eng")
-            return text
-        except Exception as e:
-            logger.error(f"Bild-OCR fehlgeschlagen: {e}")
+            with Image.open(io.BytesIO(raw)) as image:
+                return pytesseract.image_to_string(image.convert("RGB"), lang="deu+eng")
+        except Exception:
+            log_event(
+                logging.ERROR,
+                "Image OCR failed",
+                step="extract_image",
+                status="failed",
+                error_type="ImageExtractionError",
+                exc_info=True,
+            )
 
-    # Fallback: brute-force UTF-8-Decode
     try:
         return raw.decode("utf-8")
     except UnicodeDecodeError:
         return raw.decode("utf-8", errors="ignore")
 
 
-# =============================================================================
-# TEXT → CHUNKS
-# =============================================================================
+def extract_document_segments(raw: bytes, filename: str, content_type: str) -> list[DocumentSegment]:
+    filename_lower = (filename or "").lower()
+    content_type = (content_type or "").lower()
+
+    if filename_lower.endswith(".pdf") or content_type == "application/pdf":
+        pages = extract_text_with_pdfplumber(raw)
+        combined = "\n".join(pages).strip()
+        if len(combined) <= 300:
+            log_event(logging.INFO, "Falling back to OCR", step="extract_best_text", status="fallback")
+            pages = extract_text_with_ocr(raw)
+        else:
+            log_event(logging.INFO, "Using pdfplumber output", step="extract_best_text", status="ok")
+
+        return [
+            DocumentSegment(source_file=filename or None, page=index + 1, text=page_text.strip())
+            for index, page_text in enumerate(pages)
+            if page_text.strip()
+        ]
+
+    text = extract_text_from_generic_bytes(raw, filename_lower, content_type).strip()
+    if not text:
+        return []
+    return [DocumentSegment(source_file=filename or None, page=None, text=text)]
 
 
-def chunk_text(text: str, max_chars: int) -> List[str]:
-    """Splittet Text in Chunks mit max_chars Zeichen-Grenze (zeilenweise)."""
-    chunks: List[str] = []
-    buffer: List[str] = []
-    current_len = 0
+def score_segment_relevance(segment: DocumentSegment) -> int:
+    text = normalize_whitespace(segment.text).lower()
+    if not text:
+        return 0
 
-    for line in text.splitlines():
-        line = line.rstrip("\n")
-        if not line and not buffer:
-            # Leere Zeilen am Anfang ignorieren
+    keyword_groups = {
+        "ownership": ("owner", "ownership", "shareholder", "shares", "beneficial", "ubo", "holding"),
+        "control": ("director", "manager", "managing", "control", "trustee", "settlor", "beneficiary", "board"),
+        "identity": ("passport", "id", "identity", "birth", "nationality", "address", "residence"),
+        "registration": ("register", "registration", "incorporated", "company", "gmbh", "ltd", "inc", "llc"),
+    }
+    score = 0
+    for words in keyword_groups.values():
+        if any(word in text for word in words):
+            score += 2
+
+    if re.search(r"\b\d{1,3}(?:[.,]\d+)?\s*%", text):
+        score += 3
+    if re.search(r"\b(owns?|controls?|director(?:s)?|shareholder(?:s)?)\b", text):
+        score += 3
+    if re.search(r"\b[A-Z][a-z]+ [A-Z][a-z]+\b", segment.text):
+        score += 1
+    if len(text) < 80:
+        score -= 1
+    return score
+
+
+def filter_relevant_segments(segments: list[DocumentSegment]) -> list[DocumentSegment]:
+    relevant = [segment for segment in segments if score_segment_relevance(segment) > 0]
+    if not relevant:
+        log_event(logging.INFO, "Segment pre-filter kept all segments", step="segment_filter", status="fallback")
+        return segments
+    log_event(
+        logging.INFO,
+        f"Segment pre-filter kept {len(relevant)} of {len(segments)} segments",
+        step="segment_filter",
+        status="ok",
+    )
+    return relevant
+
+
+def compute_overlap(text: str, base_overlap_chars: int) -> int:
+    overlap = max(120, min(base_overlap_chars, 180))
+    tail = text[-300:]
+    if not tail:
+        return overlap
+    if not re.search(r"[.!?]\s+[A-Z(\"\[]", tail) or re.search(r"[:;]\s*$", tail):
+        return min(overlap + 80, 260)
+    if tail.count("|") >= 2 or re.search(r"\n[-*]\s", tail):
+        return min(overlap + 60, 240)
+    return overlap
+
+
+def build_segment_block(segment: DocumentSegment) -> str:
+    marker_parts = []
+    if segment.source_file:
+        marker_parts.append(f"source_file={segment.source_file}")
+    marker_parts.append(f"page={segment.page}" if segment.page is not None else "page=null")
+    return f"[{' '.join(marker_parts)}]\n{segment.text.strip()}"
+
+
+def split_text_for_chunking(text: str) -> list[str]:
+    parts = [part.strip() for part in re.split(r"\n\s*\n", text) if part.strip()]
+    return parts or [text.strip()]
+
+
+def dedupe_chunks(chunks: list[DocumentChunk]) -> list[DocumentChunk]:
+    seen: set[str] = set()
+    deduped: list[DocumentChunk] = []
+    for chunk in chunks:
+        normalized = normalize_whitespace(chunk.text).lower()
+        digest = hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+        if digest in seen:
             continue
-
-        if current_len + len(line) + 1 > max_chars and buffer:
-            chunks.append("\n".join(buffer))
-            buffer = []
-            current_len = 0
-
-        buffer.append(line)
-        current_len += len(line) + 1
-
-    if buffer:
-        chunks.append("\n".join(buffer))
-
-    logger.info("Total chunks created: %d", len(chunks))
-    return chunks
-
-
-# =============================================================================
-# LLM PROMPTS
-# =============================================================================
-
-CHUNK_PROMPT = """
-You will receive a chunk of a long corporate/ownership document.
-Extract ONLY:
-
-1. entities
-2. relationships
-
-Return valid JSON:
-{
-  "entities": [...],
-  "relationships": [...]
-}
-
-No explanations. No comments. JSON only.
-"""
-
-UBO_PROMPT = """
-You will receive two arrays:
-1. entities
-2. relationships
-
-Your task:
-- compute UBOs
-- compute ownership/control chains
-- detect ambiguities
-- produce final KYC graph
-
-Return valid JSON:
-{
-  "entities": [...],
-  "relationships": [...],
-  "ubo_analysis": {
-    "ubo_list": [...],
-    "chains": [...],
-    "notes": [...]
-  }
-}
-
-No explanations. No comments. JSON only.
-"""
-
-
-# =============================================================================
-# LLM CALLS
-# =============================================================================
-
-
-async def llm_process_chunk(chunk_text: str) -> Dict[str, Any]:
-    """Verarbeitet einen Chunk mit GPT-5.2 und gibt Entities/Relationships zurück."""
-
-    def _call():
-        response = client.chat.completions.create(
-            model=FINAL_MODEL,
-            response_format={"type": "json_object"},
-            temperature=0,
-            messages=[
-                {"role": "system", "content": CHUNK_PROMPT},
-                {"role": "user", "content": chunk_text},
-            ],
+        seen.add(digest)
+        deduped.append(chunk)
+    if len(deduped) != len(chunks):
+        log_event(
+            logging.INFO,
+            f"Suppressed {len(chunks) - len(deduped)} duplicate chunks",
+            step="chunk_dedupe",
+            status="ok",
         )
-        return response.choices[0].message.content or ""
+    return deduped
 
-    raw = await run_in_threadpool(_call)
 
+def adaptive_chunk_segments(
+    segments: list[DocumentSegment],
+    *,
+    target_chars: int,
+    max_chars: int,
+    overlap_chars: int,
+) -> list[DocumentChunk]:
+    chunks: list[DocumentChunk] = []
+    current_parts: list[str] = []
+    current_len = 0
+    current_source: str | None = None
+    current_page: int | None = None
+
+    def flush() -> None:
+        nonlocal current_parts, current_len, current_source, current_page
+        if not current_parts:
+            return
+        chunk_text = "\n\n".join(part for part in current_parts if part.strip()).strip()
+        if not chunk_text:
+            current_parts = []
+            current_len = 0
+            return
+        chunks.append(DocumentChunk(source_file=current_source, page=current_page, text=chunk_text))
+        overlap_len = compute_overlap(chunk_text, overlap_chars)
+        overlap_text = chunk_text[-overlap_len:].strip() if overlap_len > 0 else ""
+        current_parts = [overlap_text] if overlap_text else []
+        current_len = len(overlap_text)
+
+    for segment in segments:
+        segment_blocks = split_text_for_chunking(build_segment_block(segment))
+        if current_source != segment.source_file and current_parts:
+            flush()
+        if current_source != segment.source_file:
+            current_parts = []
+            current_len = 0
+            current_source = segment.source_file
+            current_page = segment.page
+
+        for block in segment_blocks:
+            block_len = len(block)
+            if current_len and current_len + block_len > max_chars:
+                flush()
+                current_source = segment.source_file
+                current_page = segment.page
+
+            if block_len > max_chars:
+                sentences = [piece.strip() for piece in re.split(r"(?<=[.!?])\s+", block) if piece.strip()]
+                sentence_buffer: list[str] = []
+                sentence_len = 0
+                for sentence in sentences:
+                    if sentence_buffer and sentence_len + len(sentence) + 1 > target_chars:
+                        current_parts.append(" ".join(sentence_buffer))
+                        current_len += sentence_len
+                        flush()
+                        current_source = segment.source_file
+                        current_page = segment.page
+                        sentence_buffer = []
+                        sentence_len = 0
+                    sentence_buffer.append(sentence)
+                    sentence_len += len(sentence) + 1
+                if sentence_buffer:
+                    block = " ".join(sentence_buffer)
+                    block_len = len(block)
+
+            current_parts.append(block)
+            current_len += block_len + 2
+            if current_page is None:
+                current_page = segment.page
+            if current_len >= target_chars:
+                flush()
+                current_source = segment.source_file
+                current_page = segment.page
+
+    flush()
+    deduped = dedupe_chunks(chunks)
+    log_event(logging.INFO, f"Created {len(deduped)} chunks", step="chunk_text", status="ok")
+    return deduped
+
+
+def _extract_message_content(response: Any) -> str:
+    if getattr(response, "output_text", None):
+        return response.output_text
     try:
-        data = json.loads(raw)
-        if not isinstance(data, dict):
-            raise ValueError("Chunk result is not a JSON object")
-        return data
-    except Exception as e:
-        logger.error("Failed to parse chunk JSON: %s; raw start: %r", e, raw[:400])
-        # Fallback: leere Struktur
-        return {"entities": [], "relationships": []}
+        output_items = getattr(response, "output", []) or []
+        for item in output_items:
+            if getattr(item, "type", None) == "message":
+                for content in getattr(item, "content", []) or []:
+                    if getattr(content, "type", None) in {"output_text", "text"}:
+                        text = getattr(content, "text", None)
+                        if text:
+                            return text
+        raise ValueError("Upstream response missing text output")
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError) as exc:
+        raise ValueError("Upstream response missing text output") from exc
 
 
-def _normalize_entity(e: Any) -> Dict[str, Any] | None:
-    """
-    Stellt sicher, dass wir ein Dict haben.
-    - Strings, die JSON enthalten, werden geparst.
-    - Alles andere wird verworfen.
-    """
-    if isinstance(e, dict):
-        return e
-    if isinstance(e, str):
-        # Versuch: vielleicht ist es ein JSON-String
+def build_json_schema(schema_model: type[BaseModel], schema_name: str) -> dict[str, Any]:
+    return {
+        "type": "json_schema",
+        "name": schema_name,
+        "schema": schema_model.model_json_schema(),
+        "strict": True,
+    }
+
+
+def call_openai_structured(
+    *,
+    instructions: str,
+    input_text: str,
+    schema_model: type[BaseModel],
+    schema_name: str,
+    step: str,
+) -> str:
+    started = time.perf_counter()
+    try:
+        response = client.responses.create(
+            model=OPENAI_MODEL,
+            service_tier=OPENAI_SERVICE_TIER,
+            temperature=0,
+            timeout=OPENAI_TIMEOUT_SECONDS,
+            instructions=instructions,
+            input=input_text,
+            text={"format": build_json_schema(schema_model, schema_name)},
+            prompt_cache_key=f"kyclarity:{step}:{OPENAI_MODEL}",
+            prompt_cache_retention=OPENAI_PROMPT_CACHE_RETENTION,
+        )
+        raw = _extract_message_content(response)
+        duration_ms = (time.perf_counter() - started) * 1000
+        log_event(
+            logging.INFO,
+            f"Upstream call succeeded (model={OPENAI_MODEL}, service_tier={OPENAI_SERVICE_TIER})",
+            step=step,
+            status="ok",
+            duration_ms=duration_ms,
+        )
+        return raw
+    except APITimeoutError as exc:
+        duration_ms = (time.perf_counter() - started) * 1000
+        log_event(
+            logging.ERROR,
+            "Upstream timeout",
+            step=step,
+            status="failed",
+            error_type=type(exc).__name__,
+            duration_ms=duration_ms,
+            exc_info=True,
+        )
+        raise HTTPException(status_code=504, detail="Upstream timeout during document analysis.") from exc
+    except APIConnectionError as exc:
+        duration_ms = (time.perf_counter() - started) * 1000
+        log_event(
+            logging.ERROR,
+            "Upstream connection failure",
+            step=step,
+            status="failed",
+            error_type=type(exc).__name__,
+            duration_ms=duration_ms,
+            exc_info=True,
+        )
+        raise HTTPException(status_code=503, detail="Upstream connection error during document analysis.") from exc
+    except APIStatusError as exc:
+        duration_ms = (time.perf_counter() - started) * 1000
+        log_event(
+            logging.ERROR,
+            f"Upstream returned status {exc.status_code}",
+            step=step,
+            status="failed",
+            error_type=type(exc).__name__,
+            duration_ms=duration_ms,
+            exc_info=True,
+        )
+        raise HTTPException(status_code=502, detail="Upstream service returned an error.") from exc
+    except OpenAIError as exc:
+        duration_ms = (time.perf_counter() - started) * 1000
+        log_event(
+            logging.ERROR,
+            "Unexpected upstream error",
+            step=step,
+            status="failed",
+            error_type=type(exc).__name__,
+            duration_ms=duration_ms,
+            exc_info=True,
+        )
+        raise HTTPException(status_code=502, detail="Unexpected upstream service error.") from exc
+    except ValueError as exc:
+        duration_ms = (time.perf_counter() - started) * 1000
+        log_event(
+            logging.ERROR,
+            str(exc),
+            step=step,
+            status="failed",
+            error_type=type(exc).__name__,
+            duration_ms=duration_ms,
+            exc_info=True,
+        )
+        raise HTTPException(status_code=502, detail="Invalid upstream response.") from exc
+
+
+def validate_structured_payload(raw: str, schema: type[BaseModel], *, step: str) -> BaseModel:
+    if not raw or not raw.strip():
+        raise ValueError("Upstream response was empty")
+    data = json.loads(raw)
+    if not isinstance(data, dict):
+        raise ValueError("Upstream response was not a JSON object")
+    return schema.model_validate(data)
+
+
+async def retry_openai_call(
+    *,
+    instructions: str,
+    input_text: str,
+    schema: type[BaseModel],
+    schema_name: str,
+    step: str,
+) -> BaseModel:
+    current_input = input_text
+    last_exc: Exception | None = None
+
+    for attempt in range(OPENAI_MAX_RETRIES + 1):
+        raw = await run_in_threadpool(
+            call_openai_structured,
+            instructions=instructions,
+            input_text=current_input,
+            schema_model=schema,
+            schema_name=schema_name,
+            step=step,
+        )
         try:
-            parsed = json.loads(e)
-            if isinstance(parsed, dict):
-                return parsed
-        except Exception:
-            logger.warning("Skipping non-dict entity string: %r", e[:120])
-            return None
-    logger.warning("Skipping non-dict entity of type %s", type(e))
-    return None
+            return validate_structured_payload(raw, schema, step=step)
+        except (ValidationError, ValueError, json.JSONDecodeError) as exc:
+            last_exc = exc
+            log_event(
+                logging.WARNING,
+                f"Structured validation failed on attempt {attempt + 1}: {str(exc)}",
+                step=f"{step}_validate",
+                status="retrying" if attempt < OPENAI_MAX_RETRIES else "failed",
+                error_type=type(exc).__name__,
+            )
+            if attempt >= OPENAI_MAX_RETRIES:
+                break
+            current_input = (
+                f"{input_text}\n\nRetry instruction: The previous output failed schema validation. "
+                "Return only the exact required JSON object and do not omit required fields."
+            )
+
+    raise HTTPException(status_code=502, detail="Invalid upstream response.") from last_exc
 
 
-def merge_entities(list_of_lists: List[List[Dict]]) -> List[Dict]:
-    """Führt Entities aus allen Chunks zusammen (Key: name+type), robust gegen kaputte Einträge."""
-    merged: Dict[tuple, Dict] = {}
-    skipped = 0
+def normalize_entity(entity: Entity) -> Entity:
+    payload = entity.model_dump()
+    payload["canonical_name"] = canonicalize_name(entity.canonical_name or entity.name)
+    payload["name"] = re.sub(r"\s+", " ", entity.name).strip()
+    return Entity.model_validate(payload)
 
-    for block in list_of_lists:
-        for raw_e in block:
-            e = _normalize_entity(raw_e)
-            if e is None:
-                skipped += 1
-                continue
 
-            name = str(e.get("name", "")).strip().lower()
-            etype = str(e.get("type", "")).strip()
-            key = (name, etype)
+def normalize_relationship(relationship: Relationship) -> Relationship:
+    payload = relationship.model_dump()
+    payload["from_entity_name"] = re.sub(r"\s+", " ", relationship.from_entity_name).strip()
+    payload["to_entity_name"] = re.sub(r"\s+", " ", relationship.to_entity_name).strip()
+    return Relationship.model_validate(payload)
 
-            if key not in merged:
-                merged[key] = e
 
-    logger.info("Merged entities: %d (skipped: %d)", len(merged), skipped)
+def choose_preferred_value(current: Any, candidate: Any) -> Any:
+    if current in (None, "", []):
+        return candidate
+    if candidate in (None, "", []):
+        return current
+    if isinstance(current, str) and isinstance(candidate, str):
+        return candidate if len(candidate) > len(current) else current
+    if isinstance(current, list) and isinstance(candidate, list):
+        return candidate if len(candidate) > len(current) else current
+    return current
+
+
+def merge_entity_pair(current: Entity, candidate: Entity) -> Entity:
+    chosen = candidate if confidence_rank(candidate.confidence) > confidence_rank(current.confidence) else current
+    fallback = current if chosen is candidate else candidate
+    payload = chosen.model_dump()
+    for field in ("jurisdiction", "registration_number", "address", "source_file", "page"):
+        payload[field] = choose_preferred_value(payload.get(field), getattr(fallback, field))
+    payload["evidence_text"] = choose_preferred_value(payload.get("evidence_text"), fallback.evidence_text)
+    payload["name"] = choose_preferred_value(payload.get("name"), fallback.name)
+    payload["entity_id"] = choose_preferred_value(payload.get("entity_id"), fallback.entity_id)
+    return Entity.model_validate(payload)
+
+
+def merge_relationship_pair(current: Relationship, candidate: Relationship) -> Relationship:
+    chosen = candidate if confidence_rank(candidate.confidence) > confidence_rank(current.confidence) else current
+    fallback = current if chosen is candidate else candidate
+    payload = chosen.model_dump()
+    for field in ("ownership_percent", "source_file", "page"):
+        payload[field] = choose_preferred_value(payload.get(field), getattr(fallback, field))
+    payload["evidence_text"] = choose_preferred_value(payload.get("evidence_text"), fallback.evidence_text)
+    payload["relationship_id"] = choose_preferred_value(payload.get("relationship_id"), fallback.relationship_id)
+    return Relationship.model_validate(payload)
+
+
+def merge_entities(entities: list[Entity]) -> list[Entity]:
+    merged: dict[tuple[str, str], Entity] = {}
+    for entity in entities:
+        normalized = normalize_entity(entity)
+        key = (normalized.canonical_name, normalized.entity_type)
+        merged[key] = merge_entity_pair(merged[key], normalized) if key in merged else normalized
+    log_event(logging.INFO, f"Merged {len(merged)} entities", step="merge_entities", status="ok")
     return list(merged.values())
 
 
-def _normalize_relationship(r: Any) -> Dict[str, Any] | None:
-    """Wie _normalize_entity, nur für Relationships."""
-    if isinstance(r, dict):
-        return r
-    if isinstance(r, str):
-        try:
-            parsed = json.loads(r)
-            if isinstance(parsed, dict):
-                return parsed
-        except Exception:
-            logger.warning("Skipping non-dict relationship string: %r", r[:120])
-            return None
-    logger.warning("Skipping non-dict relationship of type %s", type(r))
-    return None
+def merge_relationships(relationships: list[Relationship]) -> list[Relationship]:
+    merged: dict[tuple[str, str, str, float | None], Relationship] = {}
+    for relationship in relationships:
+        normalized = normalize_relationship(relationship)
+        key = (
+            canonicalize_name(normalized.from_entity_name),
+            canonicalize_name(normalized.to_entity_name),
+            normalized.relationship_type,
+            normalized.ownership_percent,
+        )
+        merged[key] = merge_relationship_pair(merged[key], normalized) if key in merged else normalized
+    log_event(logging.INFO, f"Merged {len(merged)} relationships", step="merge_relationships", status="ok")
+    return list(merged.values())
 
 
-def merge_relationships(list_of_lists: List[List[Dict]]) -> List[Dict]:
-    """Führt Relationships aus allen Chunks zusammen, robust gegen kaputte Einträge."""
-    merged: List[Dict] = []
-    skipped = 0
+async def llm_process_chunk(chunk: DocumentChunk) -> ChunkExtractionResult:
+    user_content = (
+        "Document chunk metadata:\n"
+        f"- source_file: {chunk.source_file or 'null'}\n"
+        f"- primary_page: {chunk.page if chunk.page is not None else 'null'}\n\n"
+        "Document chunk:\n"
+        f"{chunk.text}"
+    )
+    result = await retry_openai_call(
+        instructions=CHUNK_PROMPT,
+        input_text=user_content,
+        schema=ChunkExtractionResult,
+        schema_name="chunk_extraction_result",
+        step="llm_chunk",
+    )
 
-    for block in list_of_lists:
-        for raw_r in block:
-            r = _normalize_relationship(raw_r)
-            if r is None:
-                skipped += 1
-                continue
-            merged.append(r)
-
-    logger.info("Merged relationships: %d (skipped: %d)", len(merged), skipped)
-    return merged
+    normalized_entities = [normalize_entity(entity) for entity in result.entities]
+    normalized_relationships = [normalize_relationship(relationship) for relationship in result.relationships]
+    return ChunkExtractionResult(
+        entities=normalized_entities,
+        relationships=normalized_relationships,
+        ambiguities=result.ambiguities,
+    )
 
 
-async def llm_final_ubo(entities: List[Dict], relationships: List[Dict]) -> Dict:
-    """Finaler GPT-5.2-Call für UBO-Analyse und Gesamtgraph."""
+def enrich_missing_provenance(result: ChunkExtractionResult, chunk: DocumentChunk) -> ChunkExtractionResult:
+    entities = []
+    for entity in result.entities:
+        payload = entity.model_dump()
+        payload["source_file"] = payload.get("source_file") or chunk.source_file
+        payload["page"] = payload.get("page") if payload.get("page") is not None else chunk.page
+        entities.append(Entity.model_validate(payload))
 
+    relationships = []
+    for relationship in result.relationships:
+        payload = relationship.model_dump()
+        payload["source_file"] = payload.get("source_file") or chunk.source_file
+        payload["page"] = payload.get("page") if payload.get("page") is not None else chunk.page
+        relationships.append(Relationship.model_validate(payload))
+
+    return ChunkExtractionResult(entities=entities, relationships=relationships, ambiguities=result.ambiguities)
+
+
+async def llm_final_ubo(entities: list[Entity], relationships: list[Relationship], ambiguities: list[str]) -> FinalUBOResult:
     payload = {
-        "entities": entities,
-        "relationships": relationships,
+        "entities": [entity.model_dump(mode="json") for entity in entities],
+        "relationships": [relationship.model_dump(mode="json") for relationship in relationships],
+        "ambiguities": ambiguities,
     }
+    result = await retry_openai_call(
+        instructions=UBO_PROMPT,
+        input_text=json.dumps(payload, ensure_ascii=False),
+        schema=FinalUBOResult,
+        schema_name="final_ubo_result",
+        step="llm_final",
+    )
+    merged_entities = merge_entities(result.entities)
+    merged_relationships = merge_relationships(result.relationships)
+    return FinalUBOResult(
+        entities=merged_entities,
+        relationships=merged_relationships,
+        ubo_analysis=result.ubo_analysis,
+    )
 
-    def _call():
-        response = client.chat.completions.create(
-            model=FINAL_MODEL,
-            response_format={"type": "json_object"},
-            temperature=0,
-            messages=[
-                {"role": "system", "content": UBO_PROMPT},
-                {"role": "user", "content": json.dumps(payload)},
-            ],
-        )
-        return response.choices[0].message.content or ""
-
-    txt = await run_in_threadpool(_call)
-
-    try:
-        return json.loads(txt)
-    except Exception as e:
-        logger.error("Failed to parse final UBO JSON: %s; raw start: %r", e, txt[:400])
-        raise HTTPException(
-            status_code=500,
-            detail="Fehler bei der finalen UBO-Auswertung (kein gültiges JSON).",
-        )
-
-
-# =============================================================================
-# API ENDPOINTS
-# =============================================================================
 
 def require_api_key(
     x_api_key: str | None = Header(default=None, alias="X-API-Key"),
@@ -417,77 +1064,112 @@ def require_api_key(
 ) -> None:
     api_key = get_api_key()
     if not api_key:
-        raise HTTPException(
-            status_code=500,
-            detail="Server misconfigured: missing KYCLARITY_API_KEY",
-        )
+        raise HTTPException(status_code=500, detail="Server misconfigured: missing KYCLARITY_API_KEY")
+
     token = None
     if x_api_key:
         token = x_api_key.strip()
     elif authorization and authorization.lower().startswith("bearer "):
         token = authorization.split(None, 1)[1].strip()
+
     if not token or not secrets.compare_digest(token, api_key):
-        logger.warning("Unauthorized request to /extract (invalid or missing API key)")
+        log_event(logging.WARNING, "Unauthorized request", step="auth", status="failed")
         raise HTTPException(status_code=401, detail="Invalid or missing API key")
 
 
+def validate_upload(file: UploadFile, raw: bytes) -> None:
+    filename = file.filename or ""
+    content_type = (file.content_type or "").lower()
+    ext = os.path.splitext(filename.lower())[1]
+
+    if not filename.strip():
+        raise HTTPException(status_code=400, detail="Uploaded file is missing a filename.")
+    if not raw:
+        raise HTTPException(status_code=400, detail=f"Uploaded file '{filename}' is empty.")
+    if len(raw) > MAX_UPLOAD_SIZE_BYTES:
+        raise HTTPException(status_code=413, detail=f"Uploaded file '{filename}' exceeds the maximum allowed size.")
+    if ext not in ALLOWED_EXTENSIONS:
+        raise HTTPException(status_code=415, detail=f"Uploaded file '{filename}' has an unsupported file type.")
+    if content_type and content_type not in ALLOWED_CONTENT_TYPES and not content_type.startswith("text/"):
+        raise HTTPException(status_code=415, detail=f"Uploaded file '{filename}' has an unsupported content type.")
+
+
+async def read_upload_bytes(file: UploadFile) -> bytes:
+    try:
+        raw = await file.read()
+    except Exception as exc:
+        log_event(
+            logging.ERROR,
+            "Failed to read uploaded file",
+            step="upload_read",
+            status="failed",
+            error_type=type(exc).__name__,
+            exc_info=True,
+        )
+        raise HTTPException(status_code=400, detail="Failed to read uploaded file.") from exc
+    finally:
+        try:
+            await file.close()
+        except Exception as exc:
+            log_event(
+                logging.WARNING,
+                "Failed to close uploaded file stream",
+                step="upload_close",
+                status="failed",
+                error_type=type(exc).__name__,
+            )
+    return raw
+
+
 @app.post("/extract", dependencies=[Depends(require_api_key)])
-async def extract(files: List[UploadFile] = File(...)):
-    """
-    Nimmt ein oder mehrere Dateien entgegen, extrahiert Text (PDF, TXT, DOCX, PPTX, Bilder),
-    chunked ihn, ruft GPT-5.2 parallel auf und berechnet danach final die UBO-Struktur.
-    Antwortformat ist kompatibel zum Frontend: {"json": "<pretty JSON string>"}.
-    """
+async def extract(files: list[UploadFile] = File(...)):
     if not files:
         raise HTTPException(status_code=400, detail="No files uploaded.")
 
-    # 1) Text extrahieren
-    full_text = ""
-    for f in files:
-        raw = await f.read()
-        filename_lower = (f.filename or "").lower()
-        content_type = (f.content_type or "").lower()
+    segments: list[DocumentSegment] = []
+    for uploaded_file in files:
+        raw = await read_upload_bytes(uploaded_file)
+        validate_upload(uploaded_file, raw)
+        filename = uploaded_file.filename or ""
+        content_type = (uploaded_file.content_type or "").lower()
+        log_event(
+            logging.INFO,
+            f"Processing upload '{filename.lower()}' ({len(raw)} bytes)",
+            step="upload_validate",
+            status="ok",
+        )
+        segments.extend(extract_document_segments(raw, filename, content_type))
 
-        if filename_lower.endswith(".pdf") or content_type == "application/pdf":
-            text = extract_best_text(raw)
-        else:
-            text = extract_text_from_generic_bytes(raw, filename_lower, content_type)
+    if not segments:
+        raise HTTPException(status_code=400, detail="No extractable text found in uploaded files.")
 
-        full_text += "\n" + text
+    filtered_segments = filter_relevant_segments(segments)
+    chunks = adaptive_chunk_segments(
+        filtered_segments,
+        target_chars=min(CHUNK_TARGET_CHARS, CHUNK_MAX_CHARS),
+        max_chars=min(CHUNK_MAX_CHARS, CHUNK_CHAR_LIMIT),
+        overlap_chars=CHUNK_OVERLAP_CHARS,
+    )
+    if not chunks:
+        raise HTTPException(status_code=400, detail="No processable document content found.")
 
-    if len(full_text.strip()) < 10:
-        raise HTTPException(status_code=400, detail="Kein Text extrahierbar.")
-
-    # 2) Chunking
-    chunks = chunk_text(full_text, CHUNK_CHAR_LIMIT)
-
-    # 3) Parallele Chunk-Verarbeitung (Entities + Relationships)
     sem = asyncio.Semaphore(PARALLEL_LLM_CALLS)
 
-    async def guarded_chunk_call(c: str) -> Dict[str, Any]:
+    async def guarded_chunk_call(chunk: DocumentChunk) -> ChunkExtractionResult:
         async with sem:
-            return await llm_process_chunk(c)
+            result = await llm_process_chunk(chunk)
+            return enrich_missing_provenance(result, chunk)
 
-    tasks = [guarded_chunk_call(c) for c in chunks]
-    results = await asyncio.gather(*tasks)
+    results = await asyncio.gather(*(guarded_chunk_call(chunk) for chunk in chunks))
+    merged_entities = merge_entities([entity for result in results for entity in result.entities])
+    merged_relationships = merge_relationships([relationship for result in results for relationship in result.relationships])
+    ambiguities = [ambiguity for result in results for ambiguity in result.ambiguities]
 
-    all_entities_lists = [r.get("entities", []) for r in results]
-    all_relationship_lists = [r.get("relationships", []) for r in results]
+    final_output = await llm_final_ubo(merged_entities, merged_relationships, ambiguities)
+    payload = final_output.model_dump(mode="json")
 
-    flat_entities = merge_entities(all_entities_lists)
-    flat_relationships = merge_relationships(all_relationship_lists)
-
-    # 4) Finaler UBO-Lauf
-    final_output = await llm_final_ubo(flat_entities, flat_relationships)
-
-    # Frontend-kompatibel: JSON als String im Feld "json"
-    pretty = json.dumps(final_output, ensure_ascii=False, indent=2)
-    return JSONResponse({"json": pretty})
-
-
-# =============================================================================
-# ROOT
-# =============================================================================
+    log_event(logging.INFO, "Extraction completed", step="response", status="ok")
+    return JSONResponse(payload, headers={REQUEST_ID_HEADER: request_id_ctx.get()})
 
 
 @app.get("/")
