@@ -31,6 +31,15 @@ from PIL import Image
 from pydantic import BaseModel, ValidationError
 from starlette.middleware.base import BaseHTTPMiddleware
 
+from config.jurisdictions import (
+    CAPITAL_LABEL_PATTERNS as CONFIG_CAPITAL_LABEL_PATTERNS,
+    JURISDICTIONS_CONFIG,
+    OWNERSHIP_TERMS,
+    detect_legal_form,
+    extract_registration_number_with_jurisdiction,
+    infer_jurisdiction,
+    strip_person_titles,
+)
 from parsers import share_capital as share_capital_parser
 from schemas import ChunkExtractionResult, Entity, FinalUBOResult, Relationship
 
@@ -94,22 +103,35 @@ ALLOWED_CONTENT_TYPES = {
 CONFIDENCE_ORDER = {"high": 3, "medium": 2, "low": 1}
 PERSON_SUFFIX_TOKENS = {"jr", "sr", "ii", "iii", "iv"}
 COMPANY_SUFFIX_PATTERN = re.compile(
-    r"\b(gmbh|mbh|ag|ltd|limited|llc|inc|incorporated|corp|corporation|plc|sa|sarl|oy|ab|kg|kgaa|bv|nv)\b"
+    r"\b("
+    + "|".join(
+        re.escape(form).replace(r"\ ", r"\s+")
+        for form in sorted(
+            {
+                *[form for profile in JURISDICTIONS_CONFIG.values() for form in profile.legal_forms],
+                "mbh",
+                "ltd",
+                "limited",
+                "llc",
+                "inc",
+                "incorporated",
+                "corp",
+                "corporation",
+                "plc",
+                "oy",
+                "ab",
+                "kgaa",
+                "bv",
+                "nv",
+            },
+            key=len,
+            reverse=True,
+        )
+    )
+    + r")\b",
+    re.I,
 )
-CAPITAL_LABEL_PATTERNS = (
-    r"stammkapital",
-    r"grundkapital",
-    r"\bkapital\b",
-    r"share capital",
-    r"issued capital",
-    r"subscribed capital",
-    r"paid[\s-]?in capital",
-    r"registered capital",
-    r"capital social",
-    r"capitale sociale",
-    r"capital stock",
-    r"nominal capital",
-)
+CAPITAL_LABEL_PATTERNS = CONFIG_CAPITAL_LABEL_PATTERNS
 CONTRIBUTION_HEADER_PATTERNS = (
     r"gesellschafter/?in.*stammeinlage",
     r"shareholders?.*(capital|contribution|holding|ownership)",
@@ -163,6 +185,7 @@ You must pay special attention to:
 - foundation and trust control roles
 - beneficial ownership statements
 - directors / trustees / beneficiaries only where explicitly stated
+- multilingual corporate register documents across Austria, Germany, Switzerland, Luxembourg, Liechtenstein, and similar jurisdictions
 
 Hard rules:
 - Do not invent facts.
@@ -216,6 +239,9 @@ Ownership extraction guidance:
 - When possible, evidence_text for a relationship should include both the owner name, owned entity, and the percentage.
 - If the source shows a role without an explicit percentage, use the matching role relationship type and keep ownership_percent null.
 - For diagrams: company boxes are legal entities, person boxes are natural persons, arrows/lines imply relationships, and labels such as GF, Kommanditist, Stiftungsvorstand, Begünstigter, Stifter, Aufsichtsrat must be mapped to the closest supported relationship type.
+- Recognize international legal forms such as GmbH, AG, KG, OG, OHG, e.K., Verein, Privatstiftung, Stiftung, S.à r.l., S.A., S.C.A., SPF, Fondation, Anstalt.
+- Recognize registration numbers such as FN, HRB, HRA, CHE, RCS, and FL references when visible.
+- Support multilingual role labels such as Geschäftsführer, Vorstand, Aufsichtsrat, director, board member, trustee, beneficiary, administrateur, bénéficiaire.
 - If a diagram relationship is unclear, keep the ambiguity in ambiguities instead of guessing.
 
 For entities, return objects with:
@@ -549,7 +575,7 @@ def normalize_company_suffixes(name: str) -> str:
 
 
 def normalize_person_name(name: str) -> str:
-    normalized = transliterate_text(name)
+    normalized = transliterate_text(strip_person_titles(name))
     normalized = re.sub(r"[^\w\s]", " ", normalized)
     normalized = normalize_whitespace(normalized)
     return normalized
@@ -573,9 +599,9 @@ def person_core_name(name: str) -> str:
 def extract_ownership_row_hints(text: str) -> list[str]:
     hints: list[str] = []
     patterns = [
-        r"\b.+?\b(?:owns?|holds?)\s+\d{1,3}(?:[.,]\d+)?\s*(?:%|percent)\s+(?:of\s+)?\b.+",
+        r"\b.+?\b(?:owns?|holds?|h[aä]lt|detient|détient)\s+\d{1,3}(?:[.,]\d+)?\s*(?:%|percent|prozent)\s+(?:of\s+)?\b.+",
         r"\b.+?\bis\s+\d{1,3}(?:[.,]\d+)?\s*(?:%|percent)\s+owned by\b.+",
-        r"\bshareholder\b.{0,40}\d{1,3}(?:[.,]\d+)?\s*(?:%|percent)",
+        r"\b(?:shareholder|gesellschafter|participation)\b.{0,40}\d{1,3}(?:[.,]\d+)?\s*(?:%|percent|prozent)",
         r".+\|\s*\d{1,3}(?:[.,]\d+)?\s*%\s*(?:\|.+)?",
     ]
     for line in text.splitlines():
@@ -706,8 +732,15 @@ def strip_person_birth_details(name: str) -> str:
 
 
 def extract_registration_number(text: str) -> str | None:
-    match = re.search(r"\bFN\s*([0-9]{1,8}[a-z]?)\b", text or "", re.I)
-    return f"FN {match.group(1).upper()}" if match else None
+    registration_number, _ = extract_registration_number_with_jurisdiction(text)
+    return registration_number
+
+
+def detect_entity_jurisdiction(entity: Entity) -> str | None:
+    return (
+        entity.jurisdiction
+        or infer_jurisdiction(entity.registration_number, entity.name, entity.evidence_text)
+    )
 
 
 def extract_share_capital(segments: list[DocumentSegment]) -> tuple[float | None, str | None]:
@@ -723,9 +756,9 @@ def normalize_person_entity(entity: Entity) -> Entity:
     if entity.entity_type != "person":
         return entity
     payload = entity.model_dump()
-    cleaned_name = strip_person_birth_details(entity.name)
+    cleaned_name = strip_person_birth_details(strip_person_titles(entity.name))
     payload["name"] = cleaned_name or entity.name
-    payload["canonical_name"] = canonicalize_name(strip_person_birth_details(entity.canonical_name or entity.name))
+    payload["canonical_name"] = canonicalize_name(strip_person_birth_details(strip_person_titles(entity.canonical_name or entity.name)))
     return Entity.model_validate(payload)
 
 
@@ -1147,19 +1180,61 @@ def score_segment_relevance(segment: DocumentSegment) -> int:
             "stake",
             "parent company",
             "subsidiary",
+            "anteil",
+            "beteiligung",
+            "gesellschafter",
+            "hält",
+            "haelt",
+            "participation",
+            "detient",
+            "détient",
         ),
-        "control": ("director", "manager", "managing", "control", "trustee", "settlor", "beneficiary", "board"),
+        "control": (
+            "director",
+            "manager",
+            "managing",
+            "control",
+            "trustee",
+            "settlor",
+            "beneficiary",
+            "board",
+            "geschäftsführer",
+            "geschaeftsfuehrer",
+            "vorstand",
+            "aufsichtsrat",
+            "administrateur",
+            "bénéficiaire",
+            "beneficiaire",
+        ),
         "identity": ("passport", "id", "identity", "birth", "nationality", "address", "residence"),
-        "registration": ("register", "registration", "incorporated", "company", "gmbh", "ltd", "inc", "llc"),
+        "registration": (
+            "register",
+            "registration",
+            "incorporated",
+            "company",
+            "gmbh",
+            "ltd",
+            "inc",
+            "llc",
+            "ag",
+            "kg",
+            "ohg",
+            "verein",
+            "anstalt",
+            "s.à r.l.",
+            "sa",
+            "spf",
+            "fondation",
+        ),
     }
     score = 0
     for words in keyword_groups.values():
-        if any(word in text for word in words):
+        if any(re.search(r"\b" + re.escape(word) + r"\b", text, re.I) for word in words):
             score += 2
 
     if re.search(r"\b\d{1,3}(?:[.,]\d+)?\s*%", text):
         score += 3
-    if re.search(r"\b(owns?|controls?|director(?:s)?|shareholder(?:s)?|stake|equity|capital|quota)\b", text):
+    if re.search(r"\b(owns?|controls?|director(?:s)?|shareholder(?:s)?|stake|equity|capital|quota|anteil|beteiligung|gesellschafter|detient|détient)\b", text):
         score += 3
     if re.search(r"\b\d{1,3}(?:[.,]\d+)?\s*(percent|%)\b", text):
         score += 2
@@ -1638,10 +1713,11 @@ def normalize_entity(entity: Entity) -> Entity:
     payload = entity.model_dump()
     normalized_name = re.sub(r"\s+", " ", entity.name).strip()
     if entity.entity_type == "person":
-        normalized_name = strip_person_birth_details(normalized_name) or normalized_name
+        normalized_name = strip_person_birth_details(strip_person_titles(normalized_name)) or normalized_name
     payload["name"] = normalized_name
-    payload["canonical_name"] = canonicalize_name(strip_person_birth_details(entity.canonical_name or normalized_name))
+    payload["canonical_name"] = canonicalize_name(strip_person_birth_details(strip_person_titles(entity.canonical_name or normalized_name)))
     payload["registration_number"] = payload.get("registration_number") or extract_registration_number(entity.evidence_text)
+    payload["jurisdiction"] = detect_entity_jurisdiction(entity)
     return Entity.model_validate(payload)
 
 
@@ -1651,11 +1727,15 @@ def normalize_relationship(relationship: Relationship) -> Relationship:
     payload["to_entity_name"] = normalize_whitespace(relationship.to_entity_name)
     payload["ownership_percent"] = normalize_ownership_percent(relationship.ownership_percent)
     evidence_lower = (payload.get("evidence_text") or "").lower()
-    if relationship.relationship_type == "director_of" and re.search(r"geschäftsführer|geschaeftsfuehrer|\bgf\b", evidence_lower, re.I):
+    if relationship.relationship_type == "director_of" and re.search(r"geschäftsführer|geschaeftsfuehrer|\bgf\b|managing director|g[ée]rant", evidence_lower, re.I):
         payload["relationship_type"] = "managing_director_of"
+    if relationship.relationship_type in {"other_role", "director_of"} and re.search(r"kommanditist|limited partner", evidence_lower, re.I):
+        payload["relationship_type"] = "limited_partner_of"
+    if relationship.relationship_type in {"other_role", "director_of", "controls"} and re.search(r"komplement[aä]r|general partner", evidence_lower, re.I):
+        payload["relationship_type"] = "general_partner_of"
     if relationship.relationship_type == "beneficiary_of" and re.search(r"stiftung|foundation", evidence_lower, re.I):
         payload["relationship_type"] = "beneficiary_of_foundation"
-    if relationship.relationship_type == "trustee_of" and re.search(r"stiftungsvorstand|foundation board", evidence_lower, re.I):
+    if relationship.relationship_type == "trustee_of" and re.search(r"stiftungsvorstand|foundation board|stiftungsrat|trustee", evidence_lower, re.I):
         payload["relationship_type"] = "foundation_board_member_of"
     if relationship.relationship_type == "settlor_of" and re.search(r"stifter|founder", evidence_lower, re.I):
         payload["relationship_type"] = "founder_of_foundation"
@@ -1987,8 +2067,12 @@ def filter_irrelevant_relationships(relationships: list[Relationship], entities:
             if relationship.ownership_percent is None and not share_capital_parser.has_ownership_context(relationship.evidence_text):
                 continue
         payload = relationship.model_dump()
-        if relationship.relationship_type == "director_of" and re.search(r"geschäftsführer|geschaeftsfuehrer", evidence, re.I):
+        if relationship.relationship_type == "director_of" and re.search(r"geschäftsführer|geschaeftsfuehrer|managing director|g[ée]rant", evidence, re.I):
             payload["relationship_type"] = "managing_director_of"
+        if relationship.relationship_type in {"director_of", "other_role"} and re.search(r"kommanditist|limited partner", evidence, re.I):
+            payload["relationship_type"] = "limited_partner_of"
+        if relationship.relationship_type in {"director_of", "other_role", "controls"} and re.search(r"komplement[aä]r|general partner", evidence, re.I):
+            payload["relationship_type"] = "general_partner_of"
         if relationship.relationship_type == "director_of" and re.search(r"stiftungsvorstand|foundation board", evidence, re.I):
             payload["relationship_type"] = "foundation_board_member_of"
         if relationship.relationship_type == "director_of" and re.search(r"aufsichtsrat|supervisory board", evidence, re.I):
@@ -2303,6 +2387,42 @@ def build_ubo_analysis(
                 confidence="medium",
             )
         )
+
+    if target_entity:
+        for relationship in relationships:
+            normalized = normalize_relationship(relationship)
+            if normalized.relationship_type not in control_role_types:
+                continue
+            controller_entity = entity_by_name.get(normalized.from_entity_name)
+            if not controller_entity or controller_entity.entity_type != "company":
+                continue
+            if canonicalize_name(normalized.to_entity_name) != canonicalize_name(target_entity.name):
+                continue
+            for owner_rel in incoming_ownership.get(controller_entity.name, []):
+                owner_person = entity_by_name.get(owner_rel.from_entity_name)
+                if not owner_person or owner_person.entity_type != "person":
+                    continue
+                if owner_rel.ownership_percent is None or owner_rel.ownership_percent < 25:
+                    continue
+                chain_str = f"{owner_person.name} -> {controller_entity.name} -> {target_entity.name}"
+                control_chain_strings[owner_person.name].append(chain_str)
+                chains.append(
+                    {
+                        "ubo_name": owner_person.name,
+                        "path": [owner_person.name, controller_entity.name, target_entity.name],
+                        "effective_ownership_percent": owner_rel.ownership_percent,
+                        "basis": "control_only",
+                    }
+                )
+                control_ubos.append(
+                    make_ubo_item(
+                        person_name=owner_person.name,
+                        percent=None,
+                        control_basis="other_control",
+                        chains=[chain_str],
+                        confidence="medium",
+                    )
+                )
 
     seen_ubo_keys = {canonicalize_name(item["person_name"]) for item in ownership_ubos + foundation_ubos + control_ubos}
     fallback_ubos: list[dict[str, Any]] = []

@@ -14,6 +14,7 @@ from PIL import Image
 os.environ.setdefault("OPENAI_API_KEY", "test-openai-key")
 
 import main
+from config.jurisdictions import JURISDICTIONS_CONFIG
 from parsers import share_capital as share_capital_parser
 from schemas import ChunkExtractionResult, Entity, FinalUBOResult, Relationship, UBOAnalysis
 
@@ -895,12 +896,102 @@ class ExtractHardeningTests(unittest.TestCase):
         entity = sample_entity(
             entity_id="p1",
             entity_type="person",
-            name="Max Mustermann 01.01.1980",
-            canonical_name="max mustermann 01.01.1980",
+            name="Dr. Max Mustermann 01.01.1980",
+            canonical_name="dr. max mustermann 01.01.1980",
         )
         normalized = main.normalize_entity(entity)
         self.assertEqual(normalized.name, "Max Mustermann")
         self.assertEqual(normalized.canonical_name, "max mustermann")
+ 
+    def test_extract_registration_number_supports_target_jurisdictions(self):
+        self.assertEqual(main.extract_registration_number("FN 154350 k"), "FN 154350 k")
+        self.assertEqual(main.extract_registration_number("HRB 12345"), "HRB 12345")
+        self.assertEqual(main.extract_registration_number("CHE-123.456.789"), "CHE-123.456.789")
+        self.assertEqual(main.extract_registration_number("RCS B12345"), "RCS B12345")
+        self.assertEqual(main.extract_registration_number("FL-0002.123.456-7"), "FL-0002.123.456-7")
+
+    def test_detect_entity_jurisdiction_uses_registration_and_legal_form(self):
+        austrian = sample_entity(entity_id="c1", name="Acme GmbH", canonical_name="acme gmbh", registration_number="FN 1", jurisdiction=None)
+        swiss = sample_entity(entity_id="c2", name="Swiss AG", canonical_name="swiss ag", registration_number="CHE-123.456.789", jurisdiction=None)
+        lux = sample_entity(entity_id="c3", name="Lux Hold S.à r.l.", canonical_name="lux hold sarl", registration_number=None, jurisdiction=None, evidence_text="Lux Hold S.à r.l.")
+        self.assertEqual(main.detect_entity_jurisdiction(austrian), "Austria")
+        self.assertEqual(main.detect_entity_jurisdiction(swiss), "Switzerland")
+        self.assertEqual(main.detect_entity_jurisdiction(lux), "Luxembourg")
+
+    def test_jurisdiction_config_exposes_target_country_profiles(self):
+        self.assertTrue({"AT", "DE", "CH", "LU", "LI"}.issubset(JURISDICTIONS_CONFIG.keys()))
+
+    def test_german_gmbh_and_co_kg_roles_and_ubo(self):
+        entities = [
+            sample_entity(entity_id="c1", name="Beispiel GmbH & Co KG", canonical_name="beispiel gmbh co kg", jurisdiction="Germany", registration_number="HRA 12345"),
+            sample_entity(entity_id="c2", name="Verwaltungs GmbH", canonical_name="verwaltungs gmbh", jurisdiction="Germany", registration_number="HRB 54321"),
+            sample_entity(entity_id="p1", entity_type="person", name="Anna Beispiel", canonical_name="anna beispiel"),
+        ]
+        relationships = [
+            sample_relationship(
+                relationship_id="r1",
+                from_entity_name="Anna Beispiel",
+                to_entity_name="Verwaltungs GmbH",
+                relationship_type="owns",
+                ownership_percent=100.0,
+            ),
+            sample_relationship(
+                relationship_id="r2",
+                from_entity_name="Verwaltungs GmbH",
+                to_entity_name="Beispiel GmbH & Co KG",
+                relationship_type="general_partner_of",
+                ownership_percent=None,
+                evidence_text="Verwaltungs GmbH ist Komplementärin",
+            ),
+        ]
+        analysis = main.build_ubo_analysis(entities, relationships, None, None, [])
+        self.assertEqual(analysis.fallback_ubos, [])
+        self.assertEqual(analysis.control_ubos[0].person_name, "Anna Beispiel")
+
+    def test_swiss_ag_direct_ownership_ubo(self):
+        entities = [
+            sample_entity(entity_id="c1", name="Alpen AG", canonical_name="alpen ag", jurisdiction="Switzerland", registration_number="CHE-123.456.789"),
+            sample_entity(entity_id="p1", entity_type="person", name="Luca Meier", canonical_name="luca meier"),
+        ]
+        relationships = [
+            sample_relationship(
+                relationship_id="r1",
+                from_entity_name="Luca Meier",
+                to_entity_name="Alpen AG",
+                relationship_type="owns",
+                ownership_percent=60.0,
+            )
+        ]
+        analysis = main.build_ubo_analysis(entities, relationships, 100.0, "Aktienkapital CHF 100'000.00", [])
+        self.assertEqual(analysis.ownership_ubos[0].person_name, "Luca Meier")
+        self.assertEqual(analysis.ownership_ubos[0].control_basis, ["direct_ownership"])
+
+    def test_luxembourg_holding_structure_indirect_ubo(self):
+        entities = [
+            sample_entity(entity_id="c1", name="Lux Target S.A.", canonical_name="lux target sa", jurisdiction="Luxembourg", registration_number="RCS B12345"),
+            sample_entity(entity_id="c2", name="Lux Hold S.à r.l.", canonical_name="lux hold sarl", jurisdiction="Luxembourg", registration_number="RCS B54321"),
+            sample_entity(entity_id="p1", entity_type="person", name="Claire Dupont", canonical_name="claire dupont"),
+        ]
+        relationships = [
+            sample_relationship(relationship_id="r1", from_entity_name="Lux Hold S.à r.l.", to_entity_name="Lux Target S.A.", relationship_type="owns", ownership_percent=80.0),
+            sample_relationship(relationship_id="r2", from_entity_name="Claire Dupont", to_entity_name="Lux Hold S.à r.l.", relationship_type="owns", ownership_percent=40.0),
+        ]
+        analysis = main.build_ubo_analysis(entities, relationships, 100.0, "capital social EUR 1.000.000,00", [])
+        self.assertAlmostEqual(analysis.ownership_ubos[0].total_effective_ownership_percent, 32.0, places=2)
+        self.assertEqual(analysis.ownership_ubos[0].control_basis, ["indirect_ownership"])
+
+    def test_liechtenstein_foundation_roles_are_ubos(self):
+        entities = [
+            sample_entity(entity_id="f1", entity_type="foundation", name="Beispiel Stiftung", canonical_name="beispiel stiftung", jurisdiction="Liechtenstein", registration_number="FL-0002.123.456-7"),
+            sample_entity(entity_id="p1", entity_type="person", name="Hans Muster", canonical_name="hans muster"),
+            sample_entity(entity_id="p2", entity_type="person", name="Eva Muster", canonical_name="eva muster"),
+        ]
+        relationships = [
+            sample_relationship(relationship_id="r1", from_entity_name="Hans Muster", to_entity_name="Beispiel Stiftung", relationship_type="founder_of_foundation", ownership_percent=None, evidence_text="Hans Muster ist Stifter"),
+            sample_relationship(relationship_id="r2", from_entity_name="Eva Muster", to_entity_name="Beispiel Stiftung", relationship_type="foundation_board_member_of", ownership_percent=None, evidence_text="Eva Muster ist Mitglied des Stiftungsrats"),
+        ]
+        analysis = main.build_ubo_analysis(entities, relationships, None, None, [])
+        self.assertEqual({item.person_name for item in analysis.foundation_ubos}, {"Hans Muster", "Eva Muster"})
 
     def test_filter_irrelevant_relationships_removes_mentioned_in_and_government_links(self):
         entities = [

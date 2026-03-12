@@ -5,21 +5,7 @@ from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import re
 from typing import Any, Protocol, Sequence
 
-
-CAPITAL_LABEL_PATTERNS = (
-    r"stammkapital",
-    r"grundkapital",
-    r"\bkapital\b",
-    r"share capital",
-    r"issued capital",
-    r"subscribed capital",
-    r"paid[\s-]?in capital",
-    r"registered capital",
-    r"capital social",
-    r"capitale sociale",
-    r"capital stock",
-    r"nominal capital",
-)
+from config.jurisdictions import CAPITAL_LABEL_PATTERNS, OWNERSHIP_TERMS, strip_person_titles
 
 CONTRIBUTION_HEADER_PATTERNS = (
     r"gesellschafter/?in.*stammeinlage",
@@ -56,13 +42,10 @@ ADMINISTRATIVE_LINE_PATTERNS = (
 )
 
 OWNERSHIP_CONTEXT_PATTERNS = (
-    r"\bgesellschafter",
+    *OWNERSHIP_TERMS,
     r"\bstammeinlage",
-    r"\bshareholder",
     r"\bcapital contribution",
     r"\bapports?\b",
-    r"\bowns?\b",
-    r"\bholds?\b",
     r"\bownership\b",
     r"\bowned by\b",
 )
@@ -152,6 +135,7 @@ def normalize_shareholder_name_candidate(text: str) -> str:
     cleaned = re.sub(r"^[A-Z]\s+", "", text or "")
     cleaned = re.sub(r"\(.*?\)", "", cleaned)
     cleaned = GENERIC_CURRENCY_PATTERN.sub("", cleaned)
+    cleaned = strip_person_titles(cleaned)
     cleaned = strip_person_birth_details(cleaned)
     return normalize_whitespace(cleaned.strip(" ,-:;|"))
 
