@@ -164,6 +164,18 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertIn("entities", payload)
         self.assertIn("relationships", payload)
         self.assertIn("ubo_analysis", payload)
+        self.assertIn("id", payload["entities"][0])
+        self.assertIn("type", payload["entities"][0])
+        self.assertNotIn("entity_id", payload["entities"][0])
+        self.assertNotIn("entity_type", payload["entities"][0])
+        self.assertIn("id", payload["relationships"][0])
+        self.assertIn("from", payload["relationships"][0])
+        self.assertIn("to", payload["relationships"][0])
+        self.assertIn("type", payload["relationships"][0])
+        self.assertNotIn("relationship_id", payload["relationships"][0])
+        self.assertNotIn("from_entity_name", payload["relationships"][0])
+        self.assertNotIn("to_entity_name", payload["relationships"][0])
+        self.assertNotIn("relationship_type", payload["relationships"][0])
         self.assertTrue(response.headers["X-Request-ID"])
 
     def test_extract_accepts_bearer_auth(self):
@@ -361,6 +373,21 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertIn("jurisdiction", entity_schema["required"])
         self.assertIn("registration_number", entity_schema["required"])
         self.assertNotIn("default", entity_schema["properties"]["jurisdiction"])
+
+    def test_response_payload_uses_frontend_contract_only(self):
+        payload = main.build_response_payload(FinalUBOResult.model_validate(awaitable_final_payload()))
+        self.assertEqual(payload["entities"][0]["id"], "entity-1")
+        self.assertEqual(payload["entities"][0]["type"], "company")
+        self.assertNotIn("entity_id", payload["entities"][0])
+        self.assertNotIn("entity_type", payload["entities"][0])
+        self.assertEqual(payload["relationships"][0]["id"], "rel-1")
+        self.assertEqual(payload["relationships"][0]["from"], "Alice Example")
+        self.assertEqual(payload["relationships"][0]["to"], "Acme GmbH")
+        self.assertEqual(payload["relationships"][0]["type"], "owns")
+        self.assertNotIn("relationship_id", payload["relationships"][0])
+        self.assertNotIn("from_entity_name", payload["relationships"][0])
+        self.assertNotIn("to_entity_name", payload["relationships"][0])
+        self.assertNotIn("relationship_type", payload["relationships"][0])
 
     def test_unexpected_exception_returns_500(self):
         def explode(*_args, **_kwargs):

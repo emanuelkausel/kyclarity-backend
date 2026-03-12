@@ -1070,6 +1070,43 @@ async def llm_final_ubo(entities: list[Entity], relationships: list[Relationship
     )
 
 
+def build_response_payload(result: FinalUBOResult) -> dict[str, Any]:
+    return {
+        "entities": [
+            {
+                "id": entity.entity_id,
+                "type": entity.entity_type,
+                "name": entity.name,
+                "canonical_name": entity.canonical_name,
+                "jurisdiction": entity.jurisdiction,
+                "registration_number": entity.registration_number,
+                "address": entity.address,
+                "source_file": entity.source_file,
+                "page": entity.page,
+                "evidence_text": entity.evidence_text,
+                "confidence": entity.confidence,
+            }
+            for entity in result.entities
+        ],
+        "relationships": [
+            {
+                "id": relationship.relationship_id,
+                "from": relationship.from_entity_name,
+                "to": relationship.to_entity_name,
+                "type": relationship.relationship_type,
+                "ownership_percent": relationship.ownership_percent,
+                "ownership_basis": relationship.ownership_basis,
+                "source_file": relationship.source_file,
+                "page": relationship.page,
+                "evidence_text": relationship.evidence_text,
+                "confidence": relationship.confidence,
+            }
+            for relationship in result.relationships
+        ],
+        "ubo_analysis": result.ubo_analysis.model_dump(mode="json"),
+    }
+
+
 def require_api_key(
     x_api_key: str | None = Header(default=None, alias="X-API-Key"),
     authorization: str | None = Header(default=None, alias="Authorization"),
@@ -1178,7 +1215,7 @@ async def extract(files: list[UploadFile] = File(...)):
     ambiguities = [ambiguity for result in results for ambiguity in result.ambiguities]
 
     final_output = await llm_final_ubo(merged_entities, merged_relationships, ambiguities)
-    payload = final_output.model_dump(mode="json")
+    payload = build_response_payload(final_output)
 
     log_event(logging.INFO, "Extraction completed", step="response", status="ok")
     return JSONResponse(payload, headers={REQUEST_ID_HEADER: request_id_ctx.get()})
