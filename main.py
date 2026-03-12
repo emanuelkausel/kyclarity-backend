@@ -61,7 +61,7 @@ PDF_MIN_TEXT_CHARS_TOTAL = int(os.getenv("PDF_MIN_TEXT_CHARS_TOTAL", "400"))
 PDF_SUBSTANTIAL_TEXT_PAGE_CHARS = int(os.getenv("PDF_SUBSTANTIAL_TEXT_PAGE_CHARS", "180"))
 PDF_LOW_TEXT_PAGE_CHARS = int(os.getenv("PDF_LOW_TEXT_PAGE_CHARS", "60"))
 PDF_RENDER_DPI = int(os.getenv("PDF_RENDER_DPI", "144"))
-MAX_VISUAL_PAGES = int(os.getenv("MAX_VISUAL_PAGES", "4"))
+MAX_VISUAL_PAGES = int(os.getenv("MAX_VISUAL_PAGES", "20"))
 OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-5.2")
 OPENAI_SERVICE_TIER = os.getenv("OPENAI_SERVICE_TIER", "flex")
 OPENAI_TIMEOUT_SECONDS = float(os.getenv("OPENAI_TIMEOUT_SECONDS", "60"))
@@ -1028,7 +1028,21 @@ def extract_text_from_pdf(raw: bytes, filename: str) -> list[DocumentSegment]:
 
 def render_pdf_pages_to_images(raw: bytes, filename: str, pages: list[int], *, dpi: int = PDF_RENDER_DPI) -> list[VisualDocumentPage]:
     rendered_pages: list[VisualDocumentPage] = []
-    for page_number in pages[:MAX_VISUAL_PAGES]:
+    selected_pages = list(pages)
+    total_pages = len(selected_pages)
+    if total_pages > MAX_VISUAL_PAGES:
+        selected_pages = selected_pages[:MAX_VISUAL_PAGES]
+        log_event(
+            logging.INFO,
+            (
+                f"Truncated rendered visual pages from {total_pages} to {len(selected_pages)} "
+                f"(max_visual_pages={MAX_VISUAL_PAGES})"
+            ),
+            step="visual_pages_truncated",
+            status="ok",
+        )
+
+    for page_number in selected_pages:
         try:
             images = convert_from_bytes(raw, dpi=dpi, first_page=page_number, last_page=page_number)
         except Exception as exc:
@@ -1102,7 +1116,18 @@ def route_uploaded_file(raw: bytes, filename: str, content_type: str) -> FileIng
     if input_kind == "pdf":
         inspection = inspect_pdf_character(raw, filename)
         relevant_segments = filter_relevant_segments(inspection.text_segments) if inspection.text_segments else []
-        visual_candidates = inspection.low_text_pages or list(range(1, min(inspection.page_count, MAX_VISUAL_PAGES) + 1))
+        visual_candidates = inspection.low_text_pages or list(range(1, inspection.page_count + 1))
+        if len(visual_candidates) > MAX_VISUAL_PAGES:
+            log_event(
+                logging.INFO,
+                (
+                    f"Truncated visual page candidates from {len(visual_candidates)} to {MAX_VISUAL_PAGES} "
+                    f"(total_pdf_pages={inspection.page_count})"
+                ),
+                step="visual_pages_truncated",
+                status="ok",
+            )
+            visual_candidates = visual_candidates[:MAX_VISUAL_PAGES]
         visual_pages = render_pdf_pages_to_images(raw, filename, visual_candidates) if inspection.pipeline != "text" else []
         log_event(
             logging.INFO,
@@ -2580,6 +2605,18 @@ def build_openai_input_parts(
     visual_pages = visual_pages or []
     if not visual_pages:
         return text_input or ""
+
+    total_visual_pages = len(visual_pages)
+    if total_visual_pages > MAX_VISUAL_PAGES:
+        log_event(
+            logging.INFO,
+            (
+                f"Truncated visual inputs from {total_visual_pages} to {MAX_VISUAL_PAGES} "
+                f"(max_visual_pages={MAX_VISUAL_PAGES})"
+            ),
+            step="visual_pages_truncated",
+            status="ok",
+        )
 
     content_parts: list[dict[str, Any]] = []
     if text_input:

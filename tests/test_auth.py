@@ -1227,6 +1227,13 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertEqual(content[0]["type"], "input_text")
         self.assertTrue(any(part["type"] == "input_image" for part in content))
 
+    def test_build_openai_input_parts_truncates_to_max_visual_pages(self):
+        visual_pages = [sample_visual_page(page=index + 1) for index in range(main.MAX_VISUAL_PAGES + 3)]
+        payload = main.build_openai_input_parts(text_input="hello world", visual_pages=visual_pages)
+        content = payload[0]["content"]
+        image_parts = [part for part in content if part["type"] == "input_image"]
+        self.assertEqual(len(image_parts), main.MAX_VISUAL_PAGES)
+
     def test_select_extraction_prompt_uses_modality_specific_variants(self):
         self.assertEqual(
             main.select_extraction_prompt(has_text=True, has_visual_pages=False),
@@ -1302,6 +1309,27 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertTrue(plan.relevant_segments)
         self.assertEqual(len(plan.visual_pages), 1)
         render_mock.assert_called_once()
+
+    def test_route_uploaded_file_limits_visual_pdf_pages_to_max(self):
+        inspection = main.PdfInspectionResult(
+            text_segments=[],
+            total_text_chars=10,
+            page_count=25,
+            low_text_pages=list(range(1, 26)),
+            substantial_text_pages=[],
+            pipeline="vision",
+        )
+        with patch.object(main, "inspect_pdf_character", return_value=inspection):
+            with patch.object(
+                main,
+                "render_pdf_pages_to_images",
+                return_value=[sample_visual_page(source_file="doc.pdf", page=1)],
+            ) as render_mock:
+                plan = main.route_uploaded_file(b"%PDF", "doc.pdf", "application/pdf")
+        self.assertEqual(plan.pipeline, "vision")
+        render_mock.assert_called_once()
+        rendered_pages = render_mock.call_args.args[2]
+        self.assertEqual(len(rendered_pages), main.MAX_VISUAL_PAGES)
 
     def test_process_single_document_call_uses_vision_prompt_for_visual_only_input(self):
         captured = {}
