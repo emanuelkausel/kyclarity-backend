@@ -768,10 +768,22 @@ def _extract_message_content(response: Any) -> str:
 
 
 def build_json_schema(schema_model: type[BaseModel], schema_name: str) -> dict[str, Any]:
+    def make_openai_strict_schema(node: Any) -> Any:
+        if isinstance(node, dict):
+            transformed = {key: make_openai_strict_schema(value) for key, value in node.items() if key != "default"}
+            if transformed.get("type") == "object":
+                properties = transformed.get("properties", {})
+                transformed["required"] = list(properties.keys())
+                transformed.setdefault("additionalProperties", False)
+            return transformed
+        if isinstance(node, list):
+            return [make_openai_strict_schema(item) for item in node]
+        return node
+
     return {
         "type": "json_schema",
         "name": schema_name,
-        "schema": schema_model.model_json_schema(),
+        "schema": make_openai_strict_schema(schema_model.model_json_schema()),
         "strict": True,
     }
 

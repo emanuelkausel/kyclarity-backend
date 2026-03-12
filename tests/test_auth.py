@@ -355,6 +355,13 @@ class ExtractHardeningTests(unittest.TestCase):
         deduped = main.dedupe_chunks(chunks)
         self.assertEqual(len(deduped), 1)
 
+    def test_openai_schema_marks_nullable_fields_as_required(self):
+        schema = main.build_json_schema(ChunkExtractionResult, "chunk_extraction_result")["schema"]
+        entity_schema = schema["$defs"]["Entity"]
+        self.assertIn("jurisdiction", entity_schema["required"])
+        self.assertIn("registration_number", entity_schema["required"])
+        self.assertNotIn("default", entity_schema["properties"]["jurisdiction"])
+
     def test_unexpected_exception_returns_500(self):
         def explode(*_args, **_kwargs):
             raise RuntimeError("boom")
