@@ -1,0 +1,487 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+import re
+from typing import Any, Protocol, Sequence
+
+
+CAPITAL_LABEL_PATTERNS = (
+    r"stammkapital",
+    r"grundkapital",
+    r"\bkapital\b",
+    r"share capital",
+    r"issued capital",
+    r"subscribed capital",
+    r"paid[\s-]?in capital",
+    r"registered capital",
+    r"capital social",
+    r"capitale sociale",
+    r"capital stock",
+    r"nominal capital",
+)
+
+CONTRIBUTION_HEADER_PATTERNS = (
+    r"gesellschafter/?in.*stammeinlage",
+    r"shareholders?.*(capital|contribution|holding|ownership)",
+    r"shareholder register",
+    r"capital subscribed",
+    r"capital paid",
+    r"capital contribution",
+    r"apports?",
+    r"associ[ée]s?.*apports?",
+    r"soci[ée]taires?.*apports?",
+    r"quote",
+)
+
+TOTAL_LINE_PATTERNS = (
+    r"^summen?:",
+    r"^sum(?:me)?:",
+    r"^gesamt(?:summe)?:",
+    r"^total(?:e)?:",
+    r"^totale:",
+)
+
+CURRENCY_SYMBOL_TO_CODE = {
+    "€": "EUR",
+    "$": "USD",
+    "£": "GBP",
+    "CHF": "CHF",
+    "PLN": "PLN",
+    "CZK": "CZK",
+    "HUF": "HUF",
+}
+
+GENERIC_CURRENCY_PATTERN = re.compile(
+    r"\b(EUR|USD|CHF|GBP|PLN|CZK|HUF|AUD|CAD|JPY|SEK|NOK|DKK|RON|BGN|RSD|TRY|CNY|HKD|SGD)\b|[€$£]"
+)
+
+
+class SegmentLike(Protocol):
+    source_file: str | None
+    page: int | None
+    text: str
+
+
+@dataclass(frozen=True)
+class ParsedMoneyAmount:
+    amount: Decimal
+    currency: str | None
+    raw_text: str
+    source_kind: str
+    decision_trace: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class ShareCapitalExtraction:
+    amount: Decimal | None
+    evidence_text: str | None
+    source_kind: str | None
+    decision_trace: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class RawShareholderEntry:
+    name: str
+    amount: Decimal
+    currency: str | None
+    ownership_percent: Decimal | None
+    evidence_text: str
+    page: int | None
+    source_file: str | None
+    source_kind: str
+    decision_trace: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class SharePercentageDecision:
+    percent: Decimal
+    source_kind: str
+    decision_trace: tuple[str, ...]
+
+
+def normalize_whitespace(text: str) -> str:
+    return re.sub(r"\s+", " ", text or "").strip()
+
+
+def detect_currency(value: str | None) -> str | None:
+    text = normalize_whitespace(value or "")
+    if not text:
+        return None
+    match = GENERIC_CURRENCY_PATTERN.search(text)
+    if not match:
+        return None
+    token = match.group(0)
+    return CURRENCY_SYMBOL_TO_CODE.get(token, token.upper())
+
+
+def strip_person_birth_details(name: str) -> str:
+    cleaned = re.sub(r",?\s*\bgeb(?:oren)?\.?\s*(?:am\s*)?\d{1,2}[./-]\d{1,2}[./-]\d{2,4}\b", "", name, flags=re.I)
+    cleaned = re.sub(r"\bgeboren am\b.*$", "", cleaned, flags=re.I)
+    cleaned = re.sub(r",?\s*\bgeb(?:oren)?\.?\b", "", cleaned, flags=re.I)
+    cleaned = re.sub(r"\b\d{1,2}[./-]\d{1,2}[./-]\d{2,4}\b", "", cleaned)
+    return normalize_whitespace(cleaned.strip(" ,;:-"))
+
+
+def normalize_shareholder_name_candidate(text: str) -> str:
+    cleaned = re.sub(r"^[A-Z]\s+", "", text or "")
+    cleaned = re.sub(r"\(.*?\)", "", cleaned)
+    cleaned = GENERIC_CURRENCY_PATTERN.sub("", cleaned)
+    cleaned = strip_person_birth_details(cleaned)
+    return normalize_whitespace(cleaned.strip(" ,-:;|"))
+
+
+def is_total_line(text: str) -> bool:
+    return any(re.search(pattern, text or "", re.I) for pattern in TOTAL_LINE_PATTERNS)
+
+
+def looks_like_contribution_header(text: str) -> bool:
+    return any(re.search(pattern, text or "", re.I) for pattern in CONTRIBUTION_HEADER_PATTERNS)
+
+
+def looks_like_capital_line(text: str) -> bool:
+    return any(re.search(pattern, text or "", re.I) for pattern in CAPITAL_LABEL_PATTERNS)
+
+
+def looks_like_shareholder_name_line(text: str) -> bool:
+    compact = normalize_whitespace(text)
+    if not compact or is_total_line(compact) or looks_like_capital_line(compact):
+        return False
+    if re.search(r"\bgeb(?:oren)?\.?\b|\bgeboren am\b", compact, re.I):
+        return True
+    if parse_money_amount(compact):
+        return False
+    if looks_like_contribution_header(compact):
+        return False
+    return bool(re.search(r"[A-Za-zÀ-ÿ]", compact))
+
+
+def _parse_localized_decimal(raw_number: str) -> Decimal | None:
+    candidate = normalize_whitespace(raw_number).replace(" ", "").replace("'", "").replace("’", "")
+    if not candidate:
+        return None
+    last_dot = candidate.rfind(".")
+    last_comma = candidate.rfind(",")
+    if last_dot >= 0 and last_comma >= 0:
+        decimal_sep, thousands_sep = (".", ",") if last_dot > last_comma else (",", ".")
+        normalized = candidate.replace(thousands_sep, "").replace(decimal_sep, ".")
+    elif "," in candidate:
+        suffix = candidate.split(",")[-1]
+        normalized = candidate.replace(",", ".") if len(suffix) == 2 else candidate.replace(",", "")
+    elif "." in candidate:
+        suffix = candidate.split(".")[-1]
+        normalized = candidate if len(suffix) == 2 else candidate.replace(".", "")
+    else:
+        normalized = candidate
+    try:
+        numeric = Decimal(normalized)
+    except InvalidOperation:
+        return None
+    return numeric if numeric > 0 else None
+
+
+def _normalize_percent_value(value: Any) -> Decimal | None:
+    if value is None or value == "" or isinstance(value, bool):
+        return None
+    if isinstance(value, Decimal):
+        return value if Decimal("0") <= value <= Decimal("100") else None
+    if isinstance(value, int):
+        numeric = Decimal(value)
+        return numeric if Decimal("0") <= numeric <= Decimal("100") else None
+    if isinstance(value, float):
+        numeric = Decimal(str(value))
+        return numeric if Decimal("0") <= numeric <= Decimal("100") else None
+
+    text = normalize_whitespace(str(value)).lower()
+    if not text:
+        return None
+    if any(token in text for token in ("eur", "€", "usd", "chf", "gbp", "pln")):
+        return None
+    text = text.replace("o/o", "%").replace("°/o", "%")
+    text = re.sub(r"percent(age)?|prozent", "%", text)
+    has_percent_marker = "%" in text
+    text = re.sub(r"(?<=\d)\s*[,;]\s*(?=\d)", ".", text)
+    text = re.sub(r"(?<=\d)\s*%\s*", "%", text)
+    if not has_percent_marker and not re.fullmatch(r"\d{1,3}(?:[.,]\d{1,4})?", text):
+        return None
+    match = re.search(r"(\d{1,3}(?:\.\d{1,4})?)\s*%?", text)
+    if not match:
+        return None
+    try:
+        numeric = Decimal(match.group(1))
+    except InvalidOperation:
+        return None
+    return numeric if Decimal("0") <= numeric <= Decimal("100") else None
+
+
+def extract_inline_percentage(text: str | None) -> Decimal | None:
+    return _normalize_percent_value(text)
+
+
+def extract_money_amount_candidates(value: str | None) -> list[ParsedMoneyAmount]:
+    text = normalize_whitespace(value or "")
+    if not text:
+        return []
+
+    amount_pattern = r"([0-9][0-9\s.'’,]*(?:[.,]\d{2})?)"
+    candidates: list[ParsedMoneyAmount] = []
+    seen: set[tuple[Decimal, str | None, str]] = set()
+    patterns = [
+        rf"(?P<currency>[A-Z]{{3}}|[€$£])\s*(?P<amount>{amount_pattern})",
+        rf"(?P<amount>{amount_pattern})\s*(?P<currency>[A-Z]{{3}}|[€$£])",
+    ]
+
+    for pattern in patterns:
+        for match in re.finditer(pattern, text, re.I):
+            numeric = _parse_localized_decimal(match.group("amount"))
+            if numeric is None:
+                continue
+            currency = CURRENCY_SYMBOL_TO_CODE.get(match.group("currency"), match.group("currency").upper())
+            trace = ("currency_bound_match", f"raw:{normalize_whitespace(match.group(0))}")
+            candidate = ParsedMoneyAmount(
+                amount=numeric,
+                currency=currency,
+                raw_text=normalize_whitespace(match.group(0)),
+                source_kind="document_explicit",
+                decision_trace=trace,
+            )
+            key = (candidate.amount, candidate.currency, candidate.raw_text)
+            if key not in seen:
+                candidates.append(candidate)
+                seen.add(key)
+
+    for match in re.finditer(amount_pattern, text):
+        raw_number = match.group(1)
+        if re.fullmatch(r"\d{1,3}", raw_number):
+            continue
+        numeric = _parse_localized_decimal(raw_number)
+        if numeric is None:
+            continue
+        candidate = ParsedMoneyAmount(
+            amount=numeric,
+            currency=detect_currency(text),
+            raw_text=normalize_whitespace(raw_number),
+            source_kind="fallback_candidate_selection",
+            decision_trace=("bare_amount_match", f"raw:{normalize_whitespace(raw_number)}"),
+        )
+        key = (candidate.amount, candidate.currency, candidate.raw_text)
+        if key not in seen:
+            candidates.append(candidate)
+            seen.add(key)
+    return candidates
+
+
+def select_best_money_amount(value: str | None) -> ParsedMoneyAmount | None:
+    candidates = extract_money_amount_candidates(value)
+    if not candidates:
+        return None
+    selected = max(
+        candidates,
+        key=lambda item: (
+            item.currency is not None,
+            len(re.sub(r"\D", "", item.raw_text)),
+            item.amount,
+        ),
+    )
+    if len(candidates) == 1:
+        return selected
+    trace = (*selected.decision_trace, f"candidate_count:{len(candidates)}", "selected_highest_priority_candidate")
+    return ParsedMoneyAmount(
+        amount=selected.amount,
+        currency=selected.currency,
+        raw_text=selected.raw_text,
+        source_kind="fallback_candidate_selection",
+        decision_trace=trace,
+    )
+
+
+def parse_money_amount(value: str | None) -> ParsedMoneyAmount | None:
+    return select_best_money_amount(value)
+
+
+def extract_share_capital_details(segments: Sequence[SegmentLike]) -> ShareCapitalExtraction:
+    best_match: ParsedMoneyAmount | None = None
+    best_evidence: str | None = None
+    best_trace: tuple[str, ...] = ()
+    for segment in segments:
+        lines = [normalize_whitespace(line) for line in segment.text.splitlines() if normalize_whitespace(line)]
+        for index, line in enumerate(lines):
+            if looks_like_capital_line(line):
+                window = " ".join(lines[index : index + 2])
+                parsed = select_best_money_amount(window)
+                if parsed:
+                    return ShareCapitalExtraction(
+                        amount=parsed.amount,
+                        evidence_text=normalize_whitespace(window),
+                        source_kind="document_explicit",
+                        decision_trace=(f"capital_label_match:{line}", *parsed.decision_trace),
+                    )
+            if is_total_line(line):
+                parsed = select_best_money_amount(line)
+                if parsed and best_match is None:
+                    best_match = parsed
+                    best_evidence = normalize_whitespace(line)
+                    best_trace = ("total_line_fallback", *parsed.decision_trace)
+    return ShareCapitalExtraction(
+        amount=best_match.amount if best_match else None,
+        evidence_text=best_evidence,
+        source_kind="fallback_sum_line" if best_match else None,
+        decision_trace=best_trace,
+    )
+
+
+def extract_shareholder_contributions_details(segments: Sequence[SegmentLike]) -> list[RawShareholderEntry]:
+    contributions: list[RawShareholderEntry] = []
+    header_seen = False
+    current_holder: dict[str, Any] | None = None
+    for segment in segments:
+        lines = [normalize_whitespace(line) for line in segment.text.splitlines() if normalize_whitespace(line)]
+        for line in lines:
+            if looks_like_contribution_header(line):
+                header_seen = True
+                current_holder = None
+                continue
+            if looks_like_capital_line(line):
+                continue
+            if is_total_line(line):
+                current_holder = None
+                continue
+            if not header_seen:
+                continue
+            if looks_like_shareholder_name_line(line):
+                current_holder = {
+                    "name": normalize_shareholder_name_candidate(line),
+                    "evidence_text": line,
+                    "page": segment.page,
+                    "source_file": segment.source_file,
+                }
+                continue
+            parsed_amount = select_best_money_amount(line)
+            if parsed_amount is None:
+                continue
+            cleaned = re.sub(r"([A-Z]{3}|[€$£])?\s*[0-9][0-9\s.'’,]*(?:[.,]\d{2})?\s*([A-Z]{3}|[€$£])?", "", line, flags=re.I)
+            cleaned = re.sub(r"\bhierauf geleistet\b.*$", "", cleaned, flags=re.I)
+            cleaned = normalize_whitespace(cleaned.strip(" |-:;"))
+            if current_holder and not cleaned:
+                contributions.append(
+                    RawShareholderEntry(
+                        name=current_holder["name"],
+                        amount=parsed_amount.amount,
+                        currency=parsed_amount.currency,
+                        ownership_percent=extract_inline_percentage(line),
+                        evidence_text=normalize_whitespace(f"{current_holder['evidence_text']} {line}"),
+                        page=current_holder["page"],
+                        source_file=current_holder["source_file"],
+                        source_kind="document_explicit",
+                        decision_trace=("stateful_name_then_amount", *parsed_amount.decision_trace),
+                    )
+                )
+                continue
+            if not cleaned:
+                continue
+            contributions.append(
+                RawShareholderEntry(
+                    name=normalize_shareholder_name_candidate(cleaned),
+                    amount=parsed_amount.amount,
+                    currency=parsed_amount.currency,
+                    ownership_percent=extract_inline_percentage(line),
+                    evidence_text=line,
+                    page=segment.page,
+                    source_file=segment.source_file,
+                    source_kind="document_explicit",
+                    decision_trace=("inline_name_and_amount", *parsed_amount.decision_trace),
+                )
+            )
+    return contributions
+
+
+def _coerce_decimal(value: Any) -> Decimal | None:
+    if value is None or value == "":
+        return None
+    if isinstance(value, Decimal):
+        return value
+    if isinstance(value, int):
+        return Decimal(value)
+    if isinstance(value, float):
+        return Decimal(str(value))
+    if isinstance(value, str):
+        return _parse_localized_decimal(value)
+    return None
+
+
+def coerce_share_capital_decimal(value: Any) -> Decimal | None:
+    return _coerce_decimal(value)
+
+
+def coerce_contribution_entries(contributions: Sequence[RawShareholderEntry | dict[str, Any]]) -> list[RawShareholderEntry]:
+    normalized: list[RawShareholderEntry] = []
+    for contribution in contributions:
+        if isinstance(contribution, RawShareholderEntry):
+            normalized.append(contribution)
+            continue
+        amount = _coerce_decimal(contribution.get("amount"))
+        if amount is None:
+            continue
+        normalized.append(
+            RawShareholderEntry(
+                name=contribution["name"],
+                amount=amount,
+                currency=contribution.get("currency"),
+                ownership_percent=_normalize_percent_value(contribution.get("ownership_percent")),
+                evidence_text=contribution.get("evidence_text") or "",
+                page=contribution.get("page"),
+                source_file=contribution.get("source_file"),
+                source_kind=contribution.get("source_kind", "document_explicit"),
+                decision_trace=tuple(contribution.get("decision_trace", ()) or ()),
+            )
+        )
+    return normalized
+
+
+def compute_share_percentage_decisions(
+    share_capital: Decimal | float | int | None,
+    contributions: Sequence[RawShareholderEntry | dict[str, Any]],
+) -> dict[str, SharePercentageDecision]:
+    capital = coerce_share_capital_decimal(share_capital)
+    if capital is None or capital <= 0:
+        return {}
+
+    decisions: dict[str, SharePercentageDecision] = {}
+    for contribution in coerce_contribution_entries(contributions):
+        key = re.sub(r"\s+", " ", re.sub(r"[^\w\s]", " ", contribution.name or "")).strip().lower()
+        derived = ((contribution.amount / capital) * Decimal("100")).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+        explicit = contribution.ownership_percent
+        if explicit is not None:
+            plausible = Decimal("0") <= explicit <= Decimal("100")
+            close_to_derived = abs(explicit - derived) <= Decimal("0.5")
+            if plausible and close_to_derived:
+                decisions[key] = SharePercentageDecision(
+                    percent=explicit,
+                    source_kind="document_explicit",
+                    decision_trace=(*contribution.decision_trace, "accepted_document_percent"),
+                )
+                continue
+        decisions[key] = SharePercentageDecision(
+            percent=derived,
+            source_kind="computed",
+            decision_trace=(*contribution.decision_trace, "computed_from_contribution_and_capital"),
+        )
+    return decisions
+
+
+def decimal_to_float(value: Decimal | None) -> float | None:
+    return float(value) if value is not None else None
+
+
+def contribution_to_public_dict(entry: RawShareholderEntry) -> dict[str, Any]:
+    return {
+        "name": entry.name,
+        "amount": decimal_to_float(entry.amount),
+        "currency": entry.currency,
+        "ownership_percent": decimal_to_float(entry.ownership_percent),
+        "evidence_text": entry.evidence_text,
+        "page": entry.page,
+        "source_file": entry.source_file,
+        "source_kind": entry.source_kind,
+        "decision_trace": list(entry.decision_trace),
+    }

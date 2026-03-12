@@ -2,6 +2,7 @@ import io
 import json
 import os
 import unittest
+from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -13,6 +14,7 @@ from PIL import Image
 os.environ.setdefault("OPENAI_API_KEY", "test-openai-key")
 
 import main
+from parsers import share_capital as share_capital_parser
 from schemas import ChunkExtractionResult, Entity, FinalUBOResult, Relationship, UBOAnalysis
 
 
@@ -587,6 +589,96 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertEqual(amount, 35000.0)
         self.assertIn("Stammkapital", evidence)
 
+    def test_parse_money_amount_supports_usd_and_eur_formats(self):
+        parsed_usd = main.parse_money_amount("USD 35,000.00")
+        parsed_eur = main.parse_money_amount("35.000,00 EUR")
+        self.assertEqual(parsed_usd.amount, 35000.0)
+        self.assertEqual(parsed_usd.currency, "USD")
+        self.assertEqual(parsed_eur.amount, 35000.0)
+        self.assertEqual(parsed_eur.currency, "EUR")
+
+    def test_detect_currency_recognizes_symbols_and_codes(self):
+        self.assertEqual(main.detect_currency("€ 35.000,00"), "EUR")
+        self.assertEqual(main.detect_currency("CHF 20'000.00"), "CHF")
+        self.assertEqual(main.detect_currency("$35,000.00"), "USD")
+
+    def test_extract_share_capital_from_english_document(self):
+        segments = [main.DocumentSegment(source_file="uk.txt", page=1, text="Issued share capital: USD 35,000.00")]
+        amount, evidence = main.extract_share_capital(segments)
+        self.assertEqual(amount, 35000.0)
+        self.assertIn("share capital", evidence.lower())
+
+    def test_extract_share_capital_from_french_document(self):
+        segments = [main.DocumentSegment(source_file="fr.txt", page=1, text="Capital social: EUR 35 000,00")]
+        amount, evidence = main.extract_share_capital(segments)
+        self.assertEqual(amount, 35000.0)
+        self.assertIn("capital social", evidence.lower())
+
+    def test_extract_share_capital_from_italian_document(self):
+        segments = [main.DocumentSegment(source_file="it.txt", page=1, text="Capitale sociale EUR 35.000,00")]
+        amount, evidence = main.extract_share_capital(segments)
+        self.assertEqual(amount, 35000.0)
+        self.assertIn("capitale sociale", evidence.lower())
+
+    def test_extract_share_capital_from_austrian_firmenbuch_kapital_and_summe(self):
+        segments = [
+            main.DocumentSegment(source_file="fb.pdf", page=1, text="KAPITAL\n36 EUR 36.836,42"),
+            main.DocumentSegment(source_file="fb.pdf", page=3, text="Summen: EUR 36.836,42 EUR 36.836,42"),
+        ]
+        amount, evidence = main.extract_share_capital(segments)
+        self.assertEqual(amount, 36836.42)
+        self.assertIn("KAPITAL", evidence.upper())
+
+    def test_post_process_calculates_ownership_percent_from_firmenbuch_kapital(self):
+        segments = [
+            main.DocumentSegment(source_file="fb.pdf", page=1, text="KAPITAL\n36 EUR 36.836,42"),
+            main.DocumentSegment(
+                source_file="fb.pdf",
+                page=2,
+                text=(
+                    "GESELLSCHAFTER/IN STAMMEINLAGE HIERAUF GELEISTET\n"
+                    "B Martin Sponring, geb. 14.08.1965\n"
+                    "36 ....................... EUR 34.626,23\n"
+                    "C Gertraud Sponring, geb. 11.03.1966\n"
+                    "36 ........................ EUR 2.210,19"
+                ),
+            ),
+            main.DocumentSegment(source_file="fb.pdf", page=3, text="Summen: EUR 36.836,42 EUR 36.836,42"),
+        ]
+        final_output = FinalUBOResult(
+            entities=[
+                sample_entity(entity_id="c1", name="Hubert Sponring GmbH", canonical_name="hubert sponring gmbh"),
+                sample_entity(entity_id="p1", entity_type="person", name="Martin Sponring", canonical_name="martin sponring"),
+                sample_entity(entity_id="p2", entity_type="person", name="Gertraud Sponring", canonical_name="gertraud sponring"),
+            ],
+            relationships=[
+                sample_relationship(
+                    relationship_id="r1",
+                    from_entity_name="Martin Sponring",
+                    to_entity_name="Hubert Sponring GmbH",
+                    relationship_type="shareholder_of",
+                    ownership_percent=None,
+                    evidence_text="Martin Sponring ... EUR 34.626,23",
+                ),
+                sample_relationship(
+                    relationship_id="r2",
+                    from_entity_name="Gertraud Sponring",
+                    to_entity_name="Hubert Sponring GmbH",
+                    relationship_type="shareholder_of",
+                    ownership_percent=None,
+                    evidence_text="Gertraud Sponring ... EUR 2.210,19",
+                ),
+            ],
+            ubo_analysis=UBOAnalysis(ubo_list=[], chains=[], notes=[], unresolved_ambiguities=[]),
+        )
+        processed = main.post_process_final_output(final_output, segments, [])
+        ownership_by_name = {relationship.from_entity_name: relationship.ownership_percent for relationship in processed.relationships}
+        self.assertEqual(ownership_by_name["Martin Sponring"], 94.0)
+        self.assertEqual(ownership_by_name["Gertraud Sponring"], 6.0)
+        ubo_by_name = {item.person_name: item.total_effective_ownership_percent for item in processed.ubo_analysis.ubo_list}
+        self.assertEqual(ubo_by_name["Martin Sponring"], 94.0)
+        self.assertEqual(ubo_by_name["Gertraud Sponring"], 6.0)
+
     def test_post_process_calculates_ownership_percent_from_stammkapital(self):
         segments = [
             main.DocumentSegment(source_file="fb.txt", page=1, text="Stammkapital EUR 35.000,00"),
@@ -625,6 +717,104 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertEqual(processed.relationships[0].ownership_percent, 75.0)
         self.assertEqual(processed.ubo_analysis.ubo_list[0].total_effective_ownership_percent, 75.0)
         self.assertEqual(processed.ubo_analysis.chains[0].effective_ownership_percent, 75.0)
+
+    def test_extract_shareholder_contributions_supports_name_then_amount_layout(self):
+        segments = [
+            main.DocumentSegment(
+                source_file="intl.txt",
+                page=1,
+                text="Shareholders / Capital Contributions\nAlice Example\nUSD 21,000.00",
+            )
+        ]
+        contributions = main.extract_shareholder_contributions(segments)
+        self.assertEqual(contributions[0]["name"], "Alice Example")
+        self.assertEqual(contributions[0]["amount"], 21000.0)
+
+    def test_extract_shareholder_contributions_supports_name_and_amount_same_line(self):
+        segments = [
+            main.DocumentSegment(
+                source_file="intl.txt",
+                page=1,
+                text="Shareholder register\nAlice Example USD 21,000.00\nBob Example USD 14,000.00",
+            )
+        ]
+        contributions = main.extract_shareholder_contributions(segments)
+        self.assertEqual(len(contributions), 2)
+        self.assertEqual(contributions[0]["amount"], 21000.0)
+        self.assertEqual(contributions[1]["amount"], 14000.0)
+
+    def test_extract_shareholder_contributions_ignores_leading_line_number_as_amount(self):
+        segments = [
+            main.DocumentSegment(
+                source_file="fb.txt",
+                page=1,
+                text="GESELLSCHAFTER/IN STAMMEINLAGE HIERAUF GELEISTET\nB Martin Sponring\n36 ....................... EUR 34.626,23",
+            )
+        ]
+        contributions = main.extract_shareholder_contributions(segments)
+        self.assertEqual(contributions[0]["amount"], 34626.23)
+
+    def test_extract_shareholder_contributions_does_not_assign_total_line_to_last_holder(self):
+        segments = [
+            main.DocumentSegment(
+                source_file="intl.txt",
+                page=1,
+                text=(
+                    "Shareholder register\nAlice Example USD 21,000.00\n"
+                    "Bob Example USD 14,000.00\nTotal: USD 35,000.00"
+                ),
+            )
+        ]
+        contributions = main.extract_shareholder_contributions(segments)
+        self.assertEqual(len(contributions), 2)
+        self.assertEqual({item["name"] for item in contributions}, {"Alice Example", "Bob Example"})
+
+    def test_compute_share_percentages_prefers_plausible_document_percent(self):
+        contributions = [
+            {"name": "Alice Example", "amount": 21000.0, "ownership_percent": 60.0},
+            {"name": "Bob Example", "amount": 14000.0, "ownership_percent": None},
+        ]
+        percentages = main.compute_share_percentages(35000.0, contributions)
+        self.assertEqual(percentages["alice example"], 60.0)
+        self.assertEqual(percentages["bob example"], 40.0)
+
+    def test_share_capital_parser_uses_decimal_internally(self):
+        parsed = share_capital_parser.parse_money_amount("GBP 35,000.00")
+        self.assertIsInstance(parsed.amount, Decimal)
+        self.assertEqual(parsed.amount, Decimal("35000.00"))
+        decisions = share_capital_parser.compute_share_percentage_decisions(
+            Decimal("35000.00"),
+            [{"name": "Alice Example", "amount": Decimal("21000.00"), "ownership_percent": None}],
+        )
+        self.assertEqual(decisions["alice example"].percent, Decimal("60.0000"))
+
+    def test_share_capital_parser_tracks_sum_line_fallback_provenance(self):
+        segments = [main.DocumentSegment(source_file="fb.txt", page=1, text="Total: USD 35,000.00")]
+        result = share_capital_parser.extract_share_capital_details(segments)
+        self.assertEqual(result.amount, Decimal("35000.00"))
+        self.assertEqual(result.source_kind, "fallback_sum_line")
+        self.assertIn("total_line_fallback", result.decision_trace)
+
+    def test_share_capital_parser_rejects_implausible_document_percent_and_computes(self):
+        decisions = share_capital_parser.compute_share_percentage_decisions(
+            Decimal("35000.00"),
+            [
+                {
+                    "name": "Alice Example",
+                    "amount": Decimal("21000.00"),
+                    "ownership_percent": Decimal("90"),
+                    "evidence_text": "Alice Example 90%",
+                }
+            ],
+        )
+        self.assertEqual(decisions["alice example"].percent, Decimal("60.0000"))
+        self.assertEqual(decisions["alice example"].source_kind, "computed")
+
+    def test_extract_share_capital_from_capital_stock_term(self):
+        segments = [main.DocumentSegment(source_file="us.txt", page=1, text="Capital stock USD 35,000.00")]
+        amount, evidence = main.extract_share_capital(segments)
+        self.assertEqual(amount, 35000.0)
+        self.assertIn("capital stock", evidence.lower())
 
     def test_post_process_keeps_percent_null_without_stammkapital_and_adds_note(self):
         segments = [

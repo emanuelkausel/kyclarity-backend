@@ -31,6 +31,7 @@ from PIL import Image
 from pydantic import BaseModel, ValidationError
 from starlette.middleware.base import BaseHTTPMiddleware
 
+from parsers import share_capital as share_capital_parser
 from schemas import ChunkExtractionResult, Entity, FinalUBOResult, Relationship
 
 # =============================================================================
@@ -94,6 +95,51 @@ CONFIDENCE_ORDER = {"high": 3, "medium": 2, "low": 1}
 PERSON_SUFFIX_TOKENS = {"jr", "sr", "ii", "iii", "iv"}
 COMPANY_SUFFIX_PATTERN = re.compile(
     r"\b(gmbh|mbh|ag|ltd|limited|llc|inc|incorporated|corp|corporation|plc|sa|sarl|oy|ab|kg|kgaa|bv|nv)\b"
+)
+CAPITAL_LABEL_PATTERNS = (
+    r"stammkapital",
+    r"grundkapital",
+    r"\bkapital\b",
+    r"share capital",
+    r"issued capital",
+    r"subscribed capital",
+    r"paid[\s-]?in capital",
+    r"registered capital",
+    r"capital social",
+    r"capitale sociale",
+    r"capital stock",
+    r"nominal capital",
+)
+CONTRIBUTION_HEADER_PATTERNS = (
+    r"gesellschafter/?in.*stammeinlage",
+    r"shareholders?.*(capital|contribution|holding|ownership)",
+    r"shareholder register",
+    r"capital subscribed",
+    r"capital paid",
+    r"capital contribution",
+    r"apports?",
+    r"associ[ée]s?.*apports?",
+    r"soci[ée]taires?.*apports?",
+    r"quote",
+)
+TOTAL_LINE_PATTERNS = (
+    r"^summen?:",
+    r"^sum(?:me)?:",
+    r"^gesamt(?:summe)?:",
+    r"^total(?:e)?:",
+    r"^totale:",
+)
+CURRENCY_SYMBOL_TO_CODE = {
+    "€": "EUR",
+    "$": "USD",
+    "£": "GBP",
+    "CHF": "CHF",
+    "PLN": "PLN",
+    "CZK": "CZK",
+    "HUF": "HUF",
+}
+GENERIC_CURRENCY_PATTERN = re.compile(
+    r"\b(EUR|USD|CHF|GBP|PLN|CZK|HUF|AUD|CAD|JPY|SEK|NOK|DKK|RON|BGN|RSD|TRY|CNY|HKD|SGD)\b|[€$£]"
 )
 
 request_id_ctx: ContextVar[str] = ContextVar("request_id", default="-")
@@ -290,6 +336,13 @@ class PdfInspectionResult:
     low_text_pages: list[int]
     substantial_text_pages: list[int]
     pipeline: str
+
+
+@dataclass
+class ParsedMoneyAmount:
+    amount: float
+    currency: str | None
+    raw_text: str
 
 
 @dataclass
@@ -520,26 +573,89 @@ def normalize_ownership_percent(value: Any) -> float | None:
     return numeric
 
 
-def parse_euro_amount(value: str | None) -> float | None:
-    text = normalize_whitespace(value or "")
-    if not text:
+def detect_currency(value: str | None) -> str | None:
+    return share_capital_parser.detect_currency(value)
+
+
+def _parse_localized_number(raw_number: str) -> float | None:
+    candidate = normalize_whitespace(raw_number).replace(" ", "").replace("'", "").replace("’", "")
+    if not candidate:
         return None
-    match = re.search(r"(?:eur\s*)?(\d{1,3}(?:[.\s]\d{3})*(?:,\d{2})?|\d+(?:,\d{2})?)", text, re.I)
-    if not match:
-        return None
-    amount = match.group(1).replace(" ", "").replace(".", "").replace(",", ".")
+    last_dot = candidate.rfind(".")
+    last_comma = candidate.rfind(",")
+    if last_dot >= 0 and last_comma >= 0:
+        if last_dot > last_comma:
+            decimal_sep = "."
+            thousands_sep = ","
+        else:
+            decimal_sep = ","
+            thousands_sep = "."
+        normalized = candidate.replace(thousands_sep, "").replace(decimal_sep, ".")
+    elif "," in candidate:
+        suffix = candidate.split(",")[-1]
+        normalized = candidate.replace(",", ".") if len(suffix) == 2 else candidate.replace(",", "")
+    elif "." in candidate:
+        suffix = candidate.split(".")[-1]
+        normalized = candidate if len(suffix) == 2 else candidate.replace(".", "")
+    else:
+        normalized = candidate
     try:
-        numeric = float(amount)
+        numeric = float(normalized)
     except ValueError:
         return None
     return numeric if numeric > 0 else None
 
 
+def parse_money_amount(value: str | None) -> ParsedMoneyAmount | None:
+    parsed = share_capital_parser.parse_money_amount(value)
+    if not parsed:
+        return None
+    return ParsedMoneyAmount(
+        amount=share_capital_parser.decimal_to_float(parsed.amount),
+        currency=parsed.currency,
+        raw_text=parsed.raw_text,
+    )
+
+
+def extract_money_amount_candidates(value: str | None) -> list[ParsedMoneyAmount]:
+    return [parse_money_amount(candidate.raw_text) for candidate in share_capital_parser.extract_money_amount_candidates(value) if parse_money_amount(candidate.raw_text) is not None]
+
+
+def select_best_money_amount(value: str | None) -> ParsedMoneyAmount | None:
+    return parse_money_amount(value)
+
+
+def parse_euro_amount(value: str | None) -> float | None:
+    parsed = select_best_money_amount(value)
+    return parsed.amount if parsed else None
+
+
+def is_total_line(text: str) -> bool:
+    return share_capital_parser.is_total_line(text)
+
+
+def looks_like_contribution_header(text: str) -> bool:
+    return share_capital_parser.looks_like_contribution_header(text)
+
+
+def looks_like_capital_line(text: str) -> bool:
+    return share_capital_parser.looks_like_capital_line(text)
+
+
+def normalize_shareholder_name_candidate(text: str) -> str:
+    return share_capital_parser.normalize_shareholder_name_candidate(text)
+
+
+def looks_like_shareholder_name_line(text: str) -> bool:
+    return share_capital_parser.looks_like_shareholder_name_line(text)
+
+
+def extract_inline_percentage(text: str | None) -> float | None:
+    return normalize_ownership_percent(text)
+
+
 def strip_person_birth_details(name: str) -> str:
-    cleaned = re.sub(r"\bgeb\.?\s*\d{1,2}[./-]\d{1,2}[./-]\d{2,4}\b", "", name, flags=re.I)
-    cleaned = re.sub(r"\b\d{1,2}[./-]\d{1,2}[./-]\d{2,4}\b", "", cleaned)
-    cleaned = re.sub(r"\bgeboren am\b.*$", "", cleaned, flags=re.I)
-    return normalize_whitespace(cleaned.strip(" ,;:-"))
+    return share_capital_parser.strip_person_birth_details(name)
 
 
 def extract_registration_number(text: str) -> str | None:
@@ -548,51 +664,12 @@ def extract_registration_number(text: str) -> str | None:
 
 
 def extract_share_capital(segments: list[DocumentSegment]) -> tuple[float | None, str | None]:
-    patterns = [
-        r"stammkapital\s*(?:eur)?\s*([0-9][0-9.\s]*(?:,\d{2})?)",
-        r"eur\s*([0-9][0-9.\s]*(?:,\d{2})?)\s*stammkapital",
-    ]
-    for segment in segments:
-        for pattern in patterns:
-            match = re.search(pattern, segment.text, re.I)
-            if match:
-                amount = parse_euro_amount(match.group(1))
-                if amount is not None:
-                    return amount, normalize_whitespace(match.group(0))
-    return None, None
+    result = share_capital_parser.extract_share_capital_details(segments)
+    return share_capital_parser.decimal_to_float(result.amount), result.evidence_text
 
 
 def extract_shareholder_contributions(segments: list[DocumentSegment]) -> list[dict[str, Any]]:
-    contributions: list[dict[str, Any]] = []
-    header_seen = False
-    for segment in segments:
-        lines = [normalize_whitespace(line) for line in segment.text.splitlines() if normalize_whitespace(line)]
-        for line in lines:
-            if re.search(r"gesellschafter/?in.*stammeinlage", line, re.I):
-                header_seen = True
-                continue
-            if re.search(r"stammkapital", line, re.I):
-                continue
-            if not header_seen and not re.search(r"(stammeinlage|hierauf geleistet|gesellschafter|shareholder)", line, re.I):
-                continue
-            amount = parse_euro_amount(line)
-            if amount is None:
-                continue
-            cleaned = re.sub(r"(eur\s*)?[0-9][0-9.\s]*(?:,\d{2})?", "", line, flags=re.I)
-            cleaned = re.sub(r"\bhierauf geleistet\b.*$", "", cleaned, flags=re.I)
-            cleaned = normalize_whitespace(cleaned.strip(" |-:;"))
-            if not cleaned:
-                continue
-            contributions.append(
-                {
-                    "name": cleaned,
-                    "amount": amount,
-                    "evidence_text": line,
-                    "page": segment.page,
-                    "source_file": segment.source_file,
-                }
-            )
-    return contributions
+    return [share_capital_parser.contribution_to_public_dict(entry) for entry in share_capital_parser.extract_shareholder_contributions_details(segments)]
 
 
 def normalize_person_entity(entity: Entity) -> Entity:
@@ -1862,6 +1939,14 @@ def resolve_company_entity(entities: list[Entity]) -> Entity | None:
     return companies[0]
 
 
+def compute_share_percentages(
+    share_capital: float | None,
+    contributions: list[dict[str, Any]],
+) -> dict[str, float]:
+    decisions = share_capital_parser.compute_share_percentage_decisions(share_capital, contributions)
+    return {name: share_capital_parser.decimal_to_float(decision.percent) for name, decision in decisions.items()}
+
+
 def apply_share_capital_relationship_updates(
     relationships: list[Relationship],
     entities: list[Entity],
@@ -1876,6 +1961,7 @@ def apply_share_capital_relationship_updates(
         return relationships
 
     contribution_by_name = {canonicalize_name(item["name"]): item for item in contributions}
+    contribution_percentages = compute_share_percentages(share_capital, contributions)
     updated: list[Relationship] = []
     seen_keys: set[tuple[str, str]] = set()
     for relationship in relationships:
@@ -1886,8 +1972,8 @@ def apply_share_capital_relationship_updates(
         if payload["relationship_type"] in {"owns", "shareholder_of"}:
             contribution = contribution_by_name.get(canonicalize_name(payload["from_entity_name"]))
             if contribution and canonicalize_name(payload["to_entity_name"]) == canonicalize_name(company.name):
-                derived = round((contribution["amount"] / share_capital) * 100, 4)
-                if 0 <= derived <= 100 and parsed_percent is None:
+                derived = contribution_percentages.get(canonicalize_name(payload["from_entity_name"]))
+                if derived is not None and parsed_percent is None:
                     payload["ownership_percent"] = derived
                     payload["relationship_type"] = "shareholder_of"
                     payload["ownership_basis"] = "direct"
@@ -1903,8 +1989,8 @@ def apply_share_capital_relationship_updates(
         contribution_key = (canonicalize_name(contribution["name"]), canonicalize_name(company.name))
         if contribution_key in seen_keys:
             continue
-        derived = round((contribution["amount"] / share_capital) * 100, 4)
-        if not 0 <= derived <= 100:
+        derived = contribution_percentages.get(canonicalize_name(contribution["name"]))
+        if derived is None:
             continue
         updated.append(
             Relationship.model_validate(
@@ -2056,8 +2142,33 @@ def post_process_final_output(
     ambiguities: list[str],
 ) -> FinalUBOResult:
     normalized_entities = [normalize_person_entity(normalize_entity(entity)) for entity in result.entities]
-    share_capital, capital_evidence = extract_share_capital(segments)
-    contributions = extract_shareholder_contributions(segments)
+    capital_result = share_capital_parser.extract_share_capital_details(segments)
+    contribution_entries = share_capital_parser.extract_shareholder_contributions_details(segments)
+    share_percentage_decisions = share_capital_parser.compute_share_percentage_decisions(capital_result.amount, contribution_entries)
+    share_capital = share_capital_parser.decimal_to_float(capital_result.amount)
+    capital_evidence = capital_result.evidence_text
+    contributions = [share_capital_parser.contribution_to_public_dict(entry) for entry in contribution_entries]
+    if capital_result.amount is not None:
+        capital_msg = "Capital recognized via sum-line fallback" if capital_result.source_kind == "fallback_sum_line" else "Capital recognized via labeled document line"
+        log_event(logging.INFO, f"{capital_msg}: {capital_result.evidence_text}", step="share_capital_parse", status="ok")
+    elif any(share_capital_parser.is_total_line(normalize_whitespace(line)) for segment in segments for line in segment.text.splitlines()):
+        log_event(logging.INFO, "Capital fallback candidates found but no plausible amount selected", step="share_capital_parse", status="fallback")
+    if contribution_entries:
+        log_event(
+            logging.INFO,
+            f"Structured shareholder extraction produced {len(contribution_entries)} contribution candidates",
+            step="shareholder_parse",
+            status="ok",
+        )
+    if share_percentage_decisions:
+        document_count = sum(1 for decision in share_percentage_decisions.values() if decision.source_kind == "document_explicit")
+        computed_count = sum(1 for decision in share_percentage_decisions.values() if decision.source_kind == "computed")
+        log_event(
+            logging.INFO,
+            f"Ownership percentage decisions resolved {document_count} document values and {computed_count} computed values",
+            step="ownership_percent",
+            status="ok",
+        )
     filtered_relationships = filter_irrelevant_relationships(result.relationships, normalized_entities)
     capital_relationships = apply_share_capital_relationship_updates(filtered_relationships, normalized_entities, share_capital, contributions)
     deduped_entities = deduplicate_entities(normalized_entities)
