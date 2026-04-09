@@ -77,9 +77,12 @@ OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-5.2")
 OPENAI_SERVICE_TIER = os.getenv("OPENAI_SERVICE_TIER", "flex")
 OPENAI_TIMEOUT_SECONDS = float(os.getenv("OPENAI_TIMEOUT_SECONDS", "90"))
 OPENAI_MAX_RETRIES = int(os.getenv("OPENAI_MAX_RETRIES", "2"))
+OPENAI_RETRY_BACKOFF_SECONDS = float(os.getenv("OPENAI_RETRY_BACKOFF_SECONDS", "1.0"))
 OPENAI_PROMPT_CACHE_RETENTION = os.getenv("OPENAI_PROMPT_CACHE_RETENTION", "24h")
 MAX_UPLOAD_SIZE_BYTES = int(os.getenv("MAX_UPLOAD_SIZE_BYTES", str(10 * 1024 * 1024)))
 REQUEST_ID_HEADER = "X-Request-ID"
+UPSTREAM_FAILURE_THRESHOLD = int(os.getenv("UPSTREAM_FAILURE_THRESHOLD", "3"))
+UPSTREAM_CIRCUIT_OPEN_SECONDS = float(os.getenv("UPSTREAM_CIRCUIT_OPEN_SECONDS", "30"))
 
 ALLOWED_EXTENSIONS = {
     ".pdf",
@@ -470,10 +473,25 @@ class JsonFormatter(logging.Formatter):
 
         error_type = getattr(record, "error_type", None)
         duration_ms = getattr(record, "duration_ms", None)
+        upstream_service = getattr(record, "upstream_service", None)
+        payload_size = getattr(record, "payload_size", None)
+        response_status = getattr(record, "response_status", None)
+        attempt = getattr(record, "attempt", None)
+        details = getattr(record, "details", None)
         if error_type:
             payload["error_type"] = error_type
         if duration_ms is not None:
             payload["duration_ms"] = round(duration_ms, 2)
+        if upstream_service:
+            payload["upstream_service"] = upstream_service
+        if payload_size is not None:
+            payload["payload_size"] = payload_size
+        if response_status is not None:
+            payload["response_status"] = response_status
+        if attempt is not None:
+            payload["attempt"] = attempt
+        if details:
+            payload["details"] = details
         if record.exc_info:
             payload["stacktrace"] = self.formatException(record.exc_info)
 
@@ -494,6 +512,36 @@ def configure_logging() -> logging.Logger:
 
 logger = configure_logging()
 client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
+upstream_health_state: dict[str, dict[str, Any]] = defaultdict(
+    lambda: {
+        "reachable": True,
+        "consecutive_failures": 0,
+        "last_error_type": None,
+        "last_error_message": None,
+        "last_status_code": None,
+        "last_failure_at": None,
+    }
+)
+
+
+class UpstreamServiceError(HTTPException):
+    """Structured upstream failure used across handlers and partial fallbacks."""
+
+    def __init__(
+        self,
+        *,
+        status_code: int,
+        message: str,
+        stage: str,
+        upstream_service: str,
+        error_kind: str,
+        details: str,
+    ) -> None:
+        super().__init__(status_code=status_code, detail=message)
+        self.stage = stage
+        self.upstream_service = upstream_service
+        self.error_kind = error_kind
+        self.details = details
 
 
 def error_code_for_status(status_code: int) -> str:
@@ -520,6 +568,11 @@ def log_event(
     request: Request | None = None,
     error_type: str | None = None,
     duration_ms: float | None = None,
+    upstream_service: str | None = None,
+    payload_size: int | None = None,
+    response_status: int | None = None,
+    attempt: int | None = None,
+    details: str | None = None,
     exc_info: Any = None,
 ) -> None:
     request_id = request_id_ctx.get()
@@ -541,21 +594,116 @@ def log_event(
             "status": status,
             "error_type": error_type,
             "duration_ms": duration_ms,
+            "upstream_service": upstream_service,
+            "payload_size": payload_size,
+            "response_status": response_status,
+            "attempt": attempt,
+            "details": details,
         },
         exc_info=exc_info,
     )
 
 
-def build_error_response(status_code: int, code: str, message: str, request_id: str) -> JSONResponse:
+def build_error_response(
+    status_code: int,
+    code: str,
+    message: str,
+    request_id: str,
+    *,
+    extra_error_fields: dict[str, Any] | None = None,
+) -> JSONResponse:
+    error_payload = {"code": code, "message": message, "request_id": request_id}
+    if extra_error_fields:
+        error_payload.update({key: value for key, value in extra_error_fields.items() if value is not None})
     return JSONResponse(
         status_code=status_code,
-        content={"error": {"code": code, "message": message, "request_id": request_id}},
+        content={"error": error_payload},
         headers={REQUEST_ID_HEADER: request_id},
     )
 
 
 def get_request_id_from_state(request: Request) -> str:
     return getattr(request.state, "request_id", request_id_ctx.get())
+
+
+def estimate_payload_size(input_payload: Any) -> int:
+    try:
+        return len(json.dumps(input_payload, ensure_ascii=True, default=str))
+    except Exception:
+        return len(str(input_payload))
+
+
+def mark_upstream_success(upstream_service: str) -> None:
+    state = upstream_health_state[upstream_service]
+    state["reachable"] = True
+    state["consecutive_failures"] = 0
+    state["last_error_type"] = None
+    state["last_error_message"] = None
+    state["last_status_code"] = None
+
+
+def mark_upstream_failure(
+    upstream_service: str,
+    *,
+    error_type: str,
+    message: str,
+    status_code: int | None,
+) -> None:
+    state = upstream_health_state[upstream_service]
+    state["consecutive_failures"] += 1
+    state["last_error_type"] = error_type
+    state["last_error_message"] = message
+    state["last_status_code"] = status_code
+    state["last_failure_at"] = time.time()
+    state["reachable"] = state["consecutive_failures"] < UPSTREAM_FAILURE_THRESHOLD
+
+
+def ensure_upstream_ready(upstream_service: str, *, stage: str) -> None:
+    state = upstream_health_state[upstream_service]
+    last_failure_at = state.get("last_failure_at")
+    if not last_failure_at:
+        return
+    if state.get("consecutive_failures", 0) < UPSTREAM_FAILURE_THRESHOLD:
+        return
+    if (time.time() - last_failure_at) > UPSTREAM_CIRCUIT_OPEN_SECONDS:
+        state["reachable"] = True
+        state["consecutive_failures"] = 0
+        return
+    raise UpstreamServiceError(
+        status_code=503,
+        message="Upstream service is temporarily unavailable.",
+        stage=stage,
+        upstream_service=upstream_service,
+        error_kind="unavailable",
+        details=state.get("last_error_message") or "Circuit breaker open after repeated upstream failures.",
+    )
+
+
+def serialize_processing_error(exc: Exception, *, default_stage: str) -> dict[str, Any]:
+    if isinstance(exc, UpstreamServiceError):
+        stage = "entity_extraction" if exc.stage.startswith("llm_") else exc.stage
+        return {
+            "stage": stage,
+            "upstream_service": exc.upstream_service,
+            "type": exc.error_kind,
+            "details": exc.details,
+            "request_id": request_id_ctx.get(),
+        }
+    if isinstance(exc, HTTPException):
+        return {
+            "stage": default_stage,
+            "upstream_service": "pipeline",
+            "type": error_code_for_status(exc.status_code),
+            "details": str(exc.detail),
+            "request_id": request_id_ctx.get(),
+        }
+    return {
+        "stage": default_stage,
+        "upstream_service": "pipeline",
+        "type": type(exc).__name__,
+        "details": str(exc),
+        "request_id": request_id_ctx.get(),
+    }
 
 
 def get_api_key() -> str:
@@ -1063,6 +1211,14 @@ async def http_exception_handler(request: Request, exc: HTTPException) -> JSONRe
     request_id = get_request_id_from_state(request)
     detail = exc.detail if isinstance(exc.detail, str) else "Request failed."
     status_code = exc.status_code
+    extra_error_fields = None
+    if isinstance(exc, UpstreamServiceError):
+        extra_error_fields = {
+            "stage": exc.stage,
+            "upstream_service": exc.upstream_service,
+            "type": exc.error_kind,
+            "details": exc.details,
+        }
     log_event(
         logging.WARNING if status_code < 500 else logging.ERROR,
         detail,
@@ -1070,8 +1226,17 @@ async def http_exception_handler(request: Request, exc: HTTPException) -> JSONRe
         status="failed",
         request=request,
         error_type=type(exc).__name__,
+        upstream_service=getattr(exc, "upstream_service", None),
+        response_status=status_code,
+        details=getattr(exc, "details", None),
     )
-    return build_error_response(status_code, error_code_for_status(status_code), detail, request_id)
+    return build_error_response(
+        status_code,
+        error_code_for_status(status_code),
+        detail,
+        request_id,
+        extra_error_fields=extra_error_fields,
+    )
 
 
 @app.exception_handler(RequestValidationError)
@@ -1832,91 +1997,219 @@ def call_openai_structured(
     schema_name: str,
     step: str,
 ) -> str:
-    """Perform one structured Responses API call with centralized error mapping."""
+    """Perform one structured Responses API call with retry/backoff and rich diagnostics."""
 
-    started = time.perf_counter()
-    try:
-        response = client.responses.create(
-            model=OPENAI_MODEL,
-            service_tier=OPENAI_SERVICE_TIER,
-            temperature=0,
-            timeout=OPENAI_TIMEOUT_SECONDS,
-            instructions=instructions,
-            input=input_payload,
-            text={"format": build_json_schema(schema_model, schema_name)},
-            prompt_cache_key=f"kyclarity:{step}:{OPENAI_MODEL}",
-            prompt_cache_retention=OPENAI_PROMPT_CACHE_RETENTION,
-        )
-        raw = _extract_message_content(response)
-        duration_ms = (time.perf_counter() - started) * 1000
-        log_event(
-            logging.INFO,
-            f"Upstream call succeeded (model={OPENAI_MODEL}, service_tier={OPENAI_SERVICE_TIER})",
-            step=step,
-            status="ok",
-            duration_ms=duration_ms,
-        )
-        return raw
-    except APITimeoutError as exc:
-        duration_ms = (time.perf_counter() - started) * 1000
-        log_event(
-            logging.ERROR,
-            "Upstream timeout",
-            step=step,
-            status="failed",
-            error_type=type(exc).__name__,
-            duration_ms=duration_ms,
-            exc_info=True,
-        )
-        raise HTTPException(status_code=504, detail="Upstream timeout during document analysis.") from exc
-    except APIConnectionError as exc:
-        duration_ms = (time.perf_counter() - started) * 1000
-        log_event(
-            logging.ERROR,
-            "Upstream connection failure",
-            step=step,
-            status="failed",
-            error_type=type(exc).__name__,
-            duration_ms=duration_ms,
-            exc_info=True,
-        )
-        raise HTTPException(status_code=503, detail="Upstream connection error during document analysis.") from exc
-    except APIStatusError as exc:
-        duration_ms = (time.perf_counter() - started) * 1000
-        log_event(
-            logging.ERROR,
-            f"Upstream returned status {exc.status_code}",
-            step=step,
-            status="failed",
-            error_type=type(exc).__name__,
-            duration_ms=duration_ms,
-            exc_info=True,
-        )
-        raise HTTPException(status_code=502, detail="Upstream service returned an error.") from exc
-    except OpenAIError as exc:
-        duration_ms = (time.perf_counter() - started) * 1000
-        log_event(
-            logging.ERROR,
-            "Unexpected upstream error",
-            step=step,
-            status="failed",
-            error_type=type(exc).__name__,
-            duration_ms=duration_ms,
-            exc_info=True,
-        )
-        raise HTTPException(status_code=502, detail="Unexpected upstream service error.") from exc
-    except ValueError as exc:
-        duration_ms = (time.perf_counter() - started) * 1000
-        log_event(
-            logging.ERROR,
-            str(exc),
-            step=step,
-            status="failed",
-            error_type=type(exc).__name__,
-            duration_ms=duration_ms,
-            exc_info=True,
-        )
-        raise HTTPException(status_code=502, detail="Invalid upstream response.") from exc
+    upstream_service = "openai"
+    ensure_upstream_ready(upstream_service, stage=step)
+    payload_size = estimate_payload_size(input_payload)
+    last_exc: Exception | None = None
+
+    for attempt in range(OPENAI_MAX_RETRIES + 1):
+        started = time.perf_counter()
+        try:
+            response = client.responses.create(
+                model=OPENAI_MODEL,
+                service_tier=OPENAI_SERVICE_TIER,
+                temperature=0,
+                timeout=max(OPENAI_TIMEOUT_SECONDS, 60),
+                instructions=instructions,
+                input=input_payload,
+                text={"format": build_json_schema(schema_model, schema_name)},
+                prompt_cache_key=f"kyclarity:{step}:{OPENAI_MODEL}",
+                prompt_cache_retention=OPENAI_PROMPT_CACHE_RETENTION,
+            )
+            raw = _extract_message_content(response)
+            duration_ms = (time.perf_counter() - started) * 1000
+            mark_upstream_success(upstream_service)
+            log_event(
+                logging.INFO,
+                f"Upstream call succeeded (model={OPENAI_MODEL}, service_tier={OPENAI_SERVICE_TIER})",
+                step=step,
+                status="ok",
+                duration_ms=duration_ms,
+                upstream_service=upstream_service,
+                payload_size=payload_size,
+                response_status=200,
+                attempt=attempt + 1,
+            )
+            return raw
+        except APITimeoutError as exc:
+            last_exc = exc
+            duration_ms = (time.perf_counter() - started) * 1000
+            mark_upstream_failure(
+                upstream_service,
+                error_type=type(exc).__name__,
+                message="OpenAI request timed out.",
+                status_code=504,
+            )
+            log_event(
+                logging.ERROR,
+                "Upstream timeout",
+                step=step,
+                status="retrying" if attempt < OPENAI_MAX_RETRIES else "failed",
+                error_type=type(exc).__name__,
+                duration_ms=duration_ms,
+                upstream_service=upstream_service,
+                payload_size=payload_size,
+                response_status=504,
+                attempt=attempt + 1,
+                details="OpenAI request timed out.",
+                exc_info=True,
+            )
+            if attempt < OPENAI_MAX_RETRIES:
+                time.sleep(OPENAI_RETRY_BACKOFF_SECONDS * (2**attempt))
+                continue
+            raise UpstreamServiceError(
+                status_code=504,
+                message="Upstream timeout during document analysis.",
+                stage=step,
+                upstream_service=upstream_service,
+                error_kind="timeout",
+                details="OpenAI request timed out.",
+            ) from exc
+        except APIConnectionError as exc:
+            last_exc = exc
+            duration_ms = (time.perf_counter() - started) * 1000
+            mark_upstream_failure(
+                upstream_service,
+                error_type=type(exc).__name__,
+                message="OpenAI connection error.",
+                status_code=503,
+            )
+            log_event(
+                logging.ERROR,
+                "Upstream connection failure",
+                step=step,
+                status="retrying" if attempt < OPENAI_MAX_RETRIES else "failed",
+                error_type=type(exc).__name__,
+                duration_ms=duration_ms,
+                upstream_service=upstream_service,
+                payload_size=payload_size,
+                response_status=503,
+                attempt=attempt + 1,
+                details="OpenAI connection error.",
+                exc_info=True,
+            )
+            if attempt < OPENAI_MAX_RETRIES:
+                time.sleep(OPENAI_RETRY_BACKOFF_SECONDS * (2**attempt))
+                continue
+            raise UpstreamServiceError(
+                status_code=503,
+                message="Upstream connection error during document analysis.",
+                stage=step,
+                upstream_service=upstream_service,
+                error_kind="connection",
+                details="OpenAI connection error.",
+            ) from exc
+        except APIStatusError as exc:
+            last_exc = exc
+            duration_ms = (time.perf_counter() - started) * 1000
+            status_code = exc.status_code or 502
+            details = f"OpenAI returned status {status_code}."
+            mark_upstream_failure(
+                upstream_service,
+                error_type=type(exc).__name__,
+                message=details,
+                status_code=status_code,
+            )
+            log_event(
+                logging.ERROR,
+                f"Upstream returned status {status_code}",
+                step=step,
+                status="retrying" if attempt < OPENAI_MAX_RETRIES and status_code >= 500 else "failed",
+                error_type=type(exc).__name__,
+                duration_ms=duration_ms,
+                upstream_service=upstream_service,
+                payload_size=payload_size,
+                response_status=status_code,
+                attempt=attempt + 1,
+                details=details,
+                exc_info=True,
+            )
+            if attempt < OPENAI_MAX_RETRIES and status_code >= 500:
+                time.sleep(OPENAI_RETRY_BACKOFF_SECONDS * (2**attempt))
+                continue
+            raise UpstreamServiceError(
+                status_code=502,
+                message="Upstream service returned an error.",
+                stage=step,
+                upstream_service=upstream_service,
+                error_kind="invalid_response" if status_code < 500 else "connection",
+                details=details,
+            ) from exc
+        except OpenAIError as exc:
+            last_exc = exc
+            duration_ms = (time.perf_counter() - started) * 1000
+            details = "Unexpected OpenAI SDK error."
+            mark_upstream_failure(
+                upstream_service,
+                error_type=type(exc).__name__,
+                message=details,
+                status_code=502,
+            )
+            log_event(
+                logging.ERROR,
+                "Unexpected upstream error",
+                step=step,
+                status="failed",
+                error_type=type(exc).__name__,
+                duration_ms=duration_ms,
+                upstream_service=upstream_service,
+                payload_size=payload_size,
+                response_status=502,
+                attempt=attempt + 1,
+                details=details,
+                exc_info=True,
+            )
+            raise UpstreamServiceError(
+                status_code=502,
+                message="Unexpected upstream service error.",
+                stage=step,
+                upstream_service=upstream_service,
+                error_kind="connection",
+                details=details,
+            ) from exc
+        except ValueError as exc:
+            last_exc = exc
+            duration_ms = (time.perf_counter() - started) * 1000
+            details = str(exc)
+            mark_upstream_failure(
+                upstream_service,
+                error_type=type(exc).__name__,
+                message=details,
+                status_code=502,
+            )
+            log_event(
+                logging.ERROR,
+                details,
+                step=step,
+                status="failed",
+                error_type=type(exc).__name__,
+                duration_ms=duration_ms,
+                upstream_service=upstream_service,
+                payload_size=payload_size,
+                response_status=502,
+                attempt=attempt + 1,
+                details=details,
+                exc_info=True,
+            )
+            raise UpstreamServiceError(
+                status_code=502,
+                message="Invalid upstream response.",
+                stage=step,
+                upstream_service=upstream_service,
+                error_kind="invalid_response",
+                details=details,
+            ) from exc
+
+    raise UpstreamServiceError(
+        status_code=502,
+        message="Unexpected upstream service error.",
+        stage=step,
+        upstream_service="openai",
+        error_kind="connection",
+        details=str(last_exc) if last_exc else "Unknown upstream failure.",
+    ) from last_exc
 
 
 def validate_structured_payload(raw: str, schema: type[BaseModel], *, step: str) -> BaseModel:
@@ -1960,6 +2253,9 @@ async def retry_openai_call(
                 step=f"{step}_validate",
                 status="retrying" if attempt < OPENAI_MAX_RETRIES else "failed",
                 error_type=type(exc).__name__,
+                upstream_service="openai",
+                attempt=attempt + 1,
+                details=str(exc),
             )
             if attempt >= OPENAI_MAX_RETRIES:
                 break
@@ -1975,7 +2271,14 @@ async def retry_openai_call(
                     {"role": "user", "content": [{"type": "input_text", "text": retry_note}]},
                 ]
 
-    raise HTTPException(status_code=502, detail="Invalid upstream response.") from last_exc
+    raise UpstreamServiceError(
+        status_code=502,
+        message="Invalid upstream response.",
+        stage=step,
+        upstream_service="openai",
+        error_kind="invalid_response",
+        details=str(last_exc) if last_exc else "Structured validation failed.",
+    ) from last_exc
 
 
 def normalize_entity(entity: Entity) -> Entity:
@@ -3631,6 +3934,7 @@ async def extract(files: list[UploadFile] = File(...)):
         raise HTTPException(status_code=400, detail="No files uploaded.")
 
     extracted_results: list[ChunkExtractionResult] = []
+    processing_errors: list[dict[str, Any]] = []
     found_extractable_segments = False
     all_segments: list[DocumentSegment] = []
     for uploaded_file in files:
@@ -3664,6 +3968,17 @@ async def extract(files: list[UploadFile] = File(...)):
                         status="fallback",
                     )
                     result = await process_chunked_document_call(filtered_segments)
+                elif exc.status_code in {502, 503, 504}:
+                    processing_errors.append(serialize_processing_error(exc, default_stage="entity_extraction"))
+                    log_event(
+                        logging.WARNING,
+                        "Continuing with partial result after multimodal upstream failure",
+                        step="partial_fallback",
+                        status="fallback",
+                        upstream_service=getattr(exc, "upstream_service", "openai"),
+                        details=str(exc.detail),
+                    )
+                    continue
                 else:
                     raise
         else:
@@ -3693,25 +4008,50 @@ async def extract(files: list[UploadFile] = File(...)):
                             status="fallback",
                         )
                         result = await process_chunked_document_call(filtered_segments)
+                    elif exc.status_code in {502, 503, 504}:
+                        processing_errors.append(serialize_processing_error(exc, default_stage="entity_extraction"))
+                        log_event(
+                            logging.WARNING,
+                            "Continuing with partial result after text extraction upstream failure",
+                            step="partial_fallback",
+                            status="fallback",
+                            upstream_service=getattr(exc, "upstream_service", "openai"),
+                            details=str(exc.detail),
+                        )
+                        continue
                     else:
                         raise
             else:
-                result = await process_chunked_document_call(filtered_segments)
+                try:
+                    result = await process_chunked_document_call(filtered_segments)
+                except HTTPException as exc:
+                    if exc.status_code in {502, 503, 504}:
+                        processing_errors.append(serialize_processing_error(exc, default_stage="entity_extraction"))
+                        log_event(
+                            logging.WARNING,
+                            "Continuing with partial result after chunked upstream failure",
+                            step="partial_fallback",
+                            status="fallback",
+                            upstream_service=getattr(exc, "upstream_service", "openai"),
+                            details=str(exc.detail),
+                        )
+                        continue
+                    raise
 
         extracted_results.append(result)
 
     if not found_extractable_segments:
         raise HTTPException(status_code=400, detail="No extractable content found in uploaded files.")
-    if not extracted_results:
+    if not extracted_results and not processing_errors:
         raise HTTPException(status_code=400, detail="No processable document content found.")
 
-    deduped_entities = deduplicate_entities([entity for result in extracted_results for entity in result.entities])
+    deduped_entities = deduplicate_entities([entity for result in extracted_results for entity in result.entities]) if extracted_results else []
     deduped_relationships = deduplicate_relationships(
         [relationship for result in extracted_results for relationship in result.relationships]
-    )
-    merged_entities = merge_entities(deduped_entities)
-    merged_relationships = merge_relationships(deduped_relationships)
-    ambiguities = [ambiguity for result in extracted_results for ambiguity in result.ambiguities]
+    ) if extracted_results else []
+    merged_entities = merge_entities(deduped_entities) if deduped_entities else []
+    merged_relationships = merge_relationships(deduped_relationships) if deduped_relationships else []
+    ambiguities = [ambiguity for result in extracted_results for ambiguity in result.ambiguities] if extracted_results else []
 
     final_output = post_process_final_output(
         FinalUBOResult.model_validate(
@@ -3736,9 +4076,89 @@ async def extract(files: list[UploadFile] = File(...)):
         ambiguities,
     )
     payload = build_response_payload(final_output)
+    if processing_errors:
+        payload["partial"] = True
+        payload["processing_errors"] = processing_errors
 
     log_event(logging.INFO, "Extraction completed", step="response", status="ok")
     return JSONResponse(payload, headers={REQUEST_ID_HEADER: request_id_ctx.get()})
+
+
+@app.get("/health/upstreams", dependencies=[Depends(require_api_key)])
+def upstream_health() -> dict[str, Any]:
+    return {
+        "status": "ok",
+        "upstreams": {
+            "openai": {
+                **upstream_health_state["openai"],
+                "configured": bool(os.getenv("OPENAI_API_KEY")),
+            }
+        },
+    }
+
+
+@app.post("/debug/pipeline", dependencies=[Depends(require_api_key)])
+async def debug_pipeline(stage: str = "ingestion", files: list[UploadFile] = File(...)):
+    if not files:
+        raise HTTPException(status_code=400, detail="No files uploaded.")
+    uploaded_file = files[0]
+    raw = await read_upload_bytes(uploaded_file)
+    validate_upload(uploaded_file, raw)
+    filename = uploaded_file.filename or ""
+    content_type = (uploaded_file.content_type or "").lower()
+    plan = route_uploaded_file(raw, filename, content_type)
+    filtered_segments = plan.relevant_segments or plan.segments
+
+    if stage == "ingestion":
+        return {
+            "stage": "ingestion",
+            "pipeline": plan.pipeline,
+            "segment_count": len(plan.segments),
+            "relevant_segment_count": len(filtered_segments),
+            "visual_pages": len(plan.visual_pages),
+        }
+    if stage == "llm_extraction":
+        result = (
+            await process_single_document_call(filtered_segments, plan.visual_pages)
+            if plan.pipeline in {"vision", "hybrid"}
+            else await process_single_document_call(filtered_segments)
+        )
+        return {
+            "stage": "llm_extraction",
+            "entities": [entity.model_dump(mode="json") for entity in result.entities],
+            "relationships": [relationship.model_dump(mode="json") for relationship in result.relationships],
+            "ambiguities": result.ambiguities,
+        }
+    if stage == "post_processing":
+        result = (
+            await process_single_document_call(filtered_segments, plan.visual_pages)
+            if plan.pipeline in {"vision", "hybrid"}
+            else await process_single_document_call(filtered_segments)
+        )
+        final_output = post_process_final_output(
+            FinalUBOResult.model_validate(
+                {
+                    "entities": [entity.model_dump(mode="json") for entity in result.entities],
+                    "relationships": [relationship.model_dump(mode="json") for relationship in result.relationships],
+                    "ubo_analysis": {
+                        "target_entity": None,
+                        "methodology_version": "python-ubo-engine-v2",
+                        "ubo_list": [],
+                        "ownership_ubos": [],
+                        "foundation_ubos": [],
+                        "control_ubos": [],
+                        "fallback_ubos": [],
+                        "chains": [],
+                        "notes": [],
+                        "unresolved_ambiguities": result.ambiguities,
+                    },
+                }
+            ),
+            plan.segments,
+            result.ambiguities,
+        )
+        return {"stage": "post_processing", "payload": build_response_payload(final_output)}
+    raise HTTPException(status_code=400, detail="Unsupported debug stage.")
 
 
 @app.get("/")

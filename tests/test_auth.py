@@ -120,6 +120,7 @@ class ExtractHardeningTests(unittest.TestCase):
         # The default patches keep endpoint tests focused on backend orchestration
         # rather than external OpenAI calls or file parsing side effects.
         os.environ["KYCLARITY_API_KEY"] = "test-secret"
+        main.upstream_health_state.clear()
         self.client = TestClient(main.app, raise_server_exceptions=False)
         self.base_headers = {"X-API-Key": "test-secret"}
         self.default_patches = [
@@ -134,6 +135,7 @@ class ExtractHardeningTests(unittest.TestCase):
         for patcher in reversed(self.default_patches):
             patcher.stop()
         os.environ.pop("KYCLARITY_API_KEY", None)
+        main.upstream_health_state.clear()
 
     def upload(self, *, files=None, headers=None):
         return self.client.post(
@@ -236,7 +238,12 @@ class ExtractHardeningTests(unittest.TestCase):
         for patcher in self.default_patches:
             patcher.start()
 
-        self.assert_error(response, 504, "upstream_timeout", "Upstream timeout during document analysis.")
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()
+        self.assertTrue(payload["partial"])
+        self.assertEqual(payload["processing_errors"][0]["stage"], "entity_extraction")
+        self.assertEqual(payload["processing_errors"][0]["upstream_service"], "openai")
+        self.assertEqual(payload["processing_errors"][0]["type"], "timeout")
 
     def test_upstream_connection_error_returns_503(self):
         request = httpx.Request("POST", "https://api.openai.com/v1/responses")
@@ -248,7 +255,11 @@ class ExtractHardeningTests(unittest.TestCase):
         for patcher in self.default_patches:
             patcher.start()
 
-        self.assert_error(response, 503, "upstream_unavailable", "Upstream connection error during document analysis.")
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()
+        self.assertTrue(payload["partial"])
+        self.assertEqual(payload["processing_errors"][0]["upstream_service"], "openai")
+        self.assertEqual(payload["processing_errors"][0]["type"], "connection")
 
     def test_upstream_status_error_returns_502(self):
         request = httpx.Request("POST", "https://api.openai.com/v1/responses")
@@ -262,7 +273,11 @@ class ExtractHardeningTests(unittest.TestCase):
         for patcher in self.default_patches:
             patcher.start()
 
-        self.assert_error(response, 502, "upstream_error", "Upstream service returned an error.")
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()
+        self.assertTrue(payload["partial"])
+        self.assertEqual(payload["processing_errors"][0]["type"], "connection")
+        self.assertEqual(payload["processing_errors"][0]["upstream_service"], "openai")
 
     def test_openai_calls_use_configured_model_and_service_tier(self):
         for patcher in reversed(self.default_patches):
@@ -328,7 +343,49 @@ class ExtractHardeningTests(unittest.TestCase):
         for patcher in self.default_patches:
             patcher.start()
 
-        self.assert_error(response, 502, "upstream_error", "Invalid upstream response.")
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()
+        self.assertTrue(payload["partial"])
+        self.assertEqual(payload["processing_errors"][0]["type"], "invalid_response")
+
+    def test_upstream_retry_succeeds_before_partial_fallback(self):
+        for patcher in reversed(self.default_patches):
+            patcher.stop()
+        chunk_json = json_string(fake_chunk_payload())
+        request = httpx.Request("POST", "https://api.openai.com/v1/responses")
+        with patch.object(main, "OPENAI_MAX_RETRIES", 2):
+            with patch.object(main, "extract_text_from_generic_bytes", lambda *_: "hello world " * 5):
+                with patch.object(
+                    main.client.responses,
+                    "create",
+                    side_effect=[APIConnectionError(request=request), make_openai_response(chunk_json)],
+                ) as create_mock:
+                    response = self.upload()
+        for patcher in self.default_patches:
+            patcher.start()
+
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()
+        self.assertNotIn("partial", payload)
+        self.assertEqual(create_mock.call_count, 2)
+
+    def test_health_endpoint_exposes_openai_state(self):
+        response = self.client.get("/health/upstreams", headers=self.base_headers)
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()
+        self.assertIn("openai", payload["upstreams"])
+        self.assertIn("configured", payload["upstreams"]["openai"])
+
+    def test_debug_pipeline_ingestion_stage_returns_summary(self):
+        response = self.client.post(
+            "/debug/pipeline?stage=ingestion",
+            headers=self.base_headers,
+            files={"files": ("test.txt", io.BytesIO(b"abc"), "text/plain")},
+        )
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()
+        self.assertEqual(payload["stage"], "ingestion")
+        self.assertIn("pipeline", payload)
 
     def test_deduplicates_entities_and_relationships(self):
         duplicate_entities = [
