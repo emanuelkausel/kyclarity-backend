@@ -244,6 +244,7 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertEqual(payload["processing_errors"][0]["stage"], "entity_extraction")
         self.assertEqual(payload["processing_errors"][0]["upstream_service"], "openai")
         self.assertEqual(payload["processing_errors"][0]["type"], "timeout")
+        self.assertEqual(payload["processing_errors"][0]["model"], "gpt-5.2")
 
     def test_upstream_connection_error_returns_503(self):
         request = httpx.Request("POST", "https://api.openai.com/v1/responses")
@@ -260,6 +261,53 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertTrue(payload["partial"])
         self.assertEqual(payload["processing_errors"][0]["upstream_service"], "openai")
         self.assertEqual(payload["processing_errors"][0]["type"], "connection")
+
+    def test_upstream_rate_limit_retries_then_returns_partial(self):
+        request = httpx.Request("POST", "https://api.openai.com/v1/responses")
+        upstream_response = httpx.Response(429, request=request, json={"error": {"message": "Rate limit hit"}})
+        error = APIStatusError("rate limited", response=upstream_response, body={"error": {"message": "Rate limit hit"}})
+        for patcher in reversed(self.default_patches):
+            patcher.stop()
+        with patch.object(main, "OPENAI_MAX_RETRIES", 1):
+            with patch.object(main, "extract_text_from_generic_bytes", lambda *_: "hello world " * 5):
+                with patch.object(main, "OPENAI_RETRY_JITTER_SECONDS", 0.0):
+                    with patch.object(
+                        main.client.responses,
+                        "create",
+                        side_effect=[error, error],
+                    ) as create_mock:
+                        response = self.upload()
+        for patcher in self.default_patches:
+            patcher.start()
+
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()
+        self.assertTrue(payload["partial"])
+        self.assertEqual(payload["processing_errors"][0]["type"], "rate_limit")
+        self.assertEqual(payload["processing_errors"][0]["upstream_status_code"], 429)
+        self.assertEqual(payload["processing_errors"][0]["retry_attempt"], 2)
+        self.assertEqual(create_mock.call_count, 2)
+
+    def test_upstream_status_error_returns_500_details(self):
+        request = httpx.Request("POST", "https://api.openai.com/v1/responses")
+        upstream_response = httpx.Response(500, request=request, json={"error": {"message": "upstream exploded"}})
+        error = APIStatusError("upstream exploded", response=upstream_response, body={"error": {"message": "upstream exploded"}})
+        for patcher in reversed(self.default_patches):
+            patcher.stop()
+        with patch.object(main, "OPENAI_MAX_RETRIES", 0):
+            with patch.object(main, "extract_text_from_generic_bytes", lambda *_: "hello world " * 5):
+                with patch.object(main.client.responses, "create", side_effect=error):
+                    response = self.upload()
+        for patcher in self.default_patches:
+            patcher.start()
+
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()
+        self.assertTrue(payload["partial"])
+        self.assertEqual(payload["processing_errors"][0]["type"], "connection")
+        self.assertEqual(payload["processing_errors"][0]["upstream_service"], "openai")
+        self.assertEqual(payload["processing_errors"][0]["upstream_status_code"], 500)
+        self.assertIn("upstream exploded", payload["processing_errors"][0]["details"])
 
     def test_upstream_status_error_returns_502(self):
         request = httpx.Request("POST", "https://api.openai.com/v1/responses")
@@ -348,6 +396,28 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertTrue(payload["partial"])
         self.assertEqual(payload["processing_errors"][0]["type"], "invalid_response")
 
+    def test_invalid_upstream_json_returns_partial(self):
+        for patcher in reversed(self.default_patches):
+            patcher.stop()
+
+        invalid_json = "{not-json"
+        with patch.object(main, "OPENAI_MAX_RETRIES", 0):
+            with patch.object(main, "extract_text_from_generic_bytes", lambda *_: "hello world " * 5):
+                with patch.object(
+                    main.client.responses,
+                    "create",
+                    side_effect=[make_openai_response(invalid_json), make_openai_response(invalid_json)],
+                ):
+                    response = self.upload()
+
+        for patcher in self.default_patches:
+            patcher.start()
+
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()
+        self.assertTrue(payload["partial"])
+        self.assertEqual(payload["processing_errors"][0]["type"], "invalid_response")
+
     def test_upstream_retry_succeeds_before_partial_fallback(self):
         for patcher in reversed(self.default_patches):
             patcher.stop()
@@ -375,6 +445,28 @@ class ExtractHardeningTests(unittest.TestCase):
         payload = response.json()
         self.assertIn("openai", payload["upstreams"])
         self.assertIn("configured", payload["upstreams"]["openai"])
+        self.assertIn("reachable", payload["upstreams"]["openai"])
+        self.assertIn("circuit_open", payload["upstreams"]["openai"])
+
+    def test_multimodal_payload_guardrail_returns_413(self):
+        large_encoded = "A" * (1024 * 8)
+        for patcher in reversed(self.default_patches):
+            patcher.stop()
+        plan = main.FileIngestionPlan(
+            pipeline="vision",
+            segments=[],
+            relevant_segments=[],
+            visual_pages=[sample_visual_page(data_url=f"data:image/png;base64,{large_encoded}")],
+        )
+        with patch.object(main, "route_uploaded_file", return_value=plan):
+            with patch.object(main, "OPENAI_MAX_BASE64_BYTES", 16):
+                response = self.upload(files={"files": ("test.png", io.BytesIO(make_png_bytes()), "image/png")})
+        for patcher in self.default_patches:
+            patcher.start()
+
+        self.assertEqual(response.status_code, 413)
+        payload = response.json()
+        self.assertEqual(payload["error"]["code"], "payload_too_large")
 
     def test_debug_pipeline_ingestion_stage_returns_summary(self):
         response = self.client.post(

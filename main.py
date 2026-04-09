@@ -17,6 +17,7 @@ import io
 import json
 import logging
 import os
+import random
 import re
 import secrets
 import time
@@ -78,7 +79,11 @@ OPENAI_SERVICE_TIER = os.getenv("OPENAI_SERVICE_TIER", "flex")
 OPENAI_TIMEOUT_SECONDS = float(os.getenv("OPENAI_TIMEOUT_SECONDS", "90"))
 OPENAI_MAX_RETRIES = int(os.getenv("OPENAI_MAX_RETRIES", "2"))
 OPENAI_RETRY_BACKOFF_SECONDS = float(os.getenv("OPENAI_RETRY_BACKOFF_SECONDS", "1.0"))
+OPENAI_RETRY_JITTER_SECONDS = float(os.getenv("OPENAI_RETRY_JITTER_SECONDS", "0.5"))
 OPENAI_PROMPT_CACHE_RETENTION = os.getenv("OPENAI_PROMPT_CACHE_RETENTION", "24h")
+OPENAI_MAX_IMAGE_COUNT = int(os.getenv("OPENAI_MAX_IMAGE_COUNT", str(MAX_VISUAL_PAGES_PER_CALL)))
+OPENAI_MAX_BASE64_BYTES = int(os.getenv("OPENAI_MAX_BASE64_BYTES", str(6 * 1024 * 1024)))
+OPENAI_MAX_TOTAL_PAYLOAD_BYTES = int(os.getenv("OPENAI_MAX_TOTAL_PAYLOAD_BYTES", str(8 * 1024 * 1024)))
 MAX_UPLOAD_SIZE_BYTES = int(os.getenv("MAX_UPLOAD_SIZE_BYTES", str(10 * 1024 * 1024)))
 REQUEST_ID_HEADER = "X-Request-ID"
 UPSTREAM_FAILURE_THRESHOLD = int(os.getenv("UPSTREAM_FAILURE_THRESHOLD", "3"))
@@ -536,12 +541,18 @@ class UpstreamServiceError(HTTPException):
         upstream_service: str,
         error_kind: str,
         details: str,
+        upstream_status_code: int | None = None,
+        model: str | None = None,
+        retry_attempt: int | None = None,
     ) -> None:
         super().__init__(status_code=status_code, detail=message)
         self.stage = stage
         self.upstream_service = upstream_service
         self.error_kind = error_kind
         self.details = details
+        self.upstream_status_code = upstream_status_code
+        self.model = model
+        self.retry_attempt = retry_attempt
 
 
 def error_code_for_status(status_code: int) -> str:
@@ -633,6 +644,64 @@ def estimate_payload_size(input_payload: Any) -> int:
         return len(str(input_payload))
 
 
+def extract_base64_bytes_from_data_url(data_url: str) -> int:
+    if not data_url or "," not in data_url:
+        return 0
+    encoded = data_url.split(",", 1)[1]
+    return len(encoded.encode("ascii", errors="ignore"))
+
+
+def sanitize_upstream_details(raw: Any) -> str:
+    if raw is None:
+        return ""
+    if isinstance(raw, (dict, list)):
+        text = json.dumps(raw, ensure_ascii=True, default=str)
+    else:
+        text = str(raw)
+    text = re.sub(r"(?i)(api[_-]?key|authorization|bearer)\s*[:=]\s*[^,\s]+", r"\1=[redacted]", text)
+    return text[:800]
+
+
+def calculate_retry_delay(attempt: int) -> float:
+    return OPENAI_RETRY_BACKOFF_SECONDS * (2**attempt) + random.uniform(0, OPENAI_RETRY_JITTER_SECONDS)
+
+
+def extract_upstream_error_details(exc: APIStatusError) -> tuple[int, str]:
+    status_code = exc.status_code or getattr(exc.response, "status_code", None) or 502
+    body = getattr(exc, "body", None)
+    if body:
+        return status_code, sanitize_upstream_details(body)
+    response = getattr(exc, "response", None)
+    if response is not None:
+        try:
+            return status_code, sanitize_upstream_details(response.json())
+        except Exception:
+            try:
+                return status_code, sanitize_upstream_details(response.text)
+            except Exception:
+                pass
+    return status_code, sanitize_upstream_details(str(exc))
+
+
+def enforce_multimodal_guardrails(
+    visual_pages: list["VisualDocumentPage"],
+    *,
+    max_visual_pages_in_call: int,
+    text_input: str | None = None,
+) -> None:
+    image_count = len(visual_pages)
+    if image_count > min(max_visual_pages_in_call, OPENAI_MAX_IMAGE_COUNT):
+        raise HTTPException(status_code=413, detail="Multimodal request exceeds the maximum number of images.")
+
+    total_base64_bytes = sum(extract_base64_bytes_from_data_url(page.data_url) for page in visual_pages)
+    if total_base64_bytes > OPENAI_MAX_BASE64_BYTES:
+        raise HTTPException(status_code=413, detail="Multimodal image payload exceeds the maximum allowed size.")
+
+    payload_estimate = total_base64_bytes + len((text_input or "").encode("utf-8"))
+    if payload_estimate > OPENAI_MAX_TOTAL_PAYLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="Multimodal request payload is too large.")
+
+
 def mark_upstream_success(upstream_service: str) -> None:
     state = upstream_health_state[upstream_service]
     state["reachable"] = True
@@ -676,19 +745,28 @@ def ensure_upstream_ready(upstream_service: str, *, stage: str) -> None:
         upstream_service=upstream_service,
         error_kind="unavailable",
         details=state.get("last_error_message") or "Circuit breaker open after repeated upstream failures.",
+        upstream_status_code=state.get("last_status_code"),
+        model=OPENAI_MODEL if upstream_service == "openai" else None,
     )
 
 
 def serialize_processing_error(exc: Exception, *, default_stage: str) -> dict[str, Any]:
     if isinstance(exc, UpstreamServiceError):
         stage = "entity_extraction" if exc.stage.startswith("llm_") else exc.stage
-        return {
+        payload = {
             "stage": stage,
             "upstream_service": exc.upstream_service,
             "type": exc.error_kind,
             "details": exc.details,
             "request_id": request_id_ctx.get(),
         }
+        if exc.upstream_status_code is not None:
+            payload["upstream_status_code"] = exc.upstream_status_code
+        if exc.model:
+            payload["model"] = exc.model
+        if exc.retry_attempt is not None:
+            payload["retry_attempt"] = exc.retry_attempt
+        return payload
     if isinstance(exc, HTTPException):
         return {
             "stage": default_stage,
@@ -1218,6 +1296,9 @@ async def http_exception_handler(request: Request, exc: HTTPException) -> JSONRe
             "upstream_service": exc.upstream_service,
             "type": exc.error_kind,
             "details": exc.details,
+            "upstream_status_code": exc.upstream_status_code,
+            "model": exc.model,
+            "retry_attempt": exc.retry_attempt,
         }
     log_event(
         logging.WARNING if status_code < 500 else logging.ERROR,
@@ -2057,7 +2138,7 @@ def call_openai_structured(
                 exc_info=True,
             )
             if attempt < OPENAI_MAX_RETRIES:
-                time.sleep(OPENAI_RETRY_BACKOFF_SECONDS * (2**attempt))
+                time.sleep(calculate_retry_delay(attempt))
                 continue
             raise UpstreamServiceError(
                 status_code=504,
@@ -2066,6 +2147,9 @@ def call_openai_structured(
                 upstream_service=upstream_service,
                 error_kind="timeout",
                 details="OpenAI request timed out.",
+                upstream_status_code=504,
+                model=OPENAI_MODEL,
+                retry_attempt=attempt + 1,
             ) from exc
         except APIConnectionError as exc:
             last_exc = exc
@@ -2091,7 +2175,7 @@ def call_openai_structured(
                 exc_info=True,
             )
             if attempt < OPENAI_MAX_RETRIES:
-                time.sleep(OPENAI_RETRY_BACKOFF_SECONDS * (2**attempt))
+                time.sleep(calculate_retry_delay(attempt))
                 continue
             raise UpstreamServiceError(
                 status_code=503,
@@ -2100,12 +2184,19 @@ def call_openai_structured(
                 upstream_service=upstream_service,
                 error_kind="connection",
                 details="OpenAI connection error.",
+                upstream_status_code=503,
+                model=OPENAI_MODEL,
+                retry_attempt=attempt + 1,
             ) from exc
         except APIStatusError as exc:
             last_exc = exc
             duration_ms = (time.perf_counter() - started) * 1000
-            status_code = exc.status_code or 502
-            details = f"OpenAI returned status {status_code}."
+            status_code, upstream_details = extract_upstream_error_details(exc)
+            is_rate_limited = status_code == 429
+            details = (
+                f"OpenAI returned status {status_code} "
+                f"(model={OPENAI_MODEL}, attempt={attempt + 1}, stage={step}): {upstream_details or 'No body returned.'}"
+            )
             mark_upstream_failure(
                 upstream_service,
                 error_type=type(exc).__name__,
@@ -2116,7 +2207,7 @@ def call_openai_structured(
                 logging.ERROR,
                 f"Upstream returned status {status_code}",
                 step=step,
-                status="retrying" if attempt < OPENAI_MAX_RETRIES and status_code >= 500 else "failed",
+                status="retrying" if attempt < OPENAI_MAX_RETRIES and (status_code >= 500 or is_rate_limited) else "failed",
                 error_type=type(exc).__name__,
                 duration_ms=duration_ms,
                 upstream_service=upstream_service,
@@ -2126,16 +2217,19 @@ def call_openai_structured(
                 details=details,
                 exc_info=True,
             )
-            if attempt < OPENAI_MAX_RETRIES and status_code >= 500:
-                time.sleep(OPENAI_RETRY_BACKOFF_SECONDS * (2**attempt))
+            if attempt < OPENAI_MAX_RETRIES and (status_code >= 500 or is_rate_limited):
+                time.sleep(calculate_retry_delay(attempt))
                 continue
             raise UpstreamServiceError(
-                status_code=502,
-                message="Upstream service returned an error.",
+                status_code=429 if is_rate_limited else 502,
+                message="Upstream service returned an error." if not is_rate_limited else "Upstream rate limit reached during document analysis.",
                 stage=step,
                 upstream_service=upstream_service,
-                error_kind="invalid_response" if status_code < 500 else "connection",
+                error_kind="rate_limit" if is_rate_limited else ("invalid_response" if status_code < 500 else "connection"),
                 details=details,
+                upstream_status_code=status_code,
+                model=OPENAI_MODEL,
+                retry_attempt=attempt + 1,
             ) from exc
         except OpenAIError as exc:
             last_exc = exc
@@ -2168,6 +2262,9 @@ def call_openai_structured(
                 upstream_service=upstream_service,
                 error_kind="connection",
                 details=details,
+                upstream_status_code=502,
+                model=OPENAI_MODEL,
+                retry_attempt=attempt + 1,
             ) from exc
         except ValueError as exc:
             last_exc = exc
@@ -2200,6 +2297,9 @@ def call_openai_structured(
                 upstream_service=upstream_service,
                 error_kind="invalid_response",
                 details=details,
+                upstream_status_code=502,
+                model=OPENAI_MODEL,
+                retry_attempt=attempt + 1,
             ) from exc
 
     raise UpstreamServiceError(
@@ -2209,6 +2309,9 @@ def call_openai_structured(
         upstream_service="openai",
         error_kind="connection",
         details=str(last_exc) if last_exc else "Unknown upstream failure.",
+        upstream_status_code=502,
+        model=OPENAI_MODEL,
+        retry_attempt=OPENAI_MAX_RETRIES + 1,
     ) from last_exc
 
 
@@ -2278,6 +2381,9 @@ async def retry_openai_call(
         upstream_service="openai",
         error_kind="invalid_response",
         details=str(last_exc) if last_exc else "Structured validation failed.",
+        upstream_status_code=502,
+        model=OPENAI_MODEL,
+        retry_attempt=OPENAI_MAX_RETRIES + 1,
     ) from last_exc
 
 
@@ -3348,17 +3454,25 @@ def build_openai_input_parts(
         return text_input or ""
 
     max_visual_pages_in_call = max_visual_pages_in_call or MAX_VISUAL_PAGES_PER_CALL
+    allowed_visual_pages = min(max_visual_pages_in_call, OPENAI_MAX_IMAGE_COUNT)
     total_visual_pages = len(visual_pages)
-    if total_visual_pages > max_visual_pages_in_call:
+    if total_visual_pages > allowed_visual_pages:
         log_event(
             logging.INFO,
             (
-                f"Truncated visual inputs from {total_visual_pages} to {max_visual_pages_in_call} "
-                f"(max_visual_pages_per_call={max_visual_pages_in_call})"
+                f"Truncated visual inputs from {total_visual_pages} to {allowed_visual_pages} "
+                f"(max_visual_pages_per_call={max_visual_pages_in_call}, max_image_count={OPENAI_MAX_IMAGE_COUNT})"
             ),
             step="visual_pages_truncated",
             status="ok",
         )
+
+    selected_visual_pages = visual_pages[:allowed_visual_pages]
+    enforce_multimodal_guardrails(
+        selected_visual_pages,
+        max_visual_pages_in_call=max_visual_pages_in_call,
+        text_input=text_input,
+    )
 
     content_parts: list[dict[str, Any]] = []
     if text_input:
@@ -3370,7 +3484,7 @@ def build_openai_input_parts(
                 "text": "Analyze the provided visual document pages directly and extract only evidence-backed facts.",
             }
         )
-    for visual_page in visual_pages[:max_visual_pages_in_call]:
+    for visual_page in selected_visual_pages:
         metadata = (
             f"Visual page metadata:\n"
             f"- source_file: {visual_page.source_file or 'null'}\n"
@@ -3967,8 +4081,22 @@ async def extract(files: list[UploadFile] = File(...)):
                         step="strategy_fallback",
                         status="fallback",
                     )
-                    result = await process_chunked_document_call(filtered_segments)
-                elif exc.status_code in {502, 503, 504}:
+                    try:
+                        result = await process_chunked_document_call(filtered_segments)
+                    except HTTPException as fallback_exc:
+                        if fallback_exc.status_code in {429, 502, 503, 504}:
+                            processing_errors.append(serialize_processing_error(fallback_exc, default_stage="entity_extraction"))
+                            log_event(
+                                logging.WARNING,
+                                "Chunked text fallback also failed; returning partial multimodal result",
+                                step="partial_fallback",
+                                status="fallback",
+                                upstream_service=getattr(fallback_exc, "upstream_service", "openai"),
+                                details=str(fallback_exc.detail),
+                            )
+                            continue
+                        raise
+                elif exc.status_code in {429, 502, 503, 504}:
                     processing_errors.append(serialize_processing_error(exc, default_stage="entity_extraction"))
                     log_event(
                         logging.WARNING,
@@ -4007,8 +4135,22 @@ async def extract(files: list[UploadFile] = File(...)):
                             step="strategy_fallback",
                             status="fallback",
                         )
-                        result = await process_chunked_document_call(filtered_segments)
-                    elif exc.status_code in {502, 503, 504}:
+                        try:
+                            result = await process_chunked_document_call(filtered_segments)
+                        except HTTPException as fallback_exc:
+                            if fallback_exc.status_code in {429, 502, 503, 504}:
+                                processing_errors.append(serialize_processing_error(fallback_exc, default_stage="entity_extraction"))
+                                log_event(
+                                    logging.WARNING,
+                                    "Chunked fallback also failed; returning partial text result",
+                                    step="partial_fallback",
+                                    status="fallback",
+                                    upstream_service=getattr(fallback_exc, "upstream_service", "openai"),
+                                    details=str(fallback_exc.detail),
+                                )
+                                continue
+                            raise
+                    elif exc.status_code in {429, 502, 503, 504}:
                         processing_errors.append(serialize_processing_error(exc, default_stage="entity_extraction"))
                         log_event(
                             logging.WARNING,
@@ -4025,7 +4167,7 @@ async def extract(files: list[UploadFile] = File(...)):
                 try:
                     result = await process_chunked_document_call(filtered_segments)
                 except HTTPException as exc:
-                    if exc.status_code in {502, 503, 504}:
+                    if exc.status_code in {429, 502, 503, 504}:
                         processing_errors.append(serialize_processing_error(exc, default_stage="entity_extraction"))
                         log_event(
                             logging.WARNING,
@@ -4086,12 +4228,21 @@ async def extract(files: list[UploadFile] = File(...)):
 
 @app.get("/health/upstreams", dependencies=[Depends(require_api_key)])
 def upstream_health() -> dict[str, Any]:
+    openai_state = dict(upstream_health_state["openai"])
+    configured = bool(os.getenv("OPENAI_API_KEY"))
+    circuit_open = False
+    last_failure_at = openai_state.get("last_failure_at")
+    if last_failure_at and openai_state.get("consecutive_failures", 0) >= UPSTREAM_FAILURE_THRESHOLD:
+        circuit_open = (time.time() - last_failure_at) <= UPSTREAM_CIRCUIT_OPEN_SECONDS
+    reachable = None if not configured else (False if circuit_open else bool(openai_state.get("reachable", True)))
     return {
-        "status": "ok",
+        "status": "ok" if configured and not circuit_open else "degraded",
         "upstreams": {
             "openai": {
-                **upstream_health_state["openai"],
-                "configured": bool(os.getenv("OPENAI_API_KEY")),
+                **openai_state,
+                "configured": configured,
+                "reachable": reachable,
+                "circuit_open": circuit_open,
             }
         },
     }
