@@ -861,6 +861,10 @@ class ExtractHardeningTests(unittest.TestCase):
         }
         self.assertIn(("W1 Omnichannel Marketing GmbH", "Find My Werkstatt GmbH"), ownership_targets)
         self.assertNotIn(("W1 Omnichannel Marketing GmbH", "W1 Omnichannel Marketing GmbH"), ownership_targets)
+        self.assertEqual(processed.ubo_analysis.target_entity, "Find My Werkstatt GmbH")
+        self.assertEqual(len(processed.ubo_analysis.ownership_ubos), 1)
+        self.assertEqual(processed.ubo_analysis.ownership_ubos[0].person_name, "Matthäus Offner")
+        self.assertAlmostEqual(processed.ubo_analysis.ownership_ubos[0].total_effective_ownership_percent, 33.3333, places=4)
 
     def test_extract_shareholder_contributions_supports_name_then_amount_layout(self):
         segments = [
@@ -1104,6 +1108,74 @@ class ExtractHardeningTests(unittest.TestCase):
         analysis = main.build_ubo_analysis(entities, relationships, None, None, [])
         self.assertEqual(analysis.fallback_ubos, [])
         self.assertEqual(analysis.control_ubos[0].person_name, "Anna Beispiel")
+
+    def test_resolve_target_entity_prefers_document_subject_over_shareholder(self):
+        entities = [
+            sample_entity(entity_id="c1", name="Find My Werkstatt GmbH", canonical_name="find my werkstatt gmbh", registration_number="FN 619122 z"),
+            sample_entity(entity_id="c2", name="W1 Omnichannel Marketing GmbH", canonical_name="w1 omnichannel marketing gmbh", registration_number="FN 291728 m"),
+            sample_entity(entity_id="c3", name="pubbles FilmgesmbH", canonical_name="pubbles filmgesmbh", registration_number="FN 293171 i"),
+            sample_entity(entity_id="p1", entity_type="person", name="Matthäus Offner, geb. 30.06.1997", canonical_name="matthäus offner geb 30 06 1997"),
+        ]
+        relationships = [
+            sample_relationship(
+                relationship_id="r1",
+                from_entity_name="W1 Omnichannel Marketing GmbH",
+                to_entity_name="Find My Werkstatt GmbH",
+                relationship_type="owns",
+                ownership_percent=33.3333,
+            ),
+            sample_relationship(
+                relationship_id="r2",
+                from_entity_name="pubbles FilmgesmbH",
+                to_entity_name="Find My Werkstatt GmbH",
+                relationship_type="owns",
+                ownership_percent=33.3333,
+            ),
+            sample_relationship(
+                relationship_id="r3",
+                from_entity_name="Matthäus Offner, geb. 30.06.1997",
+                to_entity_name="Find My Werkstatt GmbH",
+                relationship_type="owns",
+                ownership_percent=33.3333,
+            ),
+            sample_relationship(
+                relationship_id="r4",
+                from_entity_name="Matthäus Offner, geb. 30.06.1997",
+                to_entity_name="Find My Werkstatt GmbH",
+                relationship_type="managing_director_of",
+                ownership_percent=None,
+            ),
+        ]
+        target = main.resolve_target_entity(entities, relationships)
+        self.assertIsNotNone(target)
+        self.assertEqual(target.name, "Find My Werkstatt GmbH")
+
+    def test_resolve_target_entity_never_promotes_address(self):
+        entities = [
+            sample_entity(entity_id="c1", name="Find My Werkstatt GmbH", canonical_name="find my werkstatt gmbh", registration_number="FN 619122 z"),
+            sample_entity(entity_id="c2", name="W1 Omnichannel Marketing GmbH", canonical_name="w1 omnichannel marketing gmbh", registration_number="FN 291728 m"),
+            sample_entity(entity_id="a1", entity_type="address", name="Promenadegasse 53/1, 1170 Wien", canonical_name="promenadegasse 53 1 1170 wien"),
+        ]
+        relationships = [
+            sample_relationship(
+                relationship_id="r1",
+                from_entity_name="W1 Omnichannel Marketing GmbH",
+                to_entity_name="Find My Werkstatt GmbH",
+                relationship_type="owns",
+                ownership_percent=100.0,
+            ),
+            sample_relationship(
+                relationship_id="r2",
+                from_entity_name="Find My Werkstatt GmbH",
+                to_entity_name="Promenadegasse 53/1, 1170 Wien",
+                relationship_type="registered_at",
+                ownership_percent=None,
+            ),
+        ]
+        target = main.resolve_target_entity(entities, relationships)
+        self.assertIsNotNone(target)
+        self.assertEqual(target.entity_type, "company")
+        self.assertEqual(target.name, "Find My Werkstatt GmbH")
 
     def test_swiss_ag_direct_ownership_ubo(self):
         entities = [
@@ -1579,18 +1651,100 @@ class ExtractHardeningTests(unittest.TestCase):
 
     def test_response_payload_uses_frontend_contract_only(self):
         payload = main.build_response_payload(FinalUBOResult.model_validate(awaitable_final_payload()))
-        self.assertEqual(payload["entities"][0]["id"], "entity-1")
+        self.assertEqual(payload["entities"][0]["id"], "company_acme_gmbh")
         self.assertEqual(payload["entities"][0]["type"], "company")
+        self.assertEqual(payload["entities"][0]["display_name"], "Acme GmbH")
         self.assertNotIn("entity_id", payload["entities"][0])
         self.assertNotIn("entity_type", payload["entities"][0])
-        self.assertEqual(payload["relationships"][0]["id"], "rel-1")
+        self.assertTrue(payload["relationships"][0]["id"].startswith("relationship_owns_"))
         self.assertEqual(payload["relationships"][0]["from"], "Alice Example")
         self.assertEqual(payload["relationships"][0]["to"], "Acme GmbH")
+        self.assertEqual(payload["relationships"][0]["from_entity_id"], "person_alice_example")
+        self.assertEqual(payload["relationships"][0]["to_entity_id"], "company_acme_gmbh")
         self.assertEqual(payload["relationships"][0]["type"], "owns")
         self.assertNotIn("relationship_id", payload["relationships"][0])
         self.assertNotIn("from_entity_name", payload["relationships"][0])
         self.assertNotIn("to_entity_name", payload["relationships"][0])
         self.assertNotIn("relationship_type", payload["relationships"][0])
+        self.assertEqual(payload["graph"]["target_entity_id"], "company_acme_gmbh")
+
+    def test_response_payload_produces_unique_stable_entity_ids(self):
+        result = FinalUBOResult.model_validate(
+            {
+                "entities": [
+                    sample_entity(
+                        entity_id="e1",
+                        name="Example GmbH",
+                        canonical_name="example gmbh",
+                        registration_number="FN 1",
+                    ).model_dump(mode="json"),
+                    sample_entity(
+                        entity_id="e2",
+                        name="Example GmbH",
+                        canonical_name="example gmbh",
+                        registration_number="FN 2",
+                    ).model_dump(mode="json"),
+                ],
+                "relationships": [],
+                "ubo_analysis": {"target_entity": None},
+            }
+        )
+        payload = main.build_response_payload(result)
+        ids = [entity["id"] for entity in payload["entities"]]
+        self.assertEqual(len(ids), len(set(ids)))
+
+    def test_response_payload_never_resolves_ownership_target_to_address(self):
+        result = FinalUBOResult.model_validate(
+            {
+                "entities": [
+                    sample_entity(
+                        entity_id="company-target",
+                        name="Find My Werkstatt GmbH",
+                        canonical_name="find my werkstatt gmbh",
+                        registration_number="FN 619122 z",
+                        address="Promenadegasse 53/1, 1170 Wien",
+                    ).model_dump(mode="json"),
+                    sample_entity(
+                        entity_id="company-owner",
+                        name="W1 Omnichannel Marketing GmbH",
+                        canonical_name="w1 omnichannel marketing gmbh",
+                        registration_number="FN 291728 m",
+                    ).model_dump(mode="json"),
+                    sample_entity(
+                        entity_id="address-1",
+                        entity_type="address",
+                        name="Promenadegasse 53/1, 1170 Wien",
+                        canonical_name="promenadegasse 53 1 1170 wien austria",
+                        jurisdiction=None,
+                        source_file="test.txt",
+                        evidence_text="Promenadegasse 53/1, 1170 Wien",
+                    ).model_dump(mode="json"),
+                ],
+                "relationships": [
+                    sample_relationship(
+                        relationship_id="r1",
+                        from_entity_name="W1 Omnichannel Marketing GmbH",
+                        to_entity_name="Find My Werkstatt GmbH",
+                        relationship_type="owns",
+                        ownership_percent=100.0,
+                    ).model_dump(mode="json"),
+                    sample_relationship(
+                        relationship_id="r2",
+                        from_entity_name="Find My Werkstatt GmbH",
+                        to_entity_name="Promenadegasse 53/1, 1170 Wien",
+                        relationship_type="registered_at",
+                        ownership_percent=None,
+                    ).model_dump(mode="json"),
+                ],
+                "ubo_analysis": {"target_entity": "Find My Werkstatt GmbH"},
+            }
+        )
+        payload = main.build_response_payload(result)
+        owns_edge = next(rel for rel in payload["relationships"] if rel["type"] == "owns")
+        registered_edge = next(rel for rel in payload["relationships"] if rel["type"] == "registered_at")
+        self.assertTrue(owns_edge["to_entity_id"].startswith("company_"))
+        self.assertTrue(registered_edge["to_entity_id"].startswith("address_"))
+        self.assertEqual(payload["graph"]["target_entity_id"], owns_edge["to_entity_id"])
 
     def test_extract_routes_small_clean_document_to_single_call(self):
         single_mock = AsyncMock(return_value=ChunkExtractionResult.model_validate(fake_chunk_payload()))

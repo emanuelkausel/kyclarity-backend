@@ -2534,9 +2534,63 @@ def add_fn_ambiguity_notes(entities: list[Entity], ambiguities: list[str]) -> li
     return sorted(set(note for note in notes if note))
 
 
-def resolve_target_entity(entities: list[Entity]) -> Entity | None:
+def resolve_target_entity(entities: list[Entity], relationships: list[Relationship]) -> Entity | None:
+    """Resolve the primary subject company/foundation described by the document.
+
+    Register excerpts and cap-table style outputs often contain multiple company
+    entities. The operational target is usually the entity that other
+    relationships point to (shareholders, managing directors, registered office),
+    not simply the first or "best" company extracted. Falling back to a generic
+    company sort can therefore make the entire UBO walk start from the wrong
+    node.
+    """
+
     preferred_types = {"company", "foundation", "trust"}
-    candidates = [entity for entity in entities if entity.entity_type in preferred_types]
+    entity_by_name = {canonicalize_name(entity.name): entity for entity in entities if entity.entity_type in preferred_types}
+    candidate_scores: defaultdict[str, int] = defaultdict(int)
+    relationship_weights = {
+        # The document subject is usually the entity being owned/managed/registered,
+        # not an upstream shareholder that itself happens to have owners. Roles that
+        # are inherently target-facing therefore get the strongest weight.
+        "general_partner_of": 6,
+        "managing_director_of": 5,
+        "director_of": 5,
+        "registered_at": 5,
+        "owns": 4,
+        "shareholder_of": 4,
+        "controls": 4,
+        "foundation_board_member_of": 4,
+        "founder_of_foundation": 4,
+        "beneficiary_of_foundation": 4,
+        "supervisory_board_member_of": 4,
+    }
+
+    for relationship in relationships:
+        normalized = normalize_relationship(relationship)
+        weight = relationship_weights.get(normalized.relationship_type)
+        if weight is None:
+            continue
+        target_key = canonicalize_name(normalized.to_entity_name)
+        target_entity = entity_by_name.get(target_key)
+        if target_entity is None:
+            continue
+        candidate_scores[target_key] += weight
+
+    if candidate_scores:
+        ranked_candidates = sorted(
+            candidate_scores.items(),
+            key=lambda item: (
+                item[1],
+                entity_by_name[item[0]].entity_type == "company",
+                entity_by_name[item[0]].registration_number is not None,
+                len(entity_by_name[item[0]].evidence_text or ""),
+                confidence_rank(entity_by_name[item[0]].confidence),
+            ),
+            reverse=True,
+        )
+        return entity_by_name[ranked_candidates[0][0]]
+
+    candidates = list(entity_by_name.values())
     if not candidates:
         return None
     candidates.sort(
@@ -2595,7 +2649,7 @@ def build_ubo_analysis(
         else:
             outgoing_role_edges[normalized.from_entity_name].append(normalized)
 
-    target_entity = resolve_target_entity(entities)
+    target_entity = resolve_target_entity(entities, relationships)
     chains: list[dict[str, Any]] = []
     ownership_totals: defaultdict[str, float] = defaultdict(float)
     ownership_chain_strings: defaultdict[str, list[str]] = defaultdict(list)
@@ -3256,31 +3310,232 @@ def enrich_missing_provenance(result: ChunkExtractionResult, chunk: DocumentChun
 
     return ChunkExtractionResult(entities=entities, relationships=relationships, ambiguities=result.ambiguities)
 
+
+def extract_embedded_date(text: str | None) -> str | None:
+    """Extract a canonical YYYY_MM_DD token from free-form dates when present."""
+
+    if not text:
+        return None
+    match = re.search(r"\b(\d{2})[./-](\d{2})[./-](\d{4})\b", text)
+    if match:
+        day, month, year = match.groups()
+        return f"{year}_{month}_{day}"
+    match = re.search(r"\b(\d{4})[./-](\d{2})[./-](\d{2})\b", text)
+    if match:
+        year, month, day = match.groups()
+        return f"{year}_{month}_{day}"
+    return None
+
+
+def slugify_identifier(text: str | None) -> str:
+    normalized = canonicalize_name(text or "")
+    normalized = re.sub(r"[^a-z0-9]+", "_", normalized).strip("_")
+    return normalized or "unknown"
+
+
+def stable_entity_id_base(entity: Entity) -> str:
+    """Build a deterministic, human-readable base identifier for response payloads."""
+
+    entity_type = entity.entity_type
+    if entity_type == "person":
+        person_name = strip_person_birth_details(strip_person_titles(entity.name))
+        person_slug = slugify_identifier(person_name or entity.canonical_name or entity.name)
+        birth_token = (
+            extract_embedded_date(entity.name)
+            or extract_embedded_date(entity.canonical_name)
+            or extract_embedded_date(entity.evidence_text)
+        )
+        return f"person_{person_slug}_{birth_token}" if birth_token else f"person_{person_slug}"
+    if entity_type == "company":
+        return f"company_{slugify_identifier(entity.canonical_name or entity.name)}"
+    if entity_type == "address":
+        return f"address_{slugify_identifier(entity.canonical_name or entity.name or entity.address)}"
+    if entity_type == "government_body":
+        return f"government_body_{slugify_identifier(entity.canonical_name or entity.name)}"
+    if entity_type == "document":
+        return f"document_{slugify_identifier(entity.canonical_name or entity.name)}"
+    return f"{entity_type}_{slugify_identifier(entity.canonical_name or entity.name)}"
+
+
+def stable_entity_signature(entity: Entity) -> str:
+    return "|".join(
+        [
+            entity.entity_type or "",
+            canonicalize_name(entity.canonical_name or entity.name),
+            canonicalize_name(entity.registration_number or ""),
+            extract_embedded_date(entity.name) or extract_embedded_date(entity.canonical_name) or "",
+            canonicalize_name(entity.address or ""),
+            canonicalize_name(entity.evidence_text or ""),
+        ]
+    )
+
+
+def build_stable_entity_ids(entities: list[Entity]) -> dict[str, str]:
+    """Assign deterministic response IDs without relying on extraction order."""
+
+    by_base: defaultdict[str, list[Entity]] = defaultdict(list)
+    for entity in entities:
+        by_base[stable_entity_id_base(entity)].append(entity)
+
+    resolved: dict[str, str] = {}
+    for base, bucket in by_base.items():
+        if len(bucket) == 1:
+            resolved[bucket[0].entity_id] = base
+            continue
+        for entity in sorted(bucket, key=stable_entity_signature):
+            signature = stable_entity_signature(entity)
+            suffix = hashlib.sha1(signature.encode("utf-8")).hexdigest()[:8]
+            resolved[entity.entity_id] = f"{base}_{suffix}"
+    return resolved
+
+
+def entity_resolution_aliases(entity: Entity) -> set[str]:
+    aliases = {
+        canonicalize_name(entity.name),
+        canonicalize_name(entity.canonical_name),
+        normalize_relationship_endpoint_name(entity.name),
+    }
+    if entity.entity_type == "person":
+        stripped_name = strip_person_birth_details(strip_person_titles(entity.name))
+        stripped_canonical = strip_person_birth_details(strip_person_titles(entity.canonical_name))
+        aliases.add(canonicalize_name(stripped_name))
+        aliases.add(canonicalize_name(stripped_canonical))
+    if entity.entity_type == "company":
+        aliases.add(normalize_company_suffixes(canonicalize_name(entity.name)))
+        aliases.add(normalize_company_suffixes(canonicalize_name(entity.canonical_name)))
+    if entity.address:
+        aliases.add(canonicalize_name(entity.address))
+    return {alias for alias in aliases if alias}
+
+
+def build_entity_alias_index(entities: list[Entity]) -> dict[str, list[Entity]]:
+    alias_index: defaultdict[str, list[Entity]] = defaultdict(list)
+    for entity in entities:
+        for alias in entity_resolution_aliases(entity):
+            alias_index[alias].append(entity)
+    return dict(alias_index)
+
+
+def resolve_entity_reference(
+    name: str,
+    *,
+    alias_index: dict[str, list[Entity]],
+    preferred_types: tuple[str, ...] = (),
+) -> Entity | None:
+    candidates: list[Entity] = []
+    seen_keys: set[str] = set()
+    lookup_keys = [
+        canonicalize_name(name),
+        normalize_relationship_endpoint_name(name),
+        canonicalize_name(strip_person_birth_details(strip_person_titles(name))),
+    ]
+    for key in lookup_keys:
+        if not key:
+            continue
+        for entity in alias_index.get(key, []):
+            dedupe_key = entity.entity_id
+            if dedupe_key in seen_keys:
+                continue
+            seen_keys.add(dedupe_key)
+            candidates.append(entity)
+    if not candidates:
+        return None
+
+    preferred_rank = {entity_type: index for index, entity_type in enumerate(preferred_types)}
+    candidates.sort(
+        key=lambda entity: (
+            preferred_rank.get(entity.entity_type, len(preferred_types)),
+            entity.registration_number is None,
+            -len(entity.evidence_text or ""),
+            -confidence_rank(entity.confidence),
+        )
+    )
+    return candidates[0]
+
+
+def relationship_endpoint_type_preferences(relationship_type: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    if relationship_type == "registered_at":
+        return ("company", "foundation", "trust", "person"), ("address",)
+    if relationship_type in {"owns", "shareholder_of", "managing_director_of", "director_of", "general_partner_of", "controls"}:
+        return ("person", "company", "foundation", "trust"), ("company", "foundation", "trust")
+    return ("person", "company", "foundation", "trust", "government_body", "document", "address"), (
+        "company",
+        "foundation",
+        "trust",
+        "person",
+        "government_body",
+        "document",
+        "address",
+    )
+
+
+def stable_relationship_id(relationship: Relationship, from_entity_id: str | None, to_entity_id: str | None) -> str:
+    signature = "|".join(
+        [
+            relationship.relationship_type,
+            from_entity_id or canonicalize_name(relationship.from_entity_name),
+            to_entity_id or canonicalize_name(relationship.to_entity_name),
+            f"{normalize_ownership_percent(relationship.ownership_percent) or ''}",
+        ]
+    )
+    digest = hashlib.sha1(signature.encode("utf-8")).hexdigest()[:10]
+    return f"relationship_{relationship.relationship_type}_{digest}"
+
+
 def build_response_payload(result: FinalUBOResult) -> dict[str, Any]:
     """Translate internal schema objects to the stable frontend response shape."""
 
-    return {
-        "entities": [
+    stable_entity_ids = build_stable_entity_ids(result.entities)
+    alias_index = build_entity_alias_index(result.entities)
+    target_entity = resolve_target_entity(result.entities, result.relationships)
+    if result.ubo_analysis.target_entity:
+        target_entity = resolve_entity_reference(
+            result.ubo_analysis.target_entity,
+            alias_index=alias_index,
+            preferred_types=("company", "foundation", "trust"),
+        ) or target_entity
+
+    entities_payload = [
+        {
+            "id": stable_entity_ids.get(entity.entity_id, entity.entity_id),
+            "type": entity.entity_type,
+            "name": entity.name,
+            "display_name": entity.name,
+            "canonical_name": entity.canonical_name,
+            "jurisdiction": entity.jurisdiction,
+            "registration_number": entity.registration_number,
+            "address": entity.address,
+            "source_file": entity.source_file,
+            "page": entity.page,
+            "evidence_text": entity.evidence_text,
+            "confidence": entity.confidence,
+            "legacy_id": entity.entity_id,
+        }
+        for entity in result.entities
+    ]
+
+    relationships_payload = []
+    for relationship in result.relationships:
+        source_types, target_types = relationship_endpoint_type_preferences(relationship.relationship_type)
+        from_entity = resolve_entity_reference(
+            relationship.from_entity_name,
+            alias_index=alias_index,
+            preferred_types=source_types,
+        )
+        to_entity = resolve_entity_reference(
+            relationship.to_entity_name,
+            alias_index=alias_index,
+            preferred_types=target_types,
+        )
+        from_entity_id = stable_entity_ids.get(from_entity.entity_id) if from_entity else None
+        to_entity_id = stable_entity_ids.get(to_entity.entity_id) if to_entity else None
+        relationships_payload.append(
             {
-                "id": entity.entity_id,
-                "type": entity.entity_type,
-                "name": entity.name,
-                "canonical_name": entity.canonical_name,
-                "jurisdiction": entity.jurisdiction,
-                "registration_number": entity.registration_number,
-                "address": entity.address,
-                "source_file": entity.source_file,
-                "page": entity.page,
-                "evidence_text": entity.evidence_text,
-                "confidence": entity.confidence,
-            }
-            for entity in result.entities
-        ],
-        "relationships": [
-            {
-                "id": relationship.relationship_id,
+                "id": stable_relationship_id(relationship, from_entity_id, to_entity_id),
                 "from": relationship.from_entity_name,
                 "to": relationship.to_entity_name,
+                "from_entity_id": from_entity_id,
+                "to_entity_id": to_entity_id,
                 "type": relationship.relationship_type,
                 "ownership_percent": relationship.ownership_percent,
                 "ownership_basis": relationship.ownership_basis,
@@ -3288,10 +3543,22 @@ def build_response_payload(result: FinalUBOResult) -> dict[str, Any]:
                 "page": relationship.page,
                 "evidence_text": relationship.evidence_text,
                 "confidence": relationship.confidence,
+                "legacy_id": relationship.relationship_id,
             }
-            for relationship in result.relationships
-        ],
-        "ubo_analysis": result.ubo_analysis.model_dump(mode="json"),
+        )
+
+    ubo_analysis_payload = result.ubo_analysis.model_dump(mode="json")
+    ubo_analysis_payload["target_entity_id"] = (
+        stable_entity_ids.get(target_entity.entity_id) if target_entity is not None else None
+    )
+
+    return {
+        "entities": entities_payload,
+        "relationships": relationships_payload,
+        "ubo_analysis": ubo_analysis_payload,
+        "graph": {
+            "target_entity_id": stable_entity_ids.get(target_entity.entity_id) if target_entity is not None else None,
+        },
     }
 
 
