@@ -1934,6 +1934,61 @@ class ExtractHardeningTests(unittest.TestCase):
         ids = [entity["id"] for entity in payload["entities"]]
         self.assertEqual(len(ids), len(set(ids)))
 
+    def test_response_payload_does_not_overwrite_distinct_entities_with_same_legacy_id(self):
+        result = FinalUBOResult.model_validate(
+            {
+                "entities": [
+                    sample_entity(
+                        entity_id="ent_2",
+                        name="Find My Werkstatt GmbH",
+                        canonical_name="find my werkstatt gmbh",
+                        registration_number="FN 619122 z",
+                        address="Promenadegasse 53/1, 1170 Wien",
+                    ).model_dump(mode="json"),
+                    sample_entity(
+                        entity_id="ent_2",
+                        name="pubbles FilmesgmbH",
+                        canonical_name="pubbles filmesgmbh",
+                        registration_number="FN 293171 i",
+                        address="Wilhelminenstraße 91/II/C, 1160 Wien",
+                    ).model_dump(mode="json"),
+                    sample_entity(
+                        entity_id="ent_5",
+                        name="W1 Omnichannel Marketing GmbH",
+                        canonical_name="w1 omnichannel marketing gmbh",
+                        registration_number="FN 291728 m",
+                    ).model_dump(mode="json"),
+                ],
+                "relationships": [
+                    sample_relationship(
+                        relationship_id="r1",
+                        from_entity_name="W1 Omnichannel Marketing GmbH",
+                        to_entity_name="Find My Werkstatt GmbH",
+                        relationship_type="owns",
+                        ownership_percent=33.3333,
+                    ).model_dump(mode="json"),
+                    sample_relationship(
+                        relationship_id="r2",
+                        from_entity_name="pubbles FilmgesmbH",
+                        to_entity_name="Find My Werkstatt GmbH",
+                        relationship_type="owns",
+                        ownership_percent=33.3333,
+                    ).model_dump(mode="json"),
+                ],
+                "ubo_analysis": {"target_entity": "Find My Werkstatt GmbH"},
+            }
+        )
+
+        payload = main.build_response_payload(result)
+        entity_ids_by_name = {entity["name"]: entity["id"] for entity in payload["entities"]}
+
+        self.assertEqual(payload["graph"]["target_entity_id"], entity_ids_by_name["Find My Werkstatt GmbH"])
+        self.assertNotEqual(entity_ids_by_name["Find My Werkstatt GmbH"], entity_ids_by_name["pubbles FilmesgmbH"])
+
+        owns_targets = {rel["from"]: rel["to_entity_id"] for rel in payload["relationships"] if rel["type"] == "owns"}
+        self.assertEqual(owns_targets["W1 Omnichannel Marketing GmbH"], entity_ids_by_name["Find My Werkstatt GmbH"])
+        self.assertEqual(owns_targets["pubbles FilmgesmbH"], entity_ids_by_name["Find My Werkstatt GmbH"])
+
     def test_response_payload_never_resolves_ownership_target_to_address(self):
         result = FinalUBOResult.model_validate(
             {

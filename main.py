@@ -3928,22 +3928,28 @@ def stable_entity_signature(entity: Entity) -> str:
     )
 
 
-def build_stable_entity_ids(entities: list[Entity]) -> dict[str, str]:
-    """Assign deterministic response IDs without relying on extraction order."""
+def build_stable_entity_ids(entities: list[Entity]) -> dict[int, str]:
+    """Assign deterministic response IDs without relying on extraction order.
+
+    Extraction output can legitimately reuse legacy `entity_id` values across
+    independently parsed chunks. The response layer therefore keys stable IDs by
+    object identity instead of the legacy ID so two distinct entities can never
+    overwrite each other during serialization.
+    """
 
     by_base: defaultdict[str, list[Entity]] = defaultdict(list)
     for entity in entities:
         by_base[stable_entity_id_base(entity)].append(entity)
 
-    resolved: dict[str, str] = {}
+    resolved: dict[int, str] = {}
     for base, bucket in by_base.items():
         if len(bucket) == 1:
-            resolved[bucket[0].entity_id] = base
+            resolved[id(bucket[0])] = base
             continue
         for entity in sorted(bucket, key=stable_entity_signature):
             signature = stable_entity_signature(entity)
             suffix = hashlib.sha1(signature.encode("utf-8")).hexdigest()[:8]
-            resolved[entity.entity_id] = f"{base}_{suffix}"
+            resolved[id(entity)] = f"{base}_{suffix}"
     return resolved
 
 
@@ -4055,7 +4061,7 @@ def build_response_payload(result: FinalUBOResult) -> dict[str, Any]:
 
     entities_payload = [
         {
-            "id": stable_entity_ids.get(entity.entity_id, entity.entity_id),
+            "id": stable_entity_ids.get(id(entity), entity.entity_id),
             "type": entity.entity_type,
             "name": entity.name,
             "display_name": entity.name,
@@ -4085,8 +4091,8 @@ def build_response_payload(result: FinalUBOResult) -> dict[str, Any]:
             alias_index=alias_index,
             preferred_types=target_types,
         )
-        from_entity_id = stable_entity_ids.get(from_entity.entity_id) if from_entity else None
-        to_entity_id = stable_entity_ids.get(to_entity.entity_id) if to_entity else None
+        from_entity_id = stable_entity_ids.get(id(from_entity)) if from_entity else None
+        to_entity_id = stable_entity_ids.get(id(to_entity)) if to_entity else None
         relationships_payload.append(
             {
                 "id": stable_relationship_id(relationship, from_entity_id, to_entity_id),
@@ -4107,7 +4113,7 @@ def build_response_payload(result: FinalUBOResult) -> dict[str, Any]:
 
     ubo_analysis_payload = result.ubo_analysis.model_dump(mode="json")
     ubo_analysis_payload["target_entity_id"] = (
-        stable_entity_ids.get(target_entity.entity_id) if target_entity is not None else None
+        stable_entity_ids.get(id(target_entity)) if target_entity is not None else None
     )
 
     return {
@@ -4115,7 +4121,7 @@ def build_response_payload(result: FinalUBOResult) -> dict[str, Any]:
         "relationships": relationships_payload,
         "ubo_analysis": ubo_analysis_payload,
         "graph": {
-            "target_entity_id": stable_entity_ids.get(target_entity.entity_id) if target_entity is not None else None,
+            "target_entity_id": stable_entity_ids.get(id(target_entity)) if target_entity is not None else None,
         },
     }
 
