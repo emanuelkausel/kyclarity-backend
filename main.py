@@ -1150,7 +1150,14 @@ def extract_shareholder_contributions(segments: list[DocumentSegment]) -> list[d
 
 def split_parser_fallback_snippets(text: str) -> list[str]:
     snippets = [normalize_whitespace(part) for part in re.split(r"[\n;]+", text or "") if normalize_whitespace(part)]
-    return snippets or ([normalize_whitespace(text)] if normalize_whitespace(text) else [])
+    if not snippets:
+        return [normalize_whitespace(text)] if normalize_whitespace(text) else []
+    combined: list[str] = []
+    for index in range(len(snippets) - 1):
+        combined_snippet = normalize_whitespace(f"{snippets[index]} {snippets[index + 1]}")
+        if combined_snippet:
+            combined.append(combined_snippet)
+    return list(dict.fromkeys(snippets + combined))
 
 
 def build_parser_fallback_segments(
@@ -1203,6 +1210,45 @@ def _extract_shareholder_marker(relationship: Relationship) -> str | None:
     pattern = rf"(?:^|\n)\s*([A-Z])\s+{re.escape(relationship.from_entity_name)}\b"
     match = re.search(pattern, evidence)
     return match.group(1) if match else None
+
+
+def _contribution_amount_candidate_score(candidate: Any, snippet: str) -> tuple[int, int, int, float]:
+    raw = normalize_whitespace(getattr(candidate, "raw_text", "") or "")
+    compact = normalize_whitespace(snippet)
+    end_position = compact.rfind(raw) if raw else -1
+    near_capital_terms = 0
+    if raw and end_position >= 0:
+        window = compact[max(0, end_position - 32) : min(len(compact), end_position + len(raw) + 16)]
+        near_capital_terms = int(
+            bool(re.search(r"\b(stammeinlage|hierauf geleistet|kapital|einlage|share capital|contribution)\b", window, re.I))
+        )
+    looks_like_date = bool(re.fullmatch(r"\d{1,2}\.\d{1,2}\.\d{4}", raw))
+    return (
+        int(getattr(candidate, "currency", None) is not None),
+        near_capital_terms,
+        int(end_position >= 0),
+        -float(getattr(candidate, "amount", 0.0)) if looks_like_date else float(getattr(candidate, "amount", 0.0)),
+    )
+
+
+def select_best_contribution_amount(snippet: str) -> ParsedMoneyAmount | None:
+    terminal = share_capital_parser.parse_contribution_line_amount(snippet)
+    if terminal is not None:
+        return ParsedMoneyAmount(
+            amount=share_capital_parser.decimal_to_float(terminal.amount),
+            currency=terminal.currency,
+            raw_text=terminal.raw_text,
+        )
+
+    candidates = share_capital_parser.extract_money_amount_candidates(snippet)
+    if not candidates:
+        return None
+    best = max(candidates, key=lambda candidate: _contribution_amount_candidate_score(candidate, snippet))
+    return ParsedMoneyAmount(
+        amount=share_capital_parser.decimal_to_float(best.amount),
+        currency=best.currency,
+        raw_text=best.raw_text,
+    )
 
 
 def _has_explicit_money_context(text: str) -> bool:
@@ -1262,14 +1308,12 @@ def recover_contributions_from_extracted_evidence(
             # Shareholder rows often contain birth dates or row markers before
             # the actual contribution amount. Prefer the terminal contribution
             # value on the line so person metadata does not get misread as money.
-            parsed_amount = share_capital_parser.parse_contribution_line_amount(snippet)
-            if parsed_amount is None:
-                parsed_amount = share_capital_parser.parse_money_amount(snippet)
+            parsed_amount = select_best_contribution_amount(snippet)
             if parsed_amount is None:
                 continue
             recovered[rel_key] = {
                 "name": relationship.from_entity_name,
-                "amount": share_capital_parser.decimal_to_float(parsed_amount.amount),
+                "amount": parsed_amount.amount,
                 "currency": parsed_amount.currency,
                 "ownership_percent": normalize_ownership_percent(snippet),
                 "evidence_text": snippet,
@@ -1302,7 +1346,7 @@ def recover_contributions_from_extracted_evidence(
         for snippet in split_parser_fallback_snippets(ambiguity):
             match = each_pattern.search(snippet)
             if match:
-                parsed_amount = share_capital_parser.parse_money_amount(match.group("amount"))
+                parsed_amount = select_best_contribution_amount(match.group("amount"))
                 if parsed_amount is None:
                     continue
                 label_tail_parts = re.split(r"\b(?:for|fuer|für)\b", snippet, maxsplit=1, flags=re.I)
@@ -1317,7 +1361,7 @@ def recover_contributions_from_extracted_evidence(
                         rel_key,
                         {
                             "name": relationship.from_entity_name,
-                            "amount": share_capital_parser.decimal_to_float(parsed_amount.amount),
+                            "amount": parsed_amount.amount,
                             "currency": parsed_amount.currency,
                             "ownership_percent": normalize_ownership_percent(snippet),
                             "evidence_text": snippet,
@@ -1334,7 +1378,7 @@ def recover_contributions_from_extracted_evidence(
                 continue
             if not re.search(r"\bshareholders?\b|\bgesellschafter", snippet, re.I):
                 continue
-            parsed_amount = share_capital_parser.parse_money_amount(generic_each_match.group("amount"))
+            parsed_amount = select_best_contribution_amount(generic_each_match.group("amount"))
             if parsed_amount is None:
                 continue
             for relationship in shareholder_relationships:
@@ -1343,7 +1387,7 @@ def recover_contributions_from_extracted_evidence(
                     rel_key,
                     {
                         "name": relationship.from_entity_name,
-                        "amount": share_capital_parser.decimal_to_float(parsed_amount.amount),
+                        "amount": parsed_amount.amount,
                         "currency": parsed_amount.currency,
                         "ownership_percent": normalize_ownership_percent(snippet),
                         "evidence_text": snippet,
@@ -3135,7 +3179,7 @@ def repair_relationship_targets(
     *,
     share_capital: float | None,
     contributions: list[dict[str, Any]],
-) -> list[Relationship]:
+) -> tuple[list[Relationship], set[str]]:
     """Repair obviously wrong relationship endpoints without inventing new facts.
 
     This pass only rewrites edges when the current endpoint type is implausible
@@ -3149,18 +3193,26 @@ def repair_relationship_targets(
     contribution_keys = {contribution_lookup_key(item.get("name")) for item in contributions}
     target_like_entity = target_entity or shareholder_target
     repaired: list[Relationship] = []
+    repaired_keys: set[str] = set()
 
     for relationship in relationships:
         normalized = normalize_relationship(relationship)
         payload = normalized.model_dump()
+        original_state = (
+            payload["from_entity_name"],
+            payload["to_entity_name"],
+            payload["relationship_type"],
+            normalize_ownership_percent(payload.get("ownership_percent")),
+        )
         source_types, target_types = relationship_endpoint_type_preferences(normalized.relationship_type)
         from_entity = resolve_entity_reference(normalized.from_entity_name, alias_index=alias_index, preferred_types=source_types)
         to_entity = resolve_entity_reference(normalized.to_entity_name, alias_index=alias_index, preferred_types=target_types)
+        to_entity_any = resolve_entity_reference(normalized.to_entity_name, alias_index=alias_index)
 
         if (
             normalized.relationship_type in {"owns", "shareholder_of", "managing_director_of", "general_partner_of", "controls"}
-            and to_entity is not None
-            and to_entity.entity_type not in {"company", "foundation", "trust"}
+            and to_entity_any is not None
+            and to_entity_any.entity_type not in {"company", "foundation", "trust"}
             and target_like_entity is not None
         ):
             payload["to_entity_name"] = target_like_entity.name
@@ -3196,9 +3248,17 @@ def repair_relationship_targets(
         if candidate.relationship_type in {"owns", "shareholder_of", "controls"}:
             if normalize_relationship_endpoint_name(candidate.from_entity_name) == normalize_relationship_endpoint_name(candidate.to_entity_name):
                 continue
+        candidate_state = (
+            candidate.from_entity_name,
+            candidate.to_entity_name,
+            candidate.relationship_type,
+            normalize_ownership_percent(candidate.ownership_percent),
+        )
+        if candidate_state != original_state:
+            repaired_keys.add(relationship_repair_key(candidate))
         repaired.append(candidate)
 
-    return deduplicate_relationships(repaired)
+    return deduplicate_relationships(repaired), repaired_keys
 
 
 def build_ownership_consistency_notes(
@@ -3244,6 +3304,10 @@ def relationship_conflict_penalty(notes: list[str]) -> bool:
     return any("conflict" in note.lower() or "exceed 100%" in note.lower() for note in notes)
 
 
+def relationship_repair_key(relationship: Relationship) -> str:
+    return relationship.relationship_id
+
+
 def reweight_relationship_confidence(
     relationship: Relationship,
     *,
@@ -3266,8 +3330,10 @@ def reweight_relationship_confidence(
         payload["confidence"] = "low"
     elif explicit_percent and not repaired:
         payload["confidence"] = "high"
-    elif derived_percent:
+    elif explicit_percent and repaired:
         payload["confidence"] = "medium"
+    elif derived_percent:
+        payload["confidence"] = "low" if repaired else "medium"
     elif repaired:
         payload["confidence"] = "low"
     return Relationship.model_validate(payload)
@@ -3276,7 +3342,10 @@ def reweight_relationship_confidence(
 def merge_ownership_relationship_pair(
     current: Relationship,
     candidate: Relationship,
-) -> Relationship:
+    *,
+    current_repaired: bool = False,
+    candidate_repaired: bool = False,
+) -> tuple[Relationship, bool]:
     """Choose one canonical ownership edge per owner/target pair."""
 
     current_explicit = has_explicit_percent_evidence(current)
@@ -3307,7 +3376,9 @@ def merge_ownership_relationship_pair(
         if payload.get("ownership_basis") == "direct" or fallback.ownership_basis == "direct"
         else choose_preferred_value(payload.get("ownership_basis"), fallback.ownership_basis)
     )
-    return Relationship.model_validate(payload)
+    merged_repaired = candidate_repaired if chosen is candidate else current_repaired
+    merged_repaired = merged_repaired or fallback is not None and (candidate_repaired if fallback is candidate else current_repaired)
+    return Relationship.model_validate(payload), merged_repaired
 
 
 def validate_indirect_ownership_consistency(
@@ -3380,14 +3451,17 @@ def normalize_ownership_graph(
     *,
     share_capital: float | None,
     contributions: list[dict[str, Any]],
+    repaired_relationship_keys: set[str] | None = None,
 ) -> tuple[list[Relationship], list[str]]:
     """Normalize ownership edges into a unique, auditable, deterministic graph."""
 
     alias_index = build_entity_alias_index(entities)
     target_entity = resolve_target_entity(entities, relationships) or resolve_shareholder_target_entity(entities, relationships)
+    repaired_relationship_keys = repaired_relationship_keys or set()
     notes: list[str] = []
     non_ownership: list[Relationship] = []
     ownership_by_pair: dict[tuple[str, str], Relationship] = {}
+    ownership_pair_repaired: dict[tuple[str, str], bool] = {}
 
     for relationship in relationships:
         normalized = normalize_relationship(relationship)
@@ -3437,7 +3511,19 @@ def normalize_ownership_graph(
             normalize_relationship_endpoint_name(candidate.to_entity_name),
         )
         current = ownership_by_pair.get(pair_key)
-        ownership_by_pair[pair_key] = merge_ownership_relationship_pair(current, candidate) if current else candidate
+        candidate_repaired = relationship_repair_key(candidate) in repaired_relationship_keys
+        if current:
+            merged_relationship, merged_repaired = merge_ownership_relationship_pair(
+                current,
+                candidate,
+                current_repaired=ownership_pair_repaired.get(pair_key, False),
+                candidate_repaired=candidate_repaired,
+            )
+            ownership_by_pair[pair_key] = merged_relationship
+            ownership_pair_repaired[pair_key] = merged_repaired
+        else:
+            ownership_by_pair[pair_key] = candidate
+            ownership_pair_repaired[pair_key] = candidate_repaired
 
     grouped_by_target: dict[str, list[Relationship]] = defaultdict(list)
     for relationship in ownership_by_pair.values():
@@ -3449,23 +3535,62 @@ def normalize_ownership_graph(
         derived_edges = [edge for edge in edges if edge not in explicit_edges]
         total_explicit = round(sum(edge.ownership_percent or 0 for edge in explicit_edges), 4)
         total_derived = round(sum(edge.ownership_percent or 0 for edge in derived_edges), 4)
+        explicit_ranked = sorted(
+            explicit_edges,
+            key=lambda edge: (
+                confidence_rank(edge.confidence),
+                bool(edge.source_file),
+                edge.page is not None,
+                len(edge.evidence_text or ""),
+            ),
+            reverse=True,
+        )
 
         if explicit_edges and abs(total_explicit - 100.0) <= 1.0:
             chosen_edges = explicit_edges + [edge for edge in derived_edges if normalize_relationship_endpoint_name(edge.from_entity_name) not in {
                 normalize_relationship_endpoint_name(explicit.from_entity_name) for explicit in explicit_edges
             }]
+        elif explicit_edges and total_explicit > 100.5:
+            chosen_edges = []
+            running_total = 0.0
+            explicit_owner_keys: set[str] = set()
+            for edge in explicit_ranked:
+                owner_key = normalize_relationship_endpoint_name(edge.from_entity_name)
+                edge_percent = edge.ownership_percent or 0.0
+                if owner_key in explicit_owner_keys:
+                    notes.append(
+                        f"duplicate owner-target conflict on {edge.to_entity_name}: {edge.from_entity_name} has multiple explicit ownership rows."
+                    )
+                    continue
+                if chosen_edges and running_total + edge_percent > 100.5:
+                    notes.append(
+                        f"target total > 100 on {edge.to_entity_name}: suppressed weaker conflicting explicit ownership row for {edge.from_entity_name}."
+                    )
+                    continue
+                chosen_edges.append(edge)
+                explicit_owner_keys.add(owner_key)
+                running_total = round(running_total + edge_percent, 4)
         elif explicit_edges:
-            chosen_edges = edges
+            explicit_owner_keys = {
+                normalize_relationship_endpoint_name(explicit.from_entity_name) for explicit in explicit_edges
+            }
+            chosen_edges = explicit_edges + [
+                edge
+                for edge in derived_edges
+                if normalize_relationship_endpoint_name(edge.from_entity_name) not in explicit_owner_keys
+            ]
+            if derived_edges:
+                notes.append(f"explicit vs derived conflict on {edges[0].to_entity_name}: explicit ownership rows took precedence.")
         else:
             chosen_edges = derived_edges
 
         if total_explicit > 100.5:
             notes.append(
-                f"Ownership explicit percentages on {edges[0].to_entity_name} exceed 100% ({total_explicit})."
+                f"target total > 100 on {edges[0].to_entity_name}: explicit ownership percentages sum to {total_explicit}."
             )
         elif not explicit_edges and total_derived > 100.5:
             notes.append(
-                f"Ownership derived percentages on {edges[0].to_entity_name} exceed 100% ({total_derived})."
+                f"target total > 100 on {edges[0].to_entity_name}: derived ownership percentages sum to {total_derived}."
             )
         elif total_explicit and total_explicit < 99.5 and len(chosen_edges) >= 2:
             notes.append(
@@ -3478,17 +3603,21 @@ def normalize_ownership_graph(
 
         conflicting = relationship_conflict_penalty(notes[-1:]) if notes else False
         for edge in chosen_edges:
+            pair_key = (
+                normalize_relationship_endpoint_name(edge.from_entity_name),
+                normalize_relationship_endpoint_name(edge.to_entity_name),
+            )
             normalized_ownership.append(
                 reweight_relationship_confidence(
                     edge,
                     explicit_percent=has_explicit_percent_evidence(edge),
                     derived_percent=edge.ownership_percent is not None and not has_explicit_percent_evidence(edge),
-                    repaired=normalize_relationship_endpoint_name(edge.to_entity_name) != target_key,
+                    repaired=ownership_pair_repaired.get(pair_key, False),
                     conflicting=conflicting,
                 )
             )
 
-    notes.extend(validate_indirect_ownership_consistency(entities, normalized_ownership))
+    notes.extend(f"inconsistent direct vs indirect chain: {note}" for note in validate_indirect_ownership_consistency(entities, normalized_ownership))
     final_relationships = non_ownership + normalized_ownership
     final_relationships.sort(
         key=lambda relationship: (
@@ -3985,7 +4114,7 @@ def post_process_final_output(
         )
     filtered_relationships = filter_irrelevant_relationships(result.relationships, normalized_entities)
     capital_relationships = apply_share_capital_relationship_updates(filtered_relationships, normalized_entities, share_capital, contributions)
-    repaired_relationships = repair_relationship_targets(
+    repaired_relationships, repaired_relationship_keys = repair_relationship_targets(
         normalized_entities,
         capital_relationships,
         share_capital=share_capital,
@@ -3996,6 +4125,7 @@ def post_process_final_output(
         repaired_relationships,
         share_capital=share_capital,
         contributions=contributions,
+        repaired_relationship_keys=repaired_relationship_keys,
     )
     deduped_entities = deduplicate_entities(normalized_entities)
     deduped_relationships = deduplicate_relationships(normalized_relationships)

@@ -2091,7 +2091,7 @@ class ExtractHardeningTests(unittest.TestCase):
             ),
         ]
 
-        repaired = main.repair_relationship_targets(
+        repaired, repaired_keys = main.repair_relationship_targets(
             entities,
             relationships,
             share_capital=36000.0,
@@ -2102,6 +2102,7 @@ class ExtractHardeningTests(unittest.TestCase):
         registered_edge = next(rel for rel in repaired if rel.relationship_type == "registered_at")
         self.assertEqual(owns_edge.to_entity_name, "Find My Werkstatt GmbH")
         self.assertEqual(registered_edge.to_entity_name, "Promenadegasse 53/1, 1170 Wien")
+        self.assertIn(owns_edge.relationship_id, repaired_keys)
 
     def test_build_ownership_consistency_notes_flags_implausible_total(self):
         entities = [
@@ -2345,6 +2346,149 @@ class ExtractHardeningTests(unittest.TestCase):
         )
 
         self.assertTrue(any("incomplete" in note.lower() for note in notes))
+
+    def test_normalize_ownership_graph_downgrades_repaired_explicit_edge_confidence(self):
+        entities = [
+            sample_entity(
+                entity_id="company-target",
+                name="Find My Werkstatt GmbH",
+                canonical_name="find my werkstatt gmbh",
+                registration_number="FN 619122 z",
+                address="Promenadegasse 53/1, 1170 Wien",
+            ),
+            sample_entity(
+                entity_id="company-owner",
+                name="W1 Omnichannel Marketing GmbH",
+                canonical_name="w1 omnichannel marketing gmbh",
+                registration_number="FN 291728 m",
+            ),
+            sample_entity(
+                entity_id="address-target",
+                entity_type="address",
+                name="Promenadegasse 53/1, 1170 Wien",
+                canonical_name="promenadegasse 53 1 1170 wien austria",
+                jurisdiction=None,
+                source_file="test.txt",
+                evidence_text="Promenadegasse 53/1, 1170 Wien",
+            ),
+        ]
+        relationships = [
+            sample_relationship(
+                relationship_id="r1",
+                from_entity_name="W1 Omnichannel Marketing GmbH",
+                to_entity_name="Promenadegasse 53/1, 1170 Wien",
+                relationship_type="owns",
+                ownership_percent=50.0,
+                evidence_text="W1 Omnichannel Marketing GmbH 50%",
+                confidence="high",
+            ),
+            sample_relationship(
+                relationship_id="r2",
+                from_entity_name="Find My Werkstatt GmbH",
+                to_entity_name="Promenadegasse 53/1, 1170 Wien",
+                relationship_type="registered_at",
+                ownership_percent=None,
+                evidence_text="Sitz Promenadegasse 53/1, 1170 Wien",
+            ),
+        ]
+
+        repaired_relationships, repaired_keys = main.repair_relationship_targets(
+            entities,
+            relationships,
+            share_capital=None,
+            contributions=[],
+        )
+        normalized, _notes = main.normalize_ownership_graph(
+            entities,
+            repaired_relationships,
+            share_capital=None,
+            contributions=[],
+            repaired_relationship_keys=repaired_keys,
+        )
+
+        owns_edges = [rel for rel in normalized if rel.relationship_type == "owns"]
+        self.assertEqual(len(owns_edges), 1)
+        self.assertEqual(owns_edges[0].to_entity_name, "Find My Werkstatt GmbH")
+        self.assertEqual(owns_edges[0].confidence, "medium")
+
+    def test_normalize_ownership_graph_suppresses_weaker_explicit_over_100_conflicts(self):
+        entities = [
+            sample_entity(
+                entity_id="company-target",
+                name="Find My Werkstatt GmbH",
+                canonical_name="find my werkstatt gmbh",
+                registration_number="FN 619122 z",
+            ),
+            sample_entity(entity_id="a", name="A GmbH", canonical_name="a gmbh", registration_number="FN 1"),
+            sample_entity(entity_id="b", name="B GmbH", canonical_name="b gmbh", registration_number="FN 2"),
+            sample_entity(entity_id="c", name="C GmbH", canonical_name="c gmbh", registration_number="FN 3"),
+        ]
+        relationships = [
+            sample_relationship(
+                relationship_id="r1",
+                from_entity_name="A GmbH",
+                to_entity_name="Find My Werkstatt GmbH",
+                relationship_type="owns",
+                ownership_percent=60.0,
+                evidence_text="A GmbH 60%",
+                confidence="high",
+            ),
+            sample_relationship(
+                relationship_id="r2",
+                from_entity_name="B GmbH",
+                to_entity_name="Find My Werkstatt GmbH",
+                relationship_type="owns",
+                ownership_percent=60.0,
+                evidence_text="B GmbH 60%",
+                confidence="medium",
+            ),
+            sample_relationship(
+                relationship_id="r3",
+                from_entity_name="C GmbH",
+                to_entity_name="Find My Werkstatt GmbH",
+                relationship_type="owns",
+                ownership_percent=20.0,
+                evidence_text="C GmbH 20%",
+                confidence="medium",
+            ),
+        ]
+
+        normalized, notes = main.normalize_ownership_graph(
+            entities,
+            relationships,
+            share_capital=None,
+            contributions=[],
+        )
+
+        owns_edges = [rel for rel in normalized if rel.relationship_type == "owns"]
+        self.assertEqual(len(owns_edges), 2)
+        self.assertTrue(any(rel.from_entity_name == "A GmbH" for rel in owns_edges))
+        self.assertTrue(any(rel.from_entity_name == "C GmbH" for rel in owns_edges))
+        self.assertTrue(any("target total > 100" in note for note in notes))
+
+    def test_recover_contributions_from_multiline_shareholder_row(self):
+        final_output = FinalUBOResult(
+            entities=[],
+            relationships=[
+                sample_relationship(
+                    relationship_id="r1",
+                    from_entity_name="Matthäus Offner, geb. 30.06.1997",
+                    to_entity_name="Find My Werkstatt GmbH",
+                    relationship_type="shareholder_of",
+                    ownership_percent=None,
+                    evidence_text="C Matthäus Offner, geb. 30.06.1997\nSTAMMEINLAGE EUR 12.000",
+                    source_file="Firmenbuchauszug FMW.pdf",
+                    page=1,
+                )
+            ],
+            ubo_analysis=UBOAnalysis(ubo_list=[], chains=[], notes=[], unresolved_ambiguities=[]),
+        )
+
+        contributions = main.recover_contributions_from_extracted_evidence(final_output, [])
+
+        self.assertEqual(len(contributions), 1)
+        self.assertEqual(contributions[0]["amount"], 12000.0)
+        self.assertEqual(contributions[0]["currency"], "EUR")
 
     def test_post_process_corrects_wrong_shareholder_target_for_fmw_like_case(self):
         final_output = FinalUBOResult(
