@@ -2148,6 +2148,62 @@ class ExtractHardeningTests(unittest.TestCase):
         )
         self.assertTrue(any("exceed 100%" in note for note in notes))
 
+    def test_resolve_shareholder_target_entity_prefers_document_subject_over_wrong_shareholder_target(self):
+        entities = [
+            sample_entity(
+                entity_id="company-target",
+                name="Find My Werkstatt GmbH",
+                canonical_name="find my werkstatt gmbh",
+                registration_number="FN 619122 z",
+                address="Promenadegasse 53/1, 1170 Wien",
+            ),
+            sample_entity(
+                entity_id="company-shareholder",
+                name="W1 Omnichannel Marketing GmbH",
+                canonical_name="w1 omnichannel marketing gmbh",
+                registration_number="FN 291728 m",
+            ),
+            sample_entity(
+                entity_id="person-1",
+                entity_type="person",
+                name="Matthäus Offner, geb. 30.06.1997",
+                canonical_name="matthäus offner",
+                jurisdiction=None,
+                source_file="test.txt",
+                evidence_text="Matthäus Offner, geb. 30.06.1997",
+            ),
+        ]
+        relationships = [
+            sample_relationship(
+                relationship_id="r1",
+                from_entity_name="Matthäus Offner, geb. 30.06.1997",
+                to_entity_name="W1 Omnichannel Marketing GmbH",
+                relationship_type="shareholder_of",
+                ownership_percent=None,
+                evidence_text="GESELLSCHAFTER/IN C Matthäus Offner",
+            ),
+            sample_relationship(
+                relationship_id="r2",
+                from_entity_name="Matthäus Offner, geb. 30.06.1997",
+                to_entity_name="Find My Werkstatt GmbH",
+                relationship_type="managing_director_of",
+                ownership_percent=None,
+                evidence_text="Geschäftsführer Matthäus Offner",
+            ),
+            sample_relationship(
+                relationship_id="r3",
+                from_entity_name="Find My Werkstatt GmbH",
+                to_entity_name="Promenadegasse 53/1, 1170 Wien",
+                relationship_type="registered_at",
+                ownership_percent=None,
+                evidence_text="Sitz Promenadegasse 53/1, 1170 Wien",
+            ),
+        ]
+
+        resolved = main.resolve_shareholder_target_entity(entities, relationships)
+        self.assertIsNotNone(resolved)
+        self.assertEqual(resolved.name, "Find My Werkstatt GmbH")
+
     def test_normalize_ownership_graph_prefers_explicit_percent_and_dedupes_pair(self):
         entities = [
             sample_entity(
@@ -2289,6 +2345,132 @@ class ExtractHardeningTests(unittest.TestCase):
         )
 
         self.assertTrue(any("incomplete" in note.lower() for note in notes))
+
+    def test_post_process_corrects_wrong_shareholder_target_for_fmw_like_case(self):
+        final_output = FinalUBOResult(
+            entities=[
+                sample_entity(
+                    entity_id="e0",
+                    entity_type="company",
+                    name="Find My Werkstatt GmbH",
+                    canonical_name="find my werkstatt gmbh",
+                    registration_number="FN 619122 z",
+                    address="Promenadegasse 53/1, 1170 Wien",
+                ),
+                sample_entity(
+                    entity_id="e1",
+                    entity_type="company",
+                    name="W1 Omnichannel Marketing GmbH",
+                    canonical_name="w1 omnichannel marketing gmbh",
+                    registration_number="FN 291728 m",
+                ),
+                sample_entity(
+                    entity_id="e2",
+                    entity_type="company",
+                    name="pubbles FilmgesmbH",
+                    canonical_name="pubbles filmgesmbh",
+                    registration_number="FN 293171 i",
+                ),
+                sample_entity(
+                    entity_id="e3",
+                    entity_type="person",
+                    name="Matthäus Offner, geb. 30.06.1997",
+                    canonical_name="matthäus offner",
+                    jurisdiction=None,
+                    source_file="Firmenbuchauszug FMW.pdf",
+                    evidence_text="Matthäus Offner, geb. 30.06.1997",
+                ),
+            ],
+            relationships=[
+                sample_relationship(
+                    relationship_id="r1",
+                    from_entity_name="W1 Omnichannel Marketing GmbH",
+                    to_entity_name="W1 Omnichannel Marketing GmbH",
+                    relationship_type="shareholder_of",
+                    ownership_percent=None,
+                    evidence_text="A W1 Omnichannel Marketing GmbH STAMMEINLAGE EUR 12.000",
+                    source_file="Firmenbuchauszug FMW.pdf",
+                    page=1,
+                ),
+                sample_relationship(
+                    relationship_id="r2",
+                    from_entity_name="pubbles FilmgesmbH",
+                    to_entity_name="W1 Omnichannel Marketing GmbH",
+                    relationship_type="shareholder_of",
+                    ownership_percent=None,
+                    evidence_text="B pubbles FilmgesmbH STAMMEINLAGE EUR 12.000",
+                    source_file="Firmenbuchauszug FMW.pdf",
+                    page=1,
+                ),
+                sample_relationship(
+                    relationship_id="r3",
+                    from_entity_name="Matthäus Offner, geb. 30.06.1997",
+                    to_entity_name="W1 Omnichannel Marketing GmbH",
+                    relationship_type="shareholder_of",
+                    ownership_percent=None,
+                    evidence_text="C Matthäus Offner, geb. 30.06.1997 STAMMEINLAGE EUR 12.000",
+                    source_file="Firmenbuchauszug FMW.pdf",
+                    page=1,
+                ),
+                sample_relationship(
+                    relationship_id="r4",
+                    from_entity_name="Matthäus Offner, geb. 30.06.1997",
+                    to_entity_name="Find My Werkstatt GmbH",
+                    relationship_type="managing_director_of",
+                    ownership_percent=None,
+                    evidence_text="Geschäftsführer Matthäus Offner",
+                    source_file="Firmenbuchauszug FMW.pdf",
+                    page=1,
+                ),
+                sample_relationship(
+                    relationship_id="r5",
+                    from_entity_name="Find My Werkstatt GmbH",
+                    to_entity_name="Promenadegasse 53/1, 1170 Wien",
+                    relationship_type="registered_at",
+                    ownership_percent=None,
+                    evidence_text="Sitz Promenadegasse 53/1, 1170 Wien",
+                    source_file="Firmenbuchauszug FMW.pdf",
+                    page=1,
+                ),
+            ],
+            ubo_analysis=UBOAnalysis(ubo_list=[], chains=[], notes=[], unresolved_ambiguities=[]),
+        )
+
+        processed = main.post_process_final_output(
+            final_output,
+            [],
+            ["Stammkapital EUR 36.000,00."],
+        )
+
+        owns_edges = [rel for rel in processed.relationships if rel.relationship_type == "owns"]
+        self.assertEqual(len(owns_edges), 3)
+        self.assertTrue(all(rel.to_entity_name == "Find My Werkstatt GmbH" for rel in owns_edges))
+        self.assertEqual(processed.ubo_analysis.target_entity, "Find My Werkstatt GmbH")
+
+    def test_recover_contributions_prefers_terminal_amount_over_birth_date(self):
+        final_output = FinalUBOResult(
+            entities=[],
+            relationships=[
+                sample_relationship(
+                    relationship_id="r1",
+                    from_entity_name="Matthäus Offner, geb. 30.06.1997",
+                    to_entity_name="Find My Werkstatt GmbH",
+                    relationship_type="shareholder_of",
+                    ownership_percent=None,
+                    evidence_text="C Matthäus Offner, geb. 30.06.1997 STAMMEINLAGE EUR 12.000",
+                    source_file="Firmenbuchauszug FMW.pdf",
+                    page=1,
+                )
+            ],
+            ubo_analysis=UBOAnalysis(ubo_list=[], chains=[], notes=[], unresolved_ambiguities=[]),
+        )
+
+        contributions = main.recover_contributions_from_extracted_evidence(final_output, [])
+
+        self.assertEqual(len(contributions), 1)
+        self.assertEqual(contributions[0]["name"], "Matthäus Offner, geb. 30.06.1997")
+        self.assertEqual(contributions[0]["amount"], 12000.0)
+        self.assertEqual(contributions[0]["currency"], "EUR")
 
     def test_extract_routes_small_clean_document_to_single_call(self):
         single_mock = AsyncMock(return_value=ChunkExtractionResult.model_validate(fake_chunk_payload()))

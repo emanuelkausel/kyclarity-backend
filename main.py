@@ -69,7 +69,9 @@ COMPLEXITY_THRESHOLD = float(os.getenv("COMPLEXITY_THRESHOLD", "4.0"))
 PDF_MIN_TEXT_CHARS_TOTAL = int(os.getenv("PDF_MIN_TEXT_CHARS_TOTAL", "400"))
 PDF_SUBSTANTIAL_TEXT_PAGE_CHARS = int(os.getenv("PDF_SUBSTANTIAL_TEXT_PAGE_CHARS", "180"))
 PDF_LOW_TEXT_PAGE_CHARS = int(os.getenv("PDF_LOW_TEXT_PAGE_CHARS", "60"))
-PDF_RENDER_DPI = int(os.getenv("PDF_RENDER_DPI", "144"))
+# A slightly lower default keeps scanned register excerpts readable while
+# shrinking multimodal payloads enough to reduce latency and timeout risk.
+PDF_RENDER_DPI = int(os.getenv("PDF_RENDER_DPI", "110"))
 MAX_VISUAL_PAGES = int(os.getenv("MAX_VISUAL_PAGES", "8"))
 MAX_VISUAL_PAGES_PER_CALL = int(os.getenv("MAX_VISUAL_PAGES_PER_CALL", "4"))
 MAX_VISUAL_PAGES_PER_CALL_VISION = int(os.getenv("MAX_VISUAL_PAGES_PER_CALL_VISION", "1"))
@@ -1207,13 +1209,18 @@ def _has_explicit_money_context(text: str) -> bool:
     compact = normalize_whitespace(text)
     if not compact:
         return False
-    if re.search(r"\bgeb\.?\b|\bgeboren\b|\b\d{2}\.\d{2}\.\d{4}\b", compact, re.I):
-        return False
-    return bool(
+    has_numeric_money_pattern = bool(
         re.search(r"(?:\b[A-Z]{3}\b|[€$£])\s*\d", compact)
         or re.search(r"\d\s*(?:\b[A-Z]{3}\b|[€$£])", compact)
         or re.search(r"\d[.'’,\s]\d{3}(?:[.,]\d{2})?", compact)
     )
+    has_share_capital_context = bool(
+        re.search(r"\b(stammeinlage|hierauf geleistet|kapital|einlage|share capital|contribution|eur|usd|chf|gbp|pln|czk|huf)\b", compact, re.I)
+        or re.search(r"[€$£]", compact)
+    )
+    if re.search(r"\bgeb\.?\b|\bgeboren\b|\b\d{2}\.\d{2}\.\d{4}\b", compact, re.I) and not has_share_capital_context:
+        return False
+    return has_numeric_money_pattern and has_share_capital_context
 
 
 def recover_contributions_from_extracted_evidence(
@@ -1252,7 +1259,12 @@ def recover_contributions_from_extracted_evidence(
                 continue
             if not _has_explicit_money_context(snippet):
                 continue
-            parsed_amount = share_capital_parser.parse_money_amount(snippet)
+            # Shareholder rows often contain birth dates or row markers before
+            # the actual contribution amount. Prefer the terminal contribution
+            # value on the line so person metadata does not get misread as money.
+            parsed_amount = share_capital_parser.parse_contribution_line_amount(snippet)
+            if parsed_amount is None:
+                parsed_amount = share_capital_parser.parse_money_amount(snippet)
             if parsed_amount is None:
                 continue
             recovered[rel_key] = {
@@ -2975,6 +2987,13 @@ def resolve_shareholder_target_entity(
     point to.
     """
 
+    # When the document subject can already be identified from target-facing
+    # roles (registered office, managing director, etc.), prefer that company
+    # over whichever company noisy shareholder rows currently point to.
+    document_subject = resolve_target_entity(entities, relationships)
+    if document_subject is not None and document_subject.entity_type == "company":
+        return document_subject
+
     candidate_counts: dict[str, int] = {}
     for relationship in relationships:
         if relationship.relationship_type not in {"shareholder_of", "owns"}:
@@ -3057,9 +3076,13 @@ def apply_share_capital_relationship_updates(
         parsed_percent = explicit_percent or normalize_ownership_percent(evidence)
         if payload["relationship_type"] in {"owns", "shareholder_of"}:
             contribution = contribution_by_name.get(contribution_lookup_key(payload["from_entity_name"]))
-            if contribution and canonicalize_name(payload["to_entity_name"]) == canonicalize_name(company.name):
+            if contribution:
                 derived = contribution_percentages.get(contribution_lookup_key(payload["from_entity_name"]))
                 if derived is not None and parsed_percent is None:
+                    # Contribution-backed rows belong to the resolved subject
+                    # company even when the extraction model initially attached
+                    # them to an upstream shareholder in a multi-company graph.
+                    payload["to_entity_name"] = company.name
                     payload["ownership_percent"] = derived
                     payload["relationship_type"] = "owns"
                     payload["ownership_basis"] = "direct"
@@ -3124,7 +3147,7 @@ def repair_relationship_targets(
     target_entity = resolve_target_entity(entities, relationships)
     shareholder_target = resolve_shareholder_target_entity(entities, relationships)
     contribution_keys = {contribution_lookup_key(item.get("name")) for item in contributions}
-    target_like_entity = shareholder_target or target_entity
+    target_like_entity = target_entity or shareholder_target
     repaired: list[Relationship] = []
 
     for relationship in relationships:
@@ -3361,7 +3384,7 @@ def normalize_ownership_graph(
     """Normalize ownership edges into a unique, auditable, deterministic graph."""
 
     alias_index = build_entity_alias_index(entities)
-    target_entity = resolve_shareholder_target_entity(entities, relationships) or resolve_target_entity(entities, relationships)
+    target_entity = resolve_target_entity(entities, relationships) or resolve_shareholder_target_entity(entities, relationships)
     notes: list[str] = []
     non_ownership: list[Relationship] = []
     ownership_by_pair: dict[tuple[str, str], Relationship] = {}
@@ -3513,12 +3536,12 @@ def resolve_target_entity(entities: list[Entity], relationships: list[Relationsh
         # not an upstream shareholder that itself happens to have owners. Roles that
         # are inherently target-facing therefore get the strongest weight.
         "general_partner_of": 6,
-        "managing_director_of": 5,
-        "director_of": 5,
-        "registered_at": 5,
-        "owns": 4,
-        "shareholder_of": 4,
-        "controls": 4,
+        "managing_director_of": 6,
+        "director_of": 6,
+        "registered_at": 7,
+        "owns": 2,
+        "shareholder_of": 2,
+        "controls": 3,
         "foundation_board_member_of": 4,
         "founder_of_foundation": 4,
         "beneficiary_of_foundation": 4,
@@ -3530,11 +3553,24 @@ def resolve_target_entity(entities: list[Entity], relationships: list[Relationsh
         weight = relationship_weights.get(normalized.relationship_type)
         if weight is None:
             continue
-        target_key = canonicalize_name(normalized.to_entity_name)
-        target_entity = entity_by_name.get(target_key)
-        if target_entity is None:
-            continue
-        candidate_scores[target_key] += weight
+        candidate_keys: list[str] = []
+        if normalized.relationship_type == "registered_at":
+            candidate_keys.append(canonicalize_name(normalized.from_entity_name))
+        else:
+            candidate_keys.append(canonicalize_name(normalized.to_entity_name))
+        for candidate_key in candidate_keys:
+            if not candidate_key:
+                continue
+            target_entity = entity_by_name.get(candidate_key)
+            if target_entity is None:
+                continue
+            if (
+                normalized.relationship_type in {"owns", "shareholder_of"}
+                and normalize_relationship_endpoint_name(normalized.from_entity_name)
+                == normalize_relationship_endpoint_name(normalized.to_entity_name)
+            ):
+                continue
+            candidate_scores[candidate_key] += weight
 
     if candidate_scores:
         ranked_candidates = sorted(
