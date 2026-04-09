@@ -801,6 +801,67 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertAlmostEqual(ownership_by_name["Matthäus Offner, geb. 30.06.1997"], 33.3333, places=4)
         self.assertTrue(any("Stammkapital erkannt" in note for note in processed.ubo_analysis.notes))
 
+    def test_post_process_recovers_equal_contributions_from_generic_shareholder_note(self):
+        final_output = FinalUBOResult(
+            entities=[
+                sample_entity(entity_id="e0", entity_type="company", name="Find My Werkstatt GmbH", canonical_name="find my werkstatt gmbh"),
+                sample_entity(entity_id="e1", entity_type="company", name="W1 Omnichannel Marketing GmbH", canonical_name="w1 omnichannel marketing gmbh"),
+                sample_entity(entity_id="e2", entity_type="company", name="pubbles FilmgesmbH", canonical_name="pubbles filmgesmbh"),
+                sample_entity(entity_id="e3", entity_type="person", name="Matthäus Offner", canonical_name="matthäus offner"),
+            ],
+            relationships=[
+                sample_relationship(
+                    relationship_id="r1",
+                    from_entity_name="W1 Omnichannel Marketing GmbH",
+                    to_entity_name="Find My Werkstatt GmbH",
+                    relationship_type="shareholder_of",
+                    ownership_percent=None,
+                    evidence_text="GESELLSCHAFTER/IN\nA   W1 Omnichannel Marketing GmbH",
+                    source_file="Firmenbuchauszug FMW.pdf",
+                    page=1,
+                ),
+                sample_relationship(
+                    relationship_id="r2",
+                    from_entity_name="pubbles FilmgesmbH",
+                    to_entity_name="Find My Werkstatt GmbH",
+                    relationship_type="shareholder_of",
+                    ownership_percent=None,
+                    evidence_text="GESELLSCHAFTER/IN\nB\npubbles FilmgesmbH",
+                    source_file="Firmenbuchauszug FMW.pdf",
+                    page=1,
+                ),
+                sample_relationship(
+                    relationship_id="r3",
+                    from_entity_name="Matthäus Offner",
+                    to_entity_name="Find My Werkstatt GmbH",
+                    relationship_type="shareholder_of",
+                    ownership_percent=None,
+                    evidence_text="GESELLSCHAFTER/IN\nC\nMatthäus Offner, geb. 30.06.1997",
+                    source_file="Firmenbuchauszug FMW.pdf",
+                    page=1,
+                ),
+            ],
+            ubo_analysis=UBOAnalysis(ubo_list=[], chains=[], notes=[], unresolved_ambiguities=[]),
+        )
+        ambiguities = [
+            "The table lists 'STAMMEINLAGE' amounts (EUR 12.000 each) for shareholders but does not explicitly state ownership percentages; therefore no 'owns' relationships with ownership_percent were extracted.",
+        ]
+
+        processed = main.post_process_final_output(final_output, [], ambiguities)
+
+        ownership_by_name = {relationship.from_entity_name: relationship.ownership_percent for relationship in processed.relationships}
+        self.assertAlmostEqual(ownership_by_name["W1 Omnichannel Marketing GmbH"], 33.3333, places=4)
+        self.assertAlmostEqual(ownership_by_name["pubbles FilmgesmbH"], 33.3333, places=4)
+        self.assertAlmostEqual(ownership_by_name["Matthäus Offner"], 33.3333, places=4)
+        self.assertTrue(any("Stammkapital erkannt" in note for note in processed.ubo_analysis.notes))
+        ownership_targets = {
+            (relationship.from_entity_name, relationship.to_entity_name): relationship.ownership_percent
+            for relationship in processed.relationships
+            if relationship.relationship_type == "owns"
+        }
+        self.assertIn(("W1 Omnichannel Marketing GmbH", "Find My Werkstatt GmbH"), ownership_targets)
+        self.assertNotIn(("W1 Omnichannel Marketing GmbH", "W1 Omnichannel Marketing GmbH"), ownership_targets)
+
     def test_extract_shareholder_contributions_supports_name_then_amount_layout(self):
         segments = [
             main.DocumentSegment(

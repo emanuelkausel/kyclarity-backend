@@ -918,21 +918,51 @@ def recover_contributions_from_extracted_evidence(
         r"(?:each|je)\s*(?:for|fuer|für)\s*(?P<labels>[A-Z](?:\s*,\s*[A-Z])*(?:\s*(?:and|und)\s*[A-Z])?)",
         re.I,
     )
+    generic_each_pattern = re.compile(
+        r"(?P<amount>(?:EUR|USD|CHF|GBP|PLN|CZK|HUF|€|\$|£)?\s*[0-9][0-9\s.'’,]*(?:[.,]\d{2})?)\s*"
+        r"(?:each|je)\b",
+        re.I,
+    )
     for ambiguity in ambiguities:
         for snippet in split_parser_fallback_snippets(ambiguity):
             match = each_pattern.search(snippet)
-            if not match:
+            if match:
+                parsed_amount = share_capital_parser.parse_money_amount(match.group("amount"))
+                if parsed_amount is None:
+                    continue
+                label_tail_parts = re.split(r"\b(?:for|fuer|für)\b", snippet, maxsplit=1, flags=re.I)
+                label_tail = label_tail_parts[1] if len(label_tail_parts) > 1 else match.group("labels")
+                labels = [label.upper() for label in re.findall(r"\b([A-Z])\b", label_tail)]
+                for label in labels:
+                    relationship = marker_map.get(label)
+                    if not relationship:
+                        continue
+                    rel_key = canonicalize_name(relationship.from_entity_name)
+                    recovered.setdefault(
+                        rel_key,
+                        {
+                            "name": relationship.from_entity_name,
+                            "amount": share_capital_parser.decimal_to_float(parsed_amount.amount),
+                            "currency": parsed_amount.currency,
+                            "ownership_percent": normalize_ownership_percent(snippet),
+                            "evidence_text": snippet,
+                            "page": relationship.page,
+                            "source_file": relationship.source_file,
+                            "source_kind": "llm_evidence_fallback",
+                            "decision_trace": [f"matched_shareholder_marker:{label}"],
+                        },
+                    )
                 continue
-            parsed_amount = share_capital_parser.parse_money_amount(match.group("amount"))
+
+            generic_each_match = generic_each_pattern.search(snippet)
+            if not generic_each_match:
+                continue
+            if not re.search(r"\bshareholders?\b|\bgesellschafter", snippet, re.I):
+                continue
+            parsed_amount = share_capital_parser.parse_money_amount(generic_each_match.group("amount"))
             if parsed_amount is None:
                 continue
-            label_tail_parts = re.split(r"\b(?:for|fuer|für)\b", snippet, maxsplit=1, flags=re.I)
-            label_tail = label_tail_parts[1] if len(label_tail_parts) > 1 else match.group("labels")
-            labels = [label.upper() for label in re.findall(r"\b([A-Z])\b", label_tail)]
-            for label in labels:
-                relationship = marker_map.get(label)
-                if not relationship:
-                    continue
+            for relationship in shareholder_relationships:
                 rel_key = canonicalize_name(relationship.from_entity_name)
                 recovered.setdefault(
                     rel_key,
@@ -945,7 +975,7 @@ def recover_contributions_from_extracted_evidence(
                         "page": relationship.page,
                         "source_file": relationship.source_file,
                         "source_kind": "llm_evidence_fallback",
-                        "decision_trace": [f"matched_shareholder_marker:{label}"],
+                        "decision_trace": ["matched_generic_equal_contribution_note"],
                     },
                 )
 
@@ -2346,6 +2376,40 @@ def resolve_company_entity(entities: list[Entity]) -> Entity | None:
     return companies[0]
 
 
+def resolve_shareholder_target_entity(
+    entities: list[Entity],
+    relationships: list[Relationship],
+) -> Entity | None:
+    """Choose the most plausible target company for share-capital enrichment.
+
+    The generic entity resolver picks the "best" company overall, which works
+    for single-company register excerpts but fails on ownership diagrams where
+    multiple company entities are present. For ownership-percentage enrichment we
+    instead want the company that existing shareholder relationships already
+    point to.
+    """
+
+    candidate_counts: dict[str, int] = {}
+    for relationship in relationships:
+        if relationship.relationship_type not in {"shareholder_of", "owns"}:
+            continue
+        if normalize_ownership_percent(relationship.ownership_percent) is not None:
+            continue
+        key = canonicalize_name(relationship.to_entity_name)
+        if key:
+            candidate_counts[key] = candidate_counts.get(key, 0) + 1
+
+    if candidate_counts:
+        entity_by_name = {canonicalize_name(entity.name): entity for entity in entities if entity.entity_type == "company"}
+        ranked_targets = sorted(candidate_counts.items(), key=lambda item: item[1], reverse=True)
+        for target_name, _count in ranked_targets:
+            target_entity = entity_by_name.get(target_name)
+            if target_entity is not None:
+                return target_entity
+
+    return resolve_company_entity(entities)
+
+
 def compute_share_percentages(
     share_capital: float | None,
     contributions: list[dict[str, Any]],
@@ -2392,7 +2456,7 @@ def apply_share_capital_relationship_updates(
     if share_capital is None or share_capital <= 0:
         return relationships
 
-    company = resolve_company_entity(entities)
+    company = resolve_shareholder_target_entity(entities, relationships)
     if not company:
         return relationships
 
