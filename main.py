@@ -782,6 +782,175 @@ def extract_shareholder_contributions(segments: list[DocumentSegment]) -> list[d
     return [share_capital_parser.contribution_to_public_dict(entry) for entry in share_capital_parser.extract_shareholder_contributions_details(segments)]
 
 
+def split_parser_fallback_snippets(text: str) -> list[str]:
+    snippets = [normalize_whitespace(part) for part in re.split(r"[\n;]+", text or "") if normalize_whitespace(part)]
+    return snippets or ([normalize_whitespace(text)] if normalize_whitespace(text) else [])
+
+
+def build_parser_fallback_segments(
+    result: FinalUBOResult,
+    ambiguities: list[str],
+) -> list[DocumentSegment]:
+    """Build a synthetic text corpus from extracted evidence when source text is unavailable.
+
+    Vision-heavy PDFs may produce little or no machine-readable text, which
+    means the deterministic capital parser cannot see the original register
+    lines. In that case we reuse evidence strings and ambiguity notes already
+    produced from the document as a conservative parser fallback.
+    """
+
+    segments: list[DocumentSegment] = []
+    seen: set[tuple[str | None, int | None, str]] = set()
+    for entity in result.entities:
+        for snippet in split_parser_fallback_snippets(entity.evidence_text):
+            key = (entity.source_file, entity.page, snippet)
+            if key in seen:
+                continue
+            seen.add(key)
+            segments.append(DocumentSegment(source_file=entity.source_file, page=entity.page, text=snippet))
+    for relationship in result.relationships:
+        for snippet in split_parser_fallback_snippets(relationship.evidence_text):
+            key = (relationship.source_file, relationship.page, snippet)
+            if key in seen:
+                continue
+            seen.add(key)
+            segments.append(DocumentSegment(source_file=relationship.source_file, page=relationship.page, text=snippet))
+    for ambiguity in ambiguities:
+        for snippet in split_parser_fallback_snippets(ambiguity):
+            key = (None, None, snippet)
+            if key in seen:
+                continue
+            seen.add(key)
+            segments.append(DocumentSegment(source_file=None, page=None, text=snippet))
+    return segments
+
+
+def _matches_relationship_name(text: str, name: str) -> bool:
+    normalized_text = canonicalize_name(strip_person_birth_details(strip_person_titles(text)))
+    normalized_name = canonicalize_name(strip_person_birth_details(strip_person_titles(name)))
+    name_tokens = [token for token in normalized_name.split() if len(token) > 1]
+    return bool(name_tokens) and all(token in normalized_text for token in name_tokens)
+
+
+def _extract_shareholder_marker(relationship: Relationship) -> str | None:
+    evidence = relationship.evidence_text or ""
+    pattern = rf"(?:^|\n)\s*([A-Z])\s+{re.escape(relationship.from_entity_name)}\b"
+    match = re.search(pattern, evidence)
+    return match.group(1) if match else None
+
+
+def _has_explicit_money_context(text: str) -> bool:
+    compact = normalize_whitespace(text)
+    if not compact:
+        return False
+    if re.search(r"\bgeb\.?\b|\bgeboren\b|\b\d{2}\.\d{2}\.\d{4}\b", compact, re.I):
+        return False
+    return bool(
+        re.search(r"(?:\b[A-Z]{3}\b|[€$£])\s*\d", compact)
+        or re.search(r"\d\s*(?:\b[A-Z]{3}\b|[€$£])", compact)
+        or re.search(r"\d[.'’,\s]\d{3}(?:[.,]\d{2})?", compact)
+    )
+
+
+def recover_contributions_from_extracted_evidence(
+    result: FinalUBOResult,
+    ambiguities: list[str],
+) -> list[dict[str, Any]]:
+    """Recover contribution amounts from model evidence when raw parser input is missing.
+
+    This is a last-mile deterministic fallback for vision/hybrid documents. It
+    never invents contributions: it only uses money values explicitly present in
+    extracted evidence or ambiguity notes and only for already extracted
+    shareholder relationships.
+    """
+
+    shareholder_relationships = [
+        relationship
+        for relationship in result.relationships
+        if relationship.relationship_type in {"shareholder_of", "owns"}
+    ]
+    if not shareholder_relationships:
+        return []
+
+    snippets: list[tuple[str, str | None, int | None]] = []
+    for relationship in shareholder_relationships:
+        for snippet in split_parser_fallback_snippets(relationship.evidence_text):
+            snippets.append((snippet, relationship.source_file, relationship.page))
+    for ambiguity in ambiguities:
+        for snippet in split_parser_fallback_snippets(ambiguity):
+            snippets.append((snippet, None, None))
+
+    recovered: dict[str, dict[str, Any]] = {}
+    for relationship in shareholder_relationships:
+        rel_key = canonicalize_name(relationship.from_entity_name)
+        for snippet, source_file, page in snippets:
+            if not _matches_relationship_name(snippet, relationship.from_entity_name):
+                continue
+            if not _has_explicit_money_context(snippet):
+                continue
+            parsed_amount = share_capital_parser.parse_money_amount(snippet)
+            if parsed_amount is None:
+                continue
+            recovered[rel_key] = {
+                "name": relationship.from_entity_name,
+                "amount": share_capital_parser.decimal_to_float(parsed_amount.amount),
+                "currency": parsed_amount.currency,
+                "ownership_percent": normalize_ownership_percent(snippet),
+                "evidence_text": snippet,
+                "page": relationship.page if relationship.page is not None else page,
+                "source_file": relationship.source_file or source_file,
+                "source_kind": "llm_evidence_fallback",
+                "decision_trace": ["matched_relationship_name_to_evidence_amount"],
+            }
+            break
+
+    if len(recovered) == len(shareholder_relationships):
+        return list(recovered.values())
+
+    marker_map = {
+        marker: relationship
+        for relationship in shareholder_relationships
+        if (marker := _extract_shareholder_marker(relationship))
+    }
+    each_pattern = re.compile(
+        r"(?P<amount>(?:EUR|USD|CHF|GBP|PLN|CZK|HUF|€|\$|£)?\s*[0-9][0-9\s.'’,]*(?:[.,]\d{2})?)\s*"
+        r"(?:each|je)\s*(?:for|fuer|für)\s*(?P<labels>[A-Z](?:\s*,\s*[A-Z])*(?:\s*(?:and|und)\s*[A-Z])?)",
+        re.I,
+    )
+    for ambiguity in ambiguities:
+        for snippet in split_parser_fallback_snippets(ambiguity):
+            match = each_pattern.search(snippet)
+            if not match:
+                continue
+            parsed_amount = share_capital_parser.parse_money_amount(match.group("amount"))
+            if parsed_amount is None:
+                continue
+            label_tail_parts = re.split(r"\b(?:for|fuer|für)\b", snippet, maxsplit=1, flags=re.I)
+            label_tail = label_tail_parts[1] if len(label_tail_parts) > 1 else match.group("labels")
+            labels = [label.upper() for label in re.findall(r"\b([A-Z])\b", label_tail)]
+            for label in labels:
+                relationship = marker_map.get(label)
+                if not relationship:
+                    continue
+                rel_key = canonicalize_name(relationship.from_entity_name)
+                recovered.setdefault(
+                    rel_key,
+                    {
+                        "name": relationship.from_entity_name,
+                        "amount": share_capital_parser.decimal_to_float(parsed_amount.amount),
+                        "currency": parsed_amount.currency,
+                        "ownership_percent": normalize_ownership_percent(snippet),
+                        "evidence_text": snippet,
+                        "page": relationship.page,
+                        "source_file": relationship.source_file,
+                        "source_kind": "llm_evidence_fallback",
+                        "decision_trace": [f"matched_shareholder_marker:{label}"],
+                    },
+                )
+
+    return list(recovered.values())
+
+
 def normalize_person_entity(entity: Entity) -> Entity:
     if entity.entity_type != "person":
         return entity
@@ -2596,6 +2765,45 @@ def post_process_final_output(
     normalized_entities = [normalize_person_entity(normalize_entity(entity)) for entity in result.entities]
     capital_result = share_capital_parser.extract_share_capital_details(segments)
     contribution_entries = share_capital_parser.extract_shareholder_contributions_details(segments)
+    if capital_result.amount is None or not contribution_entries:
+        fallback_segments = build_parser_fallback_segments(result, ambiguities)
+        if fallback_segments:
+            if capital_result.amount is None:
+                fallback_capital = share_capital_parser.extract_share_capital_details(fallback_segments)
+                if fallback_capital.amount is not None:
+                    capital_result = fallback_capital
+                    log_event(
+                        logging.INFO,
+                        f"Capital recovered from extracted evidence fallback: {fallback_capital.evidence_text}",
+                        step="share_capital_parse",
+                        status="fallback",
+                    )
+            if not contribution_entries:
+                contribution_entries = share_capital_parser.extract_shareholder_contributions_details(fallback_segments)
+                if contribution_entries:
+                    log_event(
+                        logging.INFO,
+                        (
+                            f"Recovered {len(contribution_entries)} shareholder contribution candidates "
+                            "from extracted evidence fallback"
+                        ),
+                        step="shareholder_parse",
+                        status="fallback",
+                    )
+    if not contribution_entries:
+        contribution_entries = share_capital_parser.coerce_contribution_entries(
+            recover_contributions_from_extracted_evidence(result, ambiguities)
+        )
+        if contribution_entries:
+            log_event(
+                logging.INFO,
+                (
+                    f"Recovered {len(contribution_entries)} shareholder contribution candidates "
+                    "from LLM evidence fallback"
+                ),
+                step="shareholder_parse",
+                status="fallback",
+            )
     share_percentage_decisions = share_capital_parser.compute_share_percentage_decisions(capital_result.amount, contribution_entries)
     share_capital = share_capital_parser.decimal_to_float(capital_result.amount)
     capital_evidence = capital_result.evidence_text

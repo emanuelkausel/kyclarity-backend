@@ -687,6 +687,69 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertEqual(processed.ubo_analysis.ubo_list[0].total_effective_ownership_percent, 75.0)
         self.assertEqual(processed.ubo_analysis.chains[0].effective_ownership_percent, 75.0)
 
+    def test_post_process_recovers_percentages_from_llm_evidence_when_source_segments_are_empty(self):
+        final_output = FinalUBOResult(
+            entities=[
+                sample_entity(entity_id="c1", name="Find My Werkstatt GmbH", canonical_name="find my werkstatt gmbh", registration_number="FN 619122 z"),
+                sample_entity(entity_id="c2", name="W1 Omnichannel Marketing GmbH", canonical_name="w1 omnichannel marketing gmbh", registration_number="FN 291728 m"),
+                sample_entity(entity_id="c3", name="pubbles FilmgesmbH", canonical_name="pubbles filmgesmbh", registration_number="FN 293171 i"),
+                sample_entity(
+                    entity_id="p1",
+                    entity_type="person",
+                    name="Matthäus Offner, geb. 30.06.1997",
+                    canonical_name="matthäus offner",
+                    jurisdiction=None,
+                    source_file="Firmenbuchauszug FMW.pdf",
+                    evidence_text="C Matthäus Offner, geb. 30.06.1997",
+                ),
+            ],
+            relationships=[
+                sample_relationship(
+                    relationship_id="r1",
+                    from_entity_name="W1 Omnichannel Marketing GmbH",
+                    to_entity_name="Find My Werkstatt GmbH",
+                    relationship_type="shareholder_of",
+                    ownership_percent=None,
+                    evidence_text="GESELLSCHAFTER/IN\nA  W1 Omnichannel Marketing GmbH",
+                    source_file="Firmenbuchauszug FMW.pdf",
+                    page=1,
+                ),
+                sample_relationship(
+                    relationship_id="r2",
+                    from_entity_name="pubbles FilmgesmbH",
+                    to_entity_name="Find My Werkstatt GmbH",
+                    relationship_type="shareholder_of",
+                    ownership_percent=None,
+                    evidence_text="GESELLSCHAFTER/IN\nB  pubbles FilmgesmbH",
+                    source_file="Firmenbuchauszug FMW.pdf",
+                    page=1,
+                ),
+                sample_relationship(
+                    relationship_id="r3",
+                    from_entity_name="Matthäus Offner, geb. 30.06.1997",
+                    to_entity_name="Find My Werkstatt GmbH",
+                    relationship_type="shareholder_of",
+                    ownership_percent=None,
+                    evidence_text="GESELLSCHAFTER/IN\nC  Matthäus Offner, geb. 30.06.1997",
+                    source_file="Firmenbuchauszug FMW.pdf",
+                    page=1,
+                ),
+            ],
+            ubo_analysis=UBOAnalysis(ubo_list=[], chains=[], notes=[], unresolved_ambiguities=[]),
+        )
+        ambiguities = [
+            "Stammkapital EUR 36.000,00.",
+            "The shareholders' capital contributions (STAMMEINLAGE) are shown as EUR 12.000 each for A, B, and C.",
+        ]
+
+        processed = main.post_process_final_output(final_output, [], ambiguities)
+
+        ownership_by_name = {relationship.from_entity_name: relationship.ownership_percent for relationship in processed.relationships}
+        self.assertAlmostEqual(ownership_by_name["W1 Omnichannel Marketing GmbH"], 33.3333, places=4)
+        self.assertAlmostEqual(ownership_by_name["pubbles FilmgesmbH"], 33.3333, places=4)
+        self.assertAlmostEqual(ownership_by_name["Matthäus Offner, geb. 30.06.1997"], 33.3333, places=4)
+        self.assertTrue(any("Stammkapital erkannt" in note for note in processed.ubo_analysis.notes))
+
     def test_extract_shareholder_contributions_supports_name_then_amount_layout(self):
         segments = [
             main.DocumentSegment(

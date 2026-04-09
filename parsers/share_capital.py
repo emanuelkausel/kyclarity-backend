@@ -295,6 +295,11 @@ def extract_money_amount_candidates(value: str | None) -> list[ParsedMoneyAmount
     text = normalize_whitespace(value or "")
     if not text:
         return []
+    # Register excerpts often end amount-bearing sentences with a trailing
+    # period, e.g. "Stammkapital EUR 36.000,00.". Strip only terminal
+    # punctuation that cannot be part of the numeric value so the parser still
+    # matches the underlying money amount.
+    text = re.sub(r"(?<=\d)[\.,;:](?=\s|$)", "", text)
 
     amount_pattern = r"([0-9][0-9\s.'’,]*(?:[.,]\d{2})?)"
     candidates: list[ParsedMoneyAmount] = []
