@@ -152,10 +152,12 @@ def strip_person_birth_details(name: str) -> str:
 def normalize_shareholder_name_candidate(text: str) -> str:
     cleaned = re.sub(r"^[A-Z]\s+", "", text or "")
     cleaned = re.sub(r"\(.*?\)", "", cleaned)
+    cleaned = re.sub(r"\.{2,}\s*(?:[A-Z]{3}|[€$£])?\s*[0-9][0-9\s.'’,]*(?:[.,]\d{2})?\s*$", "", cleaned)
     cleaned = GENERIC_CURRENCY_PATTERN.sub("", cleaned)
+    cleaned = re.sub(r"\s+[0-9][0-9\s.'’,]*(?:[.,]\d{2})?\s*$", "", cleaned)
     cleaned = strip_person_titles(cleaned)
     cleaned = strip_person_birth_details(cleaned)
-    return normalize_whitespace(cleaned.strip(" ,-:;|"))
+    return normalize_whitespace(cleaned.strip(" .,-:;|"))
 
 
 def is_administrative_line(text: str | None) -> bool:
@@ -384,6 +386,32 @@ def parse_money_amount(value: str | None) -> ParsedMoneyAmount | None:
     return select_best_money_amount(value)
 
 
+def parse_contribution_line_amount(value: str | None) -> ParsedMoneyAmount | None:
+    """Prefer the terminal money amount on a contribution row.
+
+    Register lines often contain person metadata such as dates of birth before
+    the actual contribution amount. For shareholder rows we therefore prefer a
+    currency-bound amount at the end of the line instead of the globally best
+    numeric candidate.
+    """
+
+    text = normalize_whitespace(value or "")
+    if not text:
+        return None
+    terminal_patterns = (
+        r"((?:[A-Z]{3}|[€$£])\s*[0-9][0-9\s.'’,]*(?:[.,]\d{2})?)\s*$",
+        r"([0-9][0-9\s.'’,]*(?:[.,]\d{2})?\s*(?:[A-Z]{3}|[€$£]))\s*$",
+    )
+    for pattern in terminal_patterns:
+        match = re.search(pattern, text, re.I)
+        if not match:
+            continue
+        parsed = select_best_money_amount(match.group(1))
+        if parsed is not None:
+            return parsed
+    return None
+
+
 def extract_share_capital_details(segments: Sequence[SegmentLike]) -> ShareCapitalExtraction:
     """Extract total share capital from document segments with conservative fallbacks."""
 
@@ -437,15 +465,32 @@ def extract_shareholder_contributions_details(segments: Sequence[SegmentLike]) -
                 continue
             if not header_seen:
                 continue
+            parsed_amount = parse_contribution_line_amount(line)
+            normalized_name = normalize_shareholder_name_candidate(line)
+            if parsed_amount is not None and is_valid_shareholder_candidate(normalized_name, line):
+                contributions.append(
+                    RawShareholderEntry(
+                        name=normalized_name,
+                        amount=parsed_amount.amount,
+                        currency=parsed_amount.currency,
+                        ownership_percent=extract_inline_percentage(line),
+                        evidence_text=line,
+                        page=segment.page,
+                        source_file=segment.source_file,
+                        source_kind="document_explicit",
+                        decision_trace=("inline_name_and_amount", *parsed_amount.decision_trace),
+                    )
+                )
+                current_holder = None
+                continue
             if looks_like_shareholder_name_line(line):
                 current_holder = {
-                    "name": normalize_shareholder_name_candidate(line),
+                    "name": normalized_name,
                     "evidence_text": line,
                     "page": segment.page,
                     "source_file": segment.source_file,
                 }
                 continue
-            parsed_amount = select_best_money_amount(line)
             if parsed_amount is None:
                 continue
             cleaned = re.sub(r"([A-Z]{3}|[€$£])?\s*[0-9][0-9\s.'’,]*(?:[.,]\d{2})?\s*([A-Z]{3}|[€$£])?", "", line, flags=re.I)

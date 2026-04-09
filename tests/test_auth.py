@@ -750,6 +750,57 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertAlmostEqual(ownership_by_name["Matthäus Offner, geb. 30.06.1997"], 33.3333, places=4)
         self.assertTrue(any("Stammkapital erkannt" in note for note in processed.ubo_analysis.notes))
 
+    def test_post_process_derives_capital_from_multiple_contribution_rows_when_capital_line_missing(self):
+        final_output = FinalUBOResult(
+            entities=[
+                sample_entity(entity_id="e0", entity_type="company", name="Find My Werkstatt GmbH", canonical_name="find my werkstatt gmbh"),
+                sample_entity(entity_id="e1", entity_type="company", name="W1 Omnichannel Marketing GmbH", canonical_name="w1 omnichannel marketing gmbh"),
+                sample_entity(entity_id="e2", entity_type="company", name="pubbles FilmgesmbH", canonical_name="pubbles filmgesmbh"),
+                sample_entity(entity_id="e3", entity_type="person", name="Matthäus Offner, geb. 30.06.1997", canonical_name="matthäus offner"),
+            ],
+            relationships=[
+                sample_relationship(
+                    relationship_id="r1",
+                    from_entity_name="W1 Omnichannel Marketing GmbH",
+                    to_entity_name="Find My Werkstatt GmbH",
+                    relationship_type="shareholder_of",
+                    ownership_percent=None,
+                    evidence_text="GESELLSCHAFTER/IN        STAMMEINLAGE\nA  W1 Omnichannel Marketing GmbH .......... EUR 12.000",
+                    source_file="Firmenbuchauszug FMW.pdf",
+                    page=1,
+                ),
+                sample_relationship(
+                    relationship_id="r2",
+                    from_entity_name="pubbles FilmgesmbH",
+                    to_entity_name="Find My Werkstatt GmbH",
+                    relationship_type="shareholder_of",
+                    ownership_percent=None,
+                    evidence_text="GESELLSCHAFTER/IN        STAMMEINLAGE\nB  pubbles FilmgesmbH .......... EUR 12.000",
+                    source_file="Firmenbuchauszug FMW.pdf",
+                    page=1,
+                ),
+                sample_relationship(
+                    relationship_id="r3",
+                    from_entity_name="Matthäus Offner, geb. 30.06.1997",
+                    to_entity_name="Find My Werkstatt GmbH",
+                    relationship_type="shareholder_of",
+                    ownership_percent=None,
+                    evidence_text="GESELLSCHAFTER/IN        STAMMEINLAGE\nC  Matthäus Offner, geb. 30.06.1997 .......... EUR 12.000",
+                    source_file="Firmenbuchauszug FMW.pdf",
+                    page=1,
+                ),
+            ],
+            ubo_analysis=UBOAnalysis(ubo_list=[], chains=[], notes=[], unresolved_ambiguities=[]),
+        )
+
+        processed = main.post_process_final_output(final_output, [], [])
+
+        ownership_by_name = {relationship.from_entity_name: relationship.ownership_percent for relationship in processed.relationships}
+        self.assertAlmostEqual(ownership_by_name["W1 Omnichannel Marketing GmbH"], 33.3333, places=4)
+        self.assertAlmostEqual(ownership_by_name["pubbles FilmgesmbH"], 33.3333, places=4)
+        self.assertAlmostEqual(ownership_by_name["Matthäus Offner, geb. 30.06.1997"], 33.3333, places=4)
+        self.assertTrue(any("Stammkapital erkannt" in note for note in processed.ubo_analysis.notes))
+
     def test_extract_shareholder_contributions_supports_name_then_amount_layout(self):
         segments = [
             main.DocumentSegment(
@@ -774,6 +825,19 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertEqual(len(contributions), 2)
         self.assertEqual(contributions[0]["amount"], 21000.0)
         self.assertEqual(contributions[1]["amount"], 14000.0)
+
+    def test_extract_shareholder_contributions_supports_person_with_dob_and_amount_same_line(self):
+        segments = [
+            main.DocumentSegment(
+                source_file="fb.txt",
+                page=1,
+                text="GESELLSCHAFTER/IN STAMMEINLAGE\nC Matthäus Offner, geb. 30.06.1997 .......... EUR 12.000",
+            )
+        ]
+        contributions = main.extract_shareholder_contributions(segments)
+        self.assertEqual(len(contributions), 1)
+        self.assertEqual(contributions[0]["name"], "Matthäus Offner")
+        self.assertEqual(contributions[0]["amount"], 12000.0)
 
     def test_extract_shareholder_contributions_ignores_leading_line_number_as_amount(self):
         segments = [

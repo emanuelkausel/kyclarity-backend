@@ -2350,7 +2350,34 @@ def compute_share_percentages(
     contributions: list[dict[str, Any]],
 ) -> dict[str, float]:
     decisions = share_capital_parser.compute_share_percentage_decisions(share_capital, contributions)
-    return {name: share_capital_parser.decimal_to_float(decision.percent) for name, decision in decisions.items()}
+    percentages: dict[str, float] = {}
+    for contribution in contributions:
+        key = contribution_lookup_key(contribution.get("name"))
+        raw_key = canonicalize_name(contribution.get("name") or "")
+        decision = decisions.get(raw_key)
+        if key and decision is not None:
+            percentages[key] = share_capital_parser.decimal_to_float(decision.percent)
+    return percentages
+
+
+def derive_share_capital_from_contributions(
+    contributions: list[dict[str, Any]],
+) -> tuple[float | None, str | None]:
+    """Derive capital from explicit shareholder contributions when no capital line was found."""
+
+    normalized_entries = share_capital_parser.coerce_contribution_entries(contributions)
+    # Only do this when we have multiple explicit contribution rows. A single
+    # contribution line is not enough to prove we have the full cap table.
+    if len(normalized_entries) < 2:
+        return None, None
+    total = sum((entry.amount for entry in normalized_entries), share_capital_parser.coerce_share_capital_decimal(0))
+    if total is None or total <= 0:
+        return None, None
+    return share_capital_parser.decimal_to_float(total), "Summe der expliziten Gesellschaftereinlagen"
+
+
+def contribution_lookup_key(name: str | None) -> str:
+    return canonicalize_name(strip_person_birth_details(strip_person_titles(name or "")))
 
 
 def apply_share_capital_relationship_updates(
@@ -2368,7 +2395,7 @@ def apply_share_capital_relationship_updates(
     if not company:
         return relationships
 
-    contribution_by_name = {canonicalize_name(item["name"]): item for item in contributions}
+    contribution_by_name = {contribution_lookup_key(item["name"]): item for item in contributions}
     contribution_percentages = compute_share_percentages(share_capital, contributions)
     updated: list[Relationship] = []
     seen_keys: set[tuple[str, str]] = set()
@@ -2378,9 +2405,9 @@ def apply_share_capital_relationship_updates(
         explicit_percent = normalize_ownership_percent(payload.get("ownership_percent"))
         parsed_percent = explicit_percent or normalize_ownership_percent(evidence)
         if payload["relationship_type"] in {"owns", "shareholder_of"}:
-            contribution = contribution_by_name.get(canonicalize_name(payload["from_entity_name"]))
+            contribution = contribution_by_name.get(contribution_lookup_key(payload["from_entity_name"]))
             if contribution and canonicalize_name(payload["to_entity_name"]) == canonicalize_name(company.name):
-                derived = contribution_percentages.get(canonicalize_name(payload["from_entity_name"]))
+                derived = contribution_percentages.get(contribution_lookup_key(payload["from_entity_name"]))
                 if derived is not None and parsed_percent is None:
                     payload["ownership_percent"] = derived
                     payload["relationship_type"] = "owns"
@@ -2808,6 +2835,18 @@ def post_process_final_output(
     share_capital = share_capital_parser.decimal_to_float(capital_result.amount)
     capital_evidence = capital_result.evidence_text
     contributions = [share_capital_parser.contribution_to_public_dict(entry) for entry in contribution_entries]
+    if share_capital is None and contributions:
+        derived_capital, derived_evidence = derive_share_capital_from_contributions(contributions)
+        if derived_capital is not None:
+            share_capital = derived_capital
+            capital_evidence = derived_evidence
+            share_percentage_decisions = share_capital_parser.compute_share_percentage_decisions(share_capital, contribution_entries)
+            log_event(
+                logging.INFO,
+                f"Capital derived from explicit shareholder contribution sum: {derived_evidence}",
+                step="share_capital_parse",
+                status="fallback",
+            )
     if capital_result.amount is not None:
         capital_msg = "Capital recognized via sum-line fallback" if capital_result.source_kind == "fallback_sum_line" else "Capital recognized via labeled document line"
         log_event(logging.INFO, f"{capital_msg}: {capital_result.evidence_text}", step="share_capital_parse", status="ok")
