@@ -988,6 +988,25 @@ def extract_ownership_row_hints(text: str) -> list[str]:
     return hints
 
 
+def has_register_ownership_markers(text: str | None) -> bool:
+    compact = normalize_whitespace(text or "")
+    if not compact:
+        return False
+    patterns = (
+        r"\bgesellschafter\b",
+        r"\bstammeinlage\b",
+        r"\bstammkapital\b",
+        r"\banteil(?:e|s)?\b",
+        r"\bbeteiligung(?:en)?\b",
+        r"\bshareholder(?:s)?\b",
+        r"\bcapital contribution\b",
+        r"\bowned by\b",
+        r"\bholding(?:s)?\b",
+        r"\bFN\s*\d+\b",
+    )
+    return any(re.search(pattern, compact, re.I) for pattern in patterns)
+
+
 def normalize_ownership_percent(value: Any) -> float | None:
     if value is None or value == "":
         return None
@@ -1735,9 +1754,18 @@ def route_uploaded_file(raw: bytes, filename: str, content_type: str) -> FileIng
         inspection = inspect_pdf_character(raw, filename)
         relevant_segments = filter_relevant_segments(inspection.text_segments) if inspection.text_segments else []
         pipeline_visual_limit = MAX_VISUAL_PAGES_VISION if inspection.pipeline == "vision" else MAX_VISUAL_PAGES_HYBRID
-        # Prefer the lowest-text pages for rendering because those are the pages
-        # most likely to hold OCR-poor tables or scanned register excerpts.
-        visual_candidates = inspection.low_text_pages or list(range(1, inspection.page_count + 1))
+        # Blend two signals for rendering priority:
+        # 1. pages with little text, which are likely scanned tables
+        # 2. pages whose extracted text already looks ownership-heavy, because
+        #    hybrid OCR often recovers fragments of the most important cap-table page.
+        ownership_pages = [
+            segment.page
+            for segment in relevant_segments
+            if segment.page is not None and has_register_ownership_markers(segment.text)
+        ]
+        visual_candidates = list(dict.fromkeys(ownership_pages + inspection.low_text_pages))
+        if not visual_candidates:
+            visual_candidates = list(range(1, inspection.page_count + 1))
         if len(visual_candidates) > pipeline_visual_limit:
             log_event(
                 logging.INFO,
@@ -1866,6 +1894,10 @@ def score_segment_relevance(segment: DocumentSegment) -> int:
         score += 2
     if extract_ownership_row_hints(segment.text):
         score += 4
+    if has_register_ownership_markers(segment.text):
+        score += 4
+    if re.search(r"\b(?:eur|usd|chf|gbp|€)\b", text) and re.search(r"\d[.\s,'’]\d{3}", text):
+        score += 2
     if re.search(r"\b[A-Z][a-z]+ [A-Z][a-z]+\b", segment.text):
         score += 1
     if len(text) < 80:
@@ -1957,14 +1989,28 @@ def choose_processing_strategy(segments: list[DocumentSegment]) -> tuple[str, Pr
     """Choose single-call versus chunked processing without involving another model."""
 
     metrics = collect_processing_strategy_metrics(segments)
+    has_high_value_ownership = any(
+        extract_ownership_row_hints(segment.text) or has_register_ownership_markers(segment.text)
+        for segment in segments
+    )
+    table_heavy = has_table_or_list_heaviness(segments)
     chunked_reasons = [
         metrics.relevant_char_count > SINGLE_CALL_MAX_RELEVANT_CHARS,
         metrics.page_count > SINGLE_CALL_MAX_PAGES,
         metrics.segment_count > SINGLE_CALL_MAX_SEGMENTS,
         metrics.ocr_noise_score >= OCR_NOISE_THRESHOLD,
         metrics.complexity_score >= COMPLEXITY_THRESHOLD,
-        has_table_or_list_heaviness(segments),
+        table_heavy,
     ]
+    # Short register excerpts with ownership-heavy blocks are usually more
+    # accurate as one coherent prompt than split across chunks.
+    if (
+        has_high_value_ownership
+        and metrics.relevant_char_count <= min(SINGLE_CALL_MAX_RELEVANT_CHARS, 5500)
+        and metrics.page_count <= 3
+        and metrics.ocr_noise_score < OCR_NOISE_THRESHOLD
+    ):
+        chunked_reasons[-1] = False
     strategy = "chunked" if any(chunked_reasons) else "single_call"
     log_event(
         logging.INFO,
@@ -3060,6 +3106,380 @@ def apply_share_capital_relationship_updates(
     return updated
 
 
+def repair_relationship_targets(
+    entities: list[Entity],
+    relationships: list[Relationship],
+    *,
+    share_capital: float | None,
+    contributions: list[dict[str, Any]],
+) -> list[Relationship]:
+    """Repair obviously wrong relationship endpoints without inventing new facts.
+
+    This pass only rewrites edges when the current endpoint type is implausible
+    (for example `owns -> address`) or when contribution evidence strongly
+    points to the document subject company.
+    """
+
+    alias_index = build_entity_alias_index(entities)
+    target_entity = resolve_target_entity(entities, relationships)
+    shareholder_target = resolve_shareholder_target_entity(entities, relationships)
+    contribution_keys = {contribution_lookup_key(item.get("name")) for item in contributions}
+    target_like_entity = shareholder_target or target_entity
+    repaired: list[Relationship] = []
+
+    for relationship in relationships:
+        normalized = normalize_relationship(relationship)
+        payload = normalized.model_dump()
+        source_types, target_types = relationship_endpoint_type_preferences(normalized.relationship_type)
+        from_entity = resolve_entity_reference(normalized.from_entity_name, alias_index=alias_index, preferred_types=source_types)
+        to_entity = resolve_entity_reference(normalized.to_entity_name, alias_index=alias_index, preferred_types=target_types)
+
+        if (
+            normalized.relationship_type in {"owns", "shareholder_of", "managing_director_of", "general_partner_of", "controls"}
+            and to_entity is not None
+            and to_entity.entity_type not in {"company", "foundation", "trust"}
+            and target_like_entity is not None
+        ):
+            payload["to_entity_name"] = target_like_entity.name
+
+        if normalized.relationship_type == "registered_at":
+            if to_entity is None or to_entity.entity_type != "address":
+                source_entity = from_entity or resolve_entity_reference(
+                    normalized.from_entity_name,
+                    alias_index=alias_index,
+                    preferred_types=("company", "person", "foundation", "trust"),
+                )
+                if source_entity and source_entity.address:
+                    address_entity = resolve_entity_reference(
+                        source_entity.address,
+                        alias_index=alias_index,
+                        preferred_types=("address",),
+                    )
+                    if address_entity is not None:
+                        payload["to_entity_name"] = address_entity.name
+
+        if (
+            normalized.relationship_type in {"owns", "shareholder_of"}
+            and target_like_entity is not None
+            and contribution_lookup_key(normalized.from_entity_name) in contribution_keys
+            and contribution_lookup_key(normalized.to_entity_name) != contribution_lookup_key(target_like_entity.name)
+            and share_capital is not None
+        ):
+            payload["to_entity_name"] = target_like_entity.name
+
+        percent = normalize_ownership_percent(payload.get("ownership_percent"))
+        payload["ownership_percent"] = percent
+        candidate = Relationship.model_validate(payload)
+        if candidate.relationship_type in {"owns", "shareholder_of", "controls"}:
+            if normalize_relationship_endpoint_name(candidate.from_entity_name) == normalize_relationship_endpoint_name(candidate.to_entity_name):
+                continue
+        repaired.append(candidate)
+
+    return deduplicate_relationships(repaired)
+
+
+def build_ownership_consistency_notes(
+    entities: list[Entity],
+    relationships: list[Relationship],
+    *,
+    share_capital: float | None,
+    contributions: list[dict[str, Any]],
+) -> list[str]:
+    """Emit deterministic audit notes for materially inconsistent ownership totals."""
+
+    target_entity = resolve_target_entity(entities, relationships)
+    if target_entity is None:
+        return []
+
+    incoming = [
+        relationship
+        for relationship in relationships
+        if relationship.relationship_type == "owns"
+        and normalize_relationship_endpoint_name(relationship.to_entity_name) == normalize_relationship_endpoint_name(target_entity.name)
+        and relationship.ownership_percent is not None
+    ]
+    if not incoming:
+        return []
+
+    total_percent = round(sum(relationship.ownership_percent or 0 for relationship in incoming), 4)
+    notes: list[str] = []
+    if total_percent > 100.5:
+        notes.append(f"Ownership percentages on target exceed 100% ({total_percent}).")
+    elif total_percent < 99.5 and share_capital is not None and len(contributions) >= 2:
+        notes.append(f"Ownership percentages on target do not sum to ~100% ({total_percent}).")
+    return notes
+
+
+def has_explicit_percent_evidence(relationship: Relationship) -> bool:
+    evidence = relationship.evidence_text or ""
+    return relationship.ownership_percent is not None and bool(
+        re.search(r"\d{1,3}(?:[.,]\d+)?\s*(?:%|percent|prozent)", evidence, re.I)
+    )
+
+
+def relationship_conflict_penalty(notes: list[str]) -> bool:
+    return any("conflict" in note.lower() or "exceed 100%" in note.lower() for note in notes)
+
+
+def reweight_relationship_confidence(
+    relationship: Relationship,
+    *,
+    explicit_percent: bool = False,
+    derived_percent: bool = False,
+    repaired: bool = False,
+    conflicting: bool = False,
+) -> Relationship:
+    """Reweight confidence after deterministic ownership normalization.
+
+    Explicit, internally consistent percentages should surface as the strongest
+    facts. Derived or repaired edges remain useful, but should not outrank
+    document-backed evidence.
+    """
+
+    payload = relationship.model_dump()
+    if relationship.relationship_type != "owns":
+        return relationship
+    if conflicting:
+        payload["confidence"] = "low"
+    elif explicit_percent and not repaired:
+        payload["confidence"] = "high"
+    elif derived_percent:
+        payload["confidence"] = "medium"
+    elif repaired:
+        payload["confidence"] = "low"
+    return Relationship.model_validate(payload)
+
+
+def merge_ownership_relationship_pair(
+    current: Relationship,
+    candidate: Relationship,
+) -> Relationship:
+    """Choose one canonical ownership edge per owner/target pair."""
+
+    current_explicit = has_explicit_percent_evidence(current)
+    candidate_explicit = has_explicit_percent_evidence(candidate)
+    if candidate_explicit != current_explicit:
+        chosen, fallback = (candidate, current) if candidate_explicit else (current, candidate)
+    elif (candidate.ownership_percent is not None) != (current.ownership_percent is not None):
+        chosen, fallback = (candidate, current) if candidate.ownership_percent is not None else (current, candidate)
+    elif confidence_rank(candidate.confidence) != confidence_rank(current.confidence):
+        chosen, fallback = (
+            (candidate, current)
+            if confidence_rank(candidate.confidence) > confidence_rank(current.confidence)
+            else (current, candidate)
+        )
+    else:
+        chosen, fallback = (candidate, current) if len(candidate.evidence_text or "") >= len(current.evidence_text or "") else (current, candidate)
+
+    payload = chosen.model_dump()
+    fallback_percent = normalize_ownership_percent(fallback.ownership_percent)
+    chosen_percent = normalize_ownership_percent(payload.get("ownership_percent"))
+    if chosen_percent is None and fallback_percent is not None:
+        payload["ownership_percent"] = fallback_percent
+    payload["source_file"] = choose_preferred_value(payload.get("source_file"), fallback.source_file)
+    payload["page"] = choose_preferred_value(payload.get("page"), fallback.page)
+    payload["evidence_text"] = choose_preferred_value(payload.get("evidence_text"), fallback.evidence_text)
+    payload["ownership_basis"] = (
+        "direct"
+        if payload.get("ownership_basis") == "direct" or fallback.ownership_basis == "direct"
+        else choose_preferred_value(payload.get("ownership_basis"), fallback.ownership_basis)
+    )
+    return Relationship.model_validate(payload)
+
+
+def validate_indirect_ownership_consistency(
+    entities: list[Entity],
+    relationships: list[Relationship],
+) -> list[str]:
+    """Add audit notes when direct edges materially disagree with indirect chains."""
+
+    entity_by_name = {canonicalize_name(entity.name): entity for entity in entities}
+    outgoing: dict[str, list[Relationship]] = defaultdict(list)
+    for relationship in relationships:
+        if relationship.relationship_type != "owns" or relationship.ownership_percent is None:
+            continue
+        source_key = canonicalize_name(relationship.from_entity_name)
+        outgoing[source_key].append(relationship)
+
+    notes: set[str] = set()
+
+    def walk(
+        current_key: str,
+        target_key: str,
+        percent: float,
+        path: list[str],
+        visited: set[str],
+    ) -> None:
+        if current_key in visited:
+            return
+        visited = visited | {current_key}
+        for relationship in outgoing.get(current_key, []):
+            next_key = canonicalize_name(relationship.to_entity_name)
+            if relationship.ownership_percent is None:
+                continue
+            effective = round((percent * relationship.ownership_percent) / 100, 4)
+            next_path = [*path, relationship.to_entity_name]
+            if next_key == target_key and len(next_path) > 2:
+                direct_edge = next(
+                    (
+                        edge
+                        for edge in outgoing.get(canonicalize_name(path[0]), [])
+                        if canonicalize_name(edge.to_entity_name) == target_key
+                    ),
+                    None,
+                )
+                if direct_edge and direct_edge.ownership_percent is not None:
+                    if abs(direct_edge.ownership_percent - effective) > 1.0:
+                        notes.add(
+                            "Indirect ownership chain materially disagrees with a direct edge: "
+                            f"{' -> '.join(next_path)} ({effective}%) vs direct {direct_edge.ownership_percent}%."
+                        )
+            next_entity = entity_by_name.get(next_key)
+            if next_entity and next_entity.entity_type in {"company", "foundation", "trust"}:
+                walk(next_key, target_key, effective, next_path, visited)
+
+    for relationship in relationships:
+        if relationship.relationship_type != "owns" or relationship.ownership_percent is None:
+            continue
+        source_key = canonicalize_name(relationship.from_entity_name)
+        target_key = canonicalize_name(relationship.to_entity_name)
+        source_entity = entity_by_name.get(source_key)
+        if not source_entity or source_entity.entity_type not in {"company", "foundation", "trust"}:
+            continue
+        walk(source_key, target_key, 100.0, [relationship.from_entity_name], set())
+
+    return sorted(notes)
+
+
+def normalize_ownership_graph(
+    entities: list[Entity],
+    relationships: list[Relationship],
+    *,
+    share_capital: float | None,
+    contributions: list[dict[str, Any]],
+) -> tuple[list[Relationship], list[str]]:
+    """Normalize ownership edges into a unique, auditable, deterministic graph."""
+
+    alias_index = build_entity_alias_index(entities)
+    target_entity = resolve_shareholder_target_entity(entities, relationships) or resolve_target_entity(entities, relationships)
+    notes: list[str] = []
+    non_ownership: list[Relationship] = []
+    ownership_by_pair: dict[tuple[str, str], Relationship] = {}
+
+    for relationship in relationships:
+        normalized = normalize_relationship(relationship)
+        if normalized.relationship_type != "owns":
+            non_ownership.append(normalized)
+            continue
+
+        owner_entity = resolve_entity_reference(
+            normalized.from_entity_name,
+            alias_index=alias_index,
+            preferred_types=("person", "company", "foundation", "trust"),
+        )
+        target = resolve_entity_reference(
+            normalized.to_entity_name,
+            alias_index=alias_index,
+            preferred_types=("company", "foundation", "trust"),
+        )
+
+        owner_name = normalized.from_entity_name
+        if owner_entity is not None and owner_entity.entity_type in {"company", "foundation", "trust"}:
+            owner_name = owner_entity.name
+        if target is None and target_entity is not None and contribution_lookup_key(normalized.from_entity_name) in {
+            contribution_lookup_key(item.get("name")) for item in contributions
+        }:
+            target = target_entity
+        if owner_entity is not None and owner_entity.entity_type == "address":
+            continue
+        if target is None or target.entity_type not in {"company", "foundation", "trust"}:
+            continue
+        if normalize_relationship_endpoint_name(owner_name) == normalize_relationship_endpoint_name(target.name):
+            continue
+
+        payload = normalized.model_dump()
+        payload["from_entity_name"] = owner_name
+        payload["to_entity_name"] = target.name
+        payload["ownership_percent"] = normalize_ownership_percent(payload.get("ownership_percent"))
+        candidate = Relationship.model_validate(payload)
+        if candidate.ownership_percent is None and candidate.relationship_type == "owns":
+            # Keep owner/target signal for UBO/control logic, but do not treat it as percentage-backed.
+            non_ownership.append(candidate)
+            continue
+        if candidate.ownership_percent is None or not (0 <= candidate.ownership_percent <= 100):
+            continue
+
+        pair_key = (
+            normalize_relationship_endpoint_name(candidate.from_entity_name),
+            normalize_relationship_endpoint_name(candidate.to_entity_name),
+        )
+        current = ownership_by_pair.get(pair_key)
+        ownership_by_pair[pair_key] = merge_ownership_relationship_pair(current, candidate) if current else candidate
+
+    grouped_by_target: dict[str, list[Relationship]] = defaultdict(list)
+    for relationship in ownership_by_pair.values():
+        grouped_by_target[normalize_relationship_endpoint_name(relationship.to_entity_name)].append(relationship)
+
+    normalized_ownership: list[Relationship] = []
+    for target_key, edges in grouped_by_target.items():
+        explicit_edges = [edge for edge in edges if has_explicit_percent_evidence(edge)]
+        derived_edges = [edge for edge in edges if edge not in explicit_edges]
+        total_explicit = round(sum(edge.ownership_percent or 0 for edge in explicit_edges), 4)
+        total_derived = round(sum(edge.ownership_percent or 0 for edge in derived_edges), 4)
+
+        if explicit_edges and abs(total_explicit - 100.0) <= 1.0:
+            chosen_edges = explicit_edges + [edge for edge in derived_edges if normalize_relationship_endpoint_name(edge.from_entity_name) not in {
+                normalize_relationship_endpoint_name(explicit.from_entity_name) for explicit in explicit_edges
+            }]
+        elif explicit_edges:
+            chosen_edges = edges
+        else:
+            chosen_edges = derived_edges
+
+        if total_explicit > 100.5:
+            notes.append(
+                f"Ownership explicit percentages on {edges[0].to_entity_name} exceed 100% ({total_explicit})."
+            )
+        elif not explicit_edges and total_derived > 100.5:
+            notes.append(
+                f"Ownership derived percentages on {edges[0].to_entity_name} exceed 100% ({total_derived})."
+            )
+        elif total_explicit and total_explicit < 99.5 and len(chosen_edges) >= 2:
+            notes.append(
+                f"Ownership explicit percentages on {edges[0].to_entity_name} are incomplete ({total_explicit})."
+            )
+        elif not total_explicit and total_derived and total_derived < 99.5 and len(chosen_edges) >= 2:
+            notes.append(
+                f"Ownership derived percentages on {edges[0].to_entity_name} are incomplete ({total_derived})."
+            )
+
+        conflicting = relationship_conflict_penalty(notes[-1:]) if notes else False
+        for edge in chosen_edges:
+            normalized_ownership.append(
+                reweight_relationship_confidence(
+                    edge,
+                    explicit_percent=has_explicit_percent_evidence(edge),
+                    derived_percent=edge.ownership_percent is not None and not has_explicit_percent_evidence(edge),
+                    repaired=normalize_relationship_endpoint_name(edge.to_entity_name) != target_key,
+                    conflicting=conflicting,
+                )
+            )
+
+    notes.extend(validate_indirect_ownership_consistency(entities, normalized_ownership))
+    final_relationships = non_ownership + normalized_ownership
+    final_relationships.sort(
+        key=lambda relationship: (
+            relationship.relationship_type,
+            normalize_relationship_endpoint_name(relationship.to_entity_name),
+            normalize_relationship_endpoint_name(relationship.from_entity_name),
+            relationship.ownership_percent if relationship.ownership_percent is not None else -1.0,
+            relationship.page if relationship.page is not None else -1,
+            relationship.source_file or "",
+        )
+    )
+    return final_relationships, sorted(set(note for note in notes if note))
+
+
 def add_fn_ambiguity_notes(entities: list[Entity], ambiguities: list[str]) -> list[str]:
     grouped: dict[str, set[str]] = defaultdict(set)
     for entity in entities:
@@ -3529,11 +3949,51 @@ def post_process_final_output(
         )
     filtered_relationships = filter_irrelevant_relationships(result.relationships, normalized_entities)
     capital_relationships = apply_share_capital_relationship_updates(filtered_relationships, normalized_entities, share_capital, contributions)
+    repaired_relationships = repair_relationship_targets(
+        normalized_entities,
+        capital_relationships,
+        share_capital=share_capital,
+        contributions=contributions,
+    )
+    normalized_relationships, normalization_notes = normalize_ownership_graph(
+        normalized_entities,
+        repaired_relationships,
+        share_capital=share_capital,
+        contributions=contributions,
+    )
     deduped_entities = deduplicate_entities(normalized_entities)
-    deduped_relationships = deduplicate_relationships(capital_relationships)
+    deduped_relationships = deduplicate_relationships(normalized_relationships)
     merged_entities = merge_entities(deduped_entities)
     merged_relationships = merge_relationships(deduped_relationships)
+    merged_entities.sort(
+        key=lambda entity: (
+            entity.entity_type,
+            canonicalize_name(entity.name),
+            entity.registration_number or "",
+            entity.address or "",
+        )
+    )
+    merged_relationships.sort(
+        key=lambda relationship: (
+            relationship.relationship_type,
+            normalize_relationship_endpoint_name(relationship.to_entity_name),
+            normalize_relationship_endpoint_name(relationship.from_entity_name),
+            relationship.ownership_percent if relationship.ownership_percent is not None else -1.0,
+        )
+    )
     ubo_analysis = build_ubo_analysis(merged_entities, merged_relationships, share_capital, capital_evidence, ambiguities)
+    ubo_notes = list(ubo_analysis.notes)
+    ubo_notes.extend(normalization_notes)
+    ubo_notes.extend(
+        build_ownership_consistency_notes(
+            merged_entities,
+            merged_relationships,
+            share_capital=share_capital,
+            contributions=contributions,
+        )
+    )
+    if sorted(set(ubo_notes)) != list(ubo_analysis.notes):
+        ubo_analysis = ubo_analysis.model_copy(update={"notes": sorted(set(note for note in ubo_notes if note))})
     return FinalUBOResult(
         entities=merged_entities,
         relationships=merged_relationships,
@@ -3967,6 +4427,8 @@ def entity_resolution_aliases(entity: Entity) -> set[str]:
     if entity.entity_type == "company":
         aliases.add(normalize_company_suffixes(canonicalize_name(entity.name)))
         aliases.add(normalize_company_suffixes(canonicalize_name(entity.canonical_name)))
+        if entity.registration_number:
+            aliases.add(canonicalize_name(entity.registration_number))
     if entity.address:
         aliases.add(canonicalize_name(entity.address))
     return {alias for alias in aliases if alias}
@@ -3987,17 +4449,23 @@ def resolve_entity_reference(
     preferred_types: tuple[str, ...] = (),
 ) -> Entity | None:
     candidates: list[Entity] = []
-    seen_keys: set[str] = set()
+    seen_keys: set[int] = set()
+    normalized_name = canonicalize_name(name)
+    stripped_name = canonicalize_name(strip_person_birth_details(strip_person_titles(name)))
+    normalized_company_name = normalize_company_suffixes(normalized_name)
+    reference_registration = extract_registration_number(name or "")
     lookup_keys = [
-        canonicalize_name(name),
+        normalized_name,
         normalize_relationship_endpoint_name(name),
-        canonicalize_name(strip_person_birth_details(strip_person_titles(name))),
+        stripped_name,
+        normalized_company_name,
+        canonicalize_name(reference_registration or ""),
     ]
     for key in lookup_keys:
         if not key:
             continue
         for entity in alias_index.get(key, []):
-            dedupe_key = entity.entity_id
+            dedupe_key = id(entity)
             if dedupe_key in seen_keys:
                 continue
             seen_keys.add(dedupe_key)
@@ -4009,9 +4477,13 @@ def resolve_entity_reference(
     candidates.sort(
         key=lambda entity: (
             preferred_rank.get(entity.entity_type, len(preferred_types)),
-            entity.registration_number is None,
+            reference_registration is None or canonicalize_name(entity.registration_number or "") != canonicalize_name(reference_registration),
+            canonicalize_name(entity.name) != normalized_name,
+            canonicalize_name(strip_person_birth_details(strip_person_titles(entity.name))) != stripped_name,
+            normalize_company_suffixes(canonicalize_name(entity.name)) != normalized_company_name,
             -len(entity.evidence_text or ""),
             -confidence_rank(entity.confidence),
+            entity.registration_number is None,
         )
     )
     return candidates[0]
