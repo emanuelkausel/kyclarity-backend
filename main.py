@@ -25,6 +25,7 @@ import unicodedata
 import uuid
 from contextvars import ContextVar
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any
 
 import pdfplumber
@@ -88,6 +89,7 @@ MAX_UPLOAD_SIZE_BYTES = int(os.getenv("MAX_UPLOAD_SIZE_BYTES", str(10 * 1024 * 1
 REQUEST_ID_HEADER = "X-Request-ID"
 UPSTREAM_FAILURE_THRESHOLD = int(os.getenv("UPSTREAM_FAILURE_THRESHOLD", "3"))
 UPSTREAM_CIRCUIT_OPEN_SECONDS = float(os.getenv("UPSTREAM_CIRCUIT_OPEN_SECONDS", "30"))
+JOB_PROCESSING_TIMEOUT_SECONDS = float(os.getenv("JOB_PROCESSING_TIMEOUT_SECONDS", "240"))
 
 ALLOWED_EXTENSIONS = {
     ".pdf",
@@ -433,6 +435,33 @@ class FileIngestionPlan:
 
 
 @dataclass
+class UploadedFilePayload:
+    """Materialized upload data that can outlive the request/stream lifecycle."""
+
+    filename: str
+    content_type: str
+    raw: bytes
+
+
+@dataclass
+class ExtractionJob:
+    """In-memory async extraction job used to avoid long-lived sync requests."""
+
+    job_id: str
+    request_id: str
+    status: str
+    created_at: str
+    updated_at: str
+    files: list[str]
+    started_at: str | None = None
+    completed_at: str | None = None
+    failed_at: str | None = None
+    retry_count: int = 0
+    result: dict[str, Any] | None = None
+    last_error: dict[str, Any] | None = None
+
+
+@dataclass
 class PdfInspectionResult:
     """Heuristic PDF characterization used to choose text, vision, or hybrid flow."""
 
@@ -530,6 +559,8 @@ upstream_health_state: dict[str, dict[str, Any]] = defaultdict(
         "last_failure_at": None,
     }
 )
+extraction_jobs: dict[str, ExtractionJob] = {}
+request_id_job_index: dict[str, str] = {}
 
 
 class UpstreamServiceError(HTTPException):
@@ -638,6 +669,71 @@ def build_error_response(
 
 def get_request_id_from_state(request: Request) -> str:
     return getattr(request.state, "request_id", request_id_ctx.get())
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def serialize_job(job: ExtractionJob) -> dict[str, Any]:
+    return {
+        "job_id": job.job_id,
+        "request_id": job.request_id,
+        "status": job.status,
+        "created_at": job.created_at,
+        "updated_at": job.updated_at,
+        "started_at": job.started_at,
+        "completed_at": job.completed_at,
+        "failed_at": job.failed_at,
+        "retry_count": job.retry_count,
+        "files": job.files,
+        "result": job.result,
+        "last_error": job.last_error,
+    }
+
+
+def update_job(
+    job: ExtractionJob,
+    *,
+    status: str | None = None,
+    result: dict[str, Any] | None = None,
+    last_error: dict[str, Any] | None = None,
+) -> None:
+    now = utc_now_iso()
+    if status is not None:
+        job.status = status
+    job.updated_at = now
+    if status == "processing" and job.started_at is None:
+        job.started_at = now
+    if status == "completed":
+        job.completed_at = now
+        job.result = result
+        job.last_error = last_error
+    elif status in {"failed", "timed_out"}:
+        job.failed_at = now
+        job.last_error = last_error
+        if result is not None:
+            job.result = result
+
+
+def build_job_error_payload(exc: Exception) -> dict[str, Any]:
+    if isinstance(exc, UpstreamServiceError):
+        return serialize_processing_error(exc, default_stage="entity_extraction")
+    if isinstance(exc, HTTPException):
+        return {
+            "stage": "pipeline",
+            "upstream_service": "pipeline",
+            "type": error_code_for_status(exc.status_code),
+            "details": str(exc.detail),
+            "request_id": request_id_ctx.get(),
+        }
+    return {
+        "stage": "pipeline",
+        "upstream_service": "pipeline",
+        "type": type(exc).__name__,
+        "details": str(exc),
+        "request_id": request_id_ctx.get(),
+    }
 
 
 def estimate_payload_size(input_payload: Any) -> int:
@@ -4087,20 +4183,20 @@ async def read_upload_bytes(file: UploadFile) -> bytes:
     return raw
 
 
-@app.post("/extract", dependencies=[Depends(require_api_key)])
-async def extract(files: list[UploadFile] = File(...)):
-    if not files:
+async def extract_payload_from_uploads(file_payloads: list[UploadedFilePayload]) -> dict[str, Any]:
+    """Run the full extraction pipeline on already materialized uploads."""
+
+    if not file_payloads:
         raise HTTPException(status_code=400, detail="No files uploaded.")
 
     extracted_results: list[ChunkExtractionResult] = []
     processing_errors: list[dict[str, Any]] = []
     found_extractable_segments = False
     all_segments: list[DocumentSegment] = []
-    for uploaded_file in files:
-        raw = await read_upload_bytes(uploaded_file)
-        validate_upload(uploaded_file, raw)
-        filename = uploaded_file.filename or ""
-        content_type = (uploaded_file.content_type or "").lower()
+    for uploaded_file in file_payloads:
+        raw = uploaded_file.raw
+        filename = uploaded_file.filename
+        content_type = uploaded_file.content_type
         log_event(
             logging.INFO,
             f"Processing upload '{filename.lower()}' ({len(raw)} bytes)",
@@ -4129,9 +4225,6 @@ async def extract(files: list[UploadFile] = File(...)):
                     try:
                         result = await process_chunked_document_call(filtered_segments)
                     except HTTPException as fallback_exc:
-                        # If the recovery path also fails upstream, we still
-                        # return a partial response instead of turning one bad
-                        # document into a hard request failure.
                         if fallback_exc.status_code in {429, 502, 503, 504}:
                             processing_errors.append(serialize_processing_error(fallback_exc, default_stage="entity_extraction"))
                             log_event(
@@ -4186,9 +4279,6 @@ async def extract(files: list[UploadFile] = File(...)):
                         try:
                             result = await process_chunked_document_call(filtered_segments)
                         except HTTPException as fallback_exc:
-                            # Schema-invalid model output is often recoverable
-                            # via chunking, but even a failed fallback should
-                            # degrade to a partial response rather than 500.
                             if fallback_exc.status_code in {429, 502, 503, 504}:
                                 processing_errors.append(serialize_processing_error(fallback_exc, default_stage="entity_extraction"))
                                 log_event(
@@ -4272,9 +4362,118 @@ async def extract(files: list[UploadFile] = File(...)):
     if processing_errors:
         payload["partial"] = True
         payload["processing_errors"] = processing_errors
+    return payload
 
+
+@app.post("/extract", dependencies=[Depends(require_api_key)])
+async def extract(files: list[UploadFile] = File(...)):
+    file_payloads: list[UploadedFilePayload] = []
+    for uploaded_file in files:
+        raw = await read_upload_bytes(uploaded_file)
+        validate_upload(uploaded_file, raw)
+        file_payloads.append(
+            UploadedFilePayload(
+                filename=uploaded_file.filename or "",
+                content_type=(uploaded_file.content_type or "").lower(),
+                raw=raw,
+            )
+        )
+    payload = await extract_payload_from_uploads(file_payloads)
     log_event(logging.INFO, "Extraction completed", step="response", status="ok")
     return JSONResponse(payload, headers={REQUEST_ID_HEADER: request_id_ctx.get()})
+
+
+async def process_extraction_job(job_id: str, file_payloads: list[UploadedFilePayload], request_id: str) -> None:
+    """Run one asynchronous extraction job to completion and persist a terminal state."""
+
+    request_token = request_id_ctx.set(request_id)
+    method_token = request_method_ctx.set("JOB")
+    path_token = request_path_ctx.set(f"/jobs/{job_id}")
+    job = extraction_jobs[job_id]
+    try:
+        update_job(job, status="processing")
+        payload = await asyncio.wait_for(
+            extract_payload_from_uploads(file_payloads),
+            timeout=JOB_PROCESSING_TIMEOUT_SECONDS,
+        )
+        update_job(job, status="completed", result=payload)
+        log_event(logging.INFO, f"Job {job_id} completed", step="job", status="completed")
+    except asyncio.TimeoutError:
+        error_payload = {
+            "stage": "pipeline",
+            "upstream_service": "pipeline",
+            "type": "timeout",
+            "details": f"Job exceeded {JOB_PROCESSING_TIMEOUT_SECONDS} seconds.",
+            "request_id": request_id,
+        }
+        update_job(job, status="timed_out", last_error=error_payload)
+        log_event(logging.ERROR, f"Job {job_id} timed out", step="job", status="failed", details=error_payload["details"])
+    except Exception as exc:
+        error_payload = build_job_error_payload(exc)
+        terminal_status = "timed_out" if isinstance(exc, HTTPException) and exc.status_code == 504 else "failed"
+        update_job(job, status=terminal_status, last_error=error_payload)
+        log_event(
+            logging.ERROR,
+            f"Job {job_id} failed",
+            step="job",
+            status="failed",
+            error_type=type(exc).__name__,
+            details=error_payload["details"],
+            exc_info=True,
+        )
+    finally:
+        request_id_ctx.reset(request_token)
+        request_method_ctx.reset(method_token)
+        request_path_ctx.reset(path_token)
+
+
+@app.post("/jobs", dependencies=[Depends(require_api_key)])
+async def create_job(request: Request, files: list[UploadFile] = File(...)):
+    if not files:
+        raise HTTPException(status_code=400, detail="No files uploaded.")
+
+    request_id = get_request_id_from_state(request)
+    existing_job_id = request_id_job_index.get(request_id)
+    if existing_job_id and existing_job_id in extraction_jobs:
+        return JSONResponse(serialize_job(extraction_jobs[existing_job_id]), status_code=200)
+
+    file_payloads: list[UploadedFilePayload] = []
+    filenames: list[str] = []
+    for uploaded_file in files:
+        raw = await read_upload_bytes(uploaded_file)
+        validate_upload(uploaded_file, raw)
+        filename = uploaded_file.filename or ""
+        filenames.append(filename)
+        file_payloads.append(
+            UploadedFilePayload(
+                filename=filename,
+                content_type=(uploaded_file.content_type or "").lower(),
+                raw=raw,
+            )
+        )
+
+    job_id = str(uuid.uuid4())
+    now = utc_now_iso()
+    job = ExtractionJob(
+        job_id=job_id,
+        request_id=request_id,
+        status="queued",
+        created_at=now,
+        updated_at=now,
+        files=filenames,
+    )
+    extraction_jobs[job_id] = job
+    request_id_job_index[request_id] = job_id
+    asyncio.create_task(process_extraction_job(job_id, file_payloads, request_id))
+    return JSONResponse(serialize_job(job), status_code=202, headers={REQUEST_ID_HEADER: request_id})
+
+
+@app.get("/jobs/{job_id}", dependencies=[Depends(require_api_key)])
+async def get_job(job_id: str):
+    job = extraction_jobs.get(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Job not found.")
+    return JSONResponse(serialize_job(job), headers={REQUEST_ID_HEADER: job.request_id})
 
 
 @app.get("/health/upstreams", dependencies=[Depends(require_api_key)])

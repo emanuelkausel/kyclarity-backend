@@ -5,9 +5,11 @@ many regressions only show up when parsing, routing, and post-processing are
 composed together.
 """
 
+import asyncio
 import io
 import json
 import os
+import time
 import unittest
 from decimal import Decimal
 from types import SimpleNamespace
@@ -121,6 +123,8 @@ class ExtractHardeningTests(unittest.TestCase):
         # rather than external OpenAI calls or file parsing side effects.
         os.environ["KYCLARITY_API_KEY"] = "test-secret"
         main.upstream_health_state.clear()
+        main.extraction_jobs.clear()
+        main.request_id_job_index.clear()
         self.client = TestClient(main.app, raise_server_exceptions=False)
         self.base_headers = {"X-API-Key": "test-secret"}
         self.default_patches = [
@@ -136,6 +140,8 @@ class ExtractHardeningTests(unittest.TestCase):
             patcher.stop()
         os.environ.pop("KYCLARITY_API_KEY", None)
         main.upstream_health_state.clear()
+        main.extraction_jobs.clear()
+        main.request_id_job_index.clear()
 
     def upload(self, *, files=None, headers=None):
         return self.client.post(
@@ -143,6 +149,28 @@ class ExtractHardeningTests(unittest.TestCase):
             headers=self.base_headers if headers is None else headers,
             files=files if files is not None else {"files": ("test.txt", io.BytesIO(b"abc"), "text/plain")},
         )
+
+    def create_job(self, *, files=None, headers=None):
+        return self.client.post(
+            "/jobs",
+            headers=self.base_headers if headers is None else headers,
+            files=files if files is not None else {"files": ("test.txt", io.BytesIO(b"abc"), "text/plain")},
+        )
+
+    def wait_for_job(self, job_id: str, *, headers=None, timeout_seconds: float = 1.0):
+        deadline = time.time() + timeout_seconds
+        last_response = None
+        while time.time() < deadline:
+            last_response = self.client.get(
+                f"/jobs/{job_id}",
+                headers=self.base_headers if headers is None else headers,
+            )
+            self.assertEqual(last_response.status_code, 200)
+            payload = last_response.json()
+            if payload["status"] in {"completed", "failed", "timed_out"}:
+                return payload
+            time.sleep(0.01)
+        self.fail(f"Job {job_id} did not reach a terminal state. Last response: {last_response.json() if last_response else None}")
 
     def assert_error(self, response, status_code, code, message):
         self.assertEqual(response.status_code, status_code)
@@ -447,6 +475,70 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertIn("configured", payload["upstreams"]["openai"])
         self.assertIn("reachable", payload["upstreams"]["openai"])
         self.assertIn("circuit_open", payload["upstreams"]["openai"])
+
+    def test_create_job_returns_202_and_completed_result(self):
+        response = self.create_job(headers={"X-API-Key": "test-secret", "X-Request-ID": "job-req-1"})
+        self.assertEqual(response.status_code, 202)
+        payload = response.json()
+        self.assertEqual(payload["status"], "queued")
+        self.assertEqual(payload["request_id"], "job-req-1")
+        terminal_payload = self.wait_for_job(payload["job_id"])
+        self.assertEqual(terminal_payload["status"], "completed")
+        self.assertIn("result", terminal_payload)
+        self.assertIn("entities", terminal_payload["result"])
+        self.assertEqual(terminal_payload["request_id"], "job-req-1")
+
+    def test_create_job_reuses_existing_job_for_same_request_id(self):
+        headers = {"X-API-Key": "test-secret", "X-Request-ID": "job-req-idempotent"}
+        first_response = self.create_job(headers=headers)
+        self.assertEqual(first_response.status_code, 202)
+        first_payload = first_response.json()
+        second_response = self.create_job(headers=headers)
+        self.assertEqual(second_response.status_code, 200)
+        second_payload = second_response.json()
+        self.assertEqual(second_payload["job_id"], first_payload["job_id"])
+        self.wait_for_job(first_payload["job_id"], headers=headers)
+
+    def test_get_job_returns_404_for_unknown_job(self):
+        response = self.client.get("/jobs/does-not-exist", headers=self.base_headers)
+        self.assertEqual(response.status_code, 404)
+
+    def test_job_failure_persists_failed_status(self):
+        async def boom(_file_payloads):
+            raise RuntimeError("worker exploded")
+
+        with patch.object(main, "extract_payload_from_uploads", boom):
+            response = self.create_job(headers={"X-API-Key": "test-secret", "X-Request-ID": "job-req-failed"})
+
+        self.assertEqual(response.status_code, 202)
+        terminal_payload = self.wait_for_job(response.json()["job_id"])
+        self.assertEqual(terminal_payload["status"], "failed")
+        self.assertEqual(terminal_payload["last_error"]["type"], "RuntimeError")
+        self.assertIn("worker exploded", terminal_payload["last_error"]["details"])
+
+    def test_job_timeout_persists_timed_out_status(self):
+        async def very_slow(_file_payloads):
+            raise asyncio.TimeoutError()
+
+        with patch.object(main, "extract_payload_from_uploads", very_slow):
+            response = self.create_job(headers={"X-API-Key": "test-secret", "X-Request-ID": "job-req-timeout"})
+            self.assertEqual(response.status_code, 202)
+            terminal_payload = self.wait_for_job(response.json()["job_id"])
+
+        self.assertEqual(terminal_payload["status"], "timed_out")
+        self.assertEqual(terminal_payload["last_error"]["type"], "timeout")
+
+    def test_job_http_timeout_persists_timed_out_status(self):
+        async def upstream_timeout(_file_payloads):
+            raise main.HTTPException(status_code=504, detail="Upstream timed out.")
+
+        with patch.object(main, "extract_payload_from_uploads", upstream_timeout):
+            response = self.create_job(headers={"X-API-Key": "test-secret", "X-Request-ID": "job-req-http-timeout"})
+
+        self.assertEqual(response.status_code, 202)
+        terminal_payload = self.wait_for_job(response.json()["job_id"])
+        self.assertEqual(terminal_payload["status"], "timed_out")
+        self.assertEqual(terminal_payload["last_error"]["type"], "upstream_timeout")
 
     def test_multimodal_payload_guardrail_returns_413(self):
         large_encoded = "A" * (1024 * 8)
