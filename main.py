@@ -1600,6 +1600,9 @@ def inspect_pdf_character(raw: bytes, filename: str) -> PdfInspectionResult:
     low_ratio = len(low_text_pages) / max(page_count, 1)
     substantial_ratio = len(substantial_text_pages) / max(page_count, 1)
 
+    # Bias toward the vision path when a PDF looks heavily scanned. Missing a
+    # table because we trusted sparse text extraction is usually worse than
+    # paying the extra multimodal cost for a genuinely image-first document.
     if total_text_chars < PDF_MIN_TEXT_CHARS_TOTAL or low_ratio >= 0.8:
         pipeline = "vision"
     elif substantial_ratio >= 0.7 and low_ratio <= 0.2:
@@ -1636,6 +1639,8 @@ def route_uploaded_file(raw: bytes, filename: str, content_type: str) -> FileIng
         inspection = inspect_pdf_character(raw, filename)
         relevant_segments = filter_relevant_segments(inspection.text_segments) if inspection.text_segments else []
         pipeline_visual_limit = MAX_VISUAL_PAGES_VISION if inspection.pipeline == "vision" else MAX_VISUAL_PAGES_HYBRID
+        # Prefer the lowest-text pages for rendering because those are the pages
+        # most likely to hold OCR-poor tables or scanned register excerpts.
         visual_candidates = inspection.low_text_pages or list(range(1, inspection.page_count + 1))
         if len(visual_candidates) > pipeline_visual_limit:
             log_event(
@@ -3629,6 +3634,9 @@ async def process_single_document_call(
             if pipeline == "vision"
             else MAX_VISUAL_PAGES_PER_CALL
         )
+        # Vision documents get the strictest default because they are the most
+        # timeout-prone; hybrid documents can often tolerate slightly larger
+        # image batches thanks to the accompanying text context.
         batch_size = min(
             per_call_visual_limit,
             MAX_VISUAL_PAGES_HYBRID if pipeline == "hybrid" else MAX_VISUAL_PAGES_VISION,
@@ -3661,6 +3669,8 @@ async def process_single_document_call(
                     and batch_size > 1
                     and visual_pages
                 ):
+                    # Shrink the batch first so we preserve image evidence
+                    # whenever the upstream can still handle a smaller payload.
                     next_batch_size = max(1, batch_size // 2)
                     log_event(
                         logging.INFO,
@@ -3674,6 +3684,9 @@ async def process_single_document_call(
                     batch_size = next_batch_size
                     continue
                 if exc.status_code in {502, 504} and input_text and pipeline == "hybrid":
+                    # Text-only fallback is intentionally last-resort. Hybrid
+                    # was chosen because some evidence is visual-only, but a
+                    # partial text result is still better than a hard failure.
                     log_event(
                         logging.INFO,
                         (
@@ -4266,6 +4279,13 @@ async def extract(files: list[UploadFile] = File(...)):
 
 @app.get("/health/upstreams", dependencies=[Depends(require_api_key)])
 def upstream_health() -> dict[str, Any]:
+    """Report local upstream readiness without adding a live dependency probe.
+
+    The endpoint is meant for operational diagnostics during incidents. It
+    distinguishes configuration issues from the local circuit-breaker state so
+    callers can tell "missing key" apart from "temporarily backing off".
+    """
+
     openai_state = dict(upstream_health_state["openai"])
     configured = bool(os.getenv("OPENAI_API_KEY"))
     circuit_open = False
