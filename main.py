@@ -517,6 +517,9 @@ def configure_logging() -> logging.Logger:
 
 logger = configure_logging()
 client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
+# In-memory circuit-breaker state is intentionally process-local. It is good
+# enough to avoid hammering a degraded upstream from one worker without adding
+# external coordination complexity to the request path.
 upstream_health_state: dict[str, dict[str, Any]] = defaultdict(
     lambda: {
         "reachable": True,
@@ -645,6 +648,8 @@ def estimate_payload_size(input_payload: Any) -> int:
 
 
 def extract_base64_bytes_from_data_url(data_url: str) -> int:
+    """Estimate encoded image size from a data URL without decoding the payload."""
+
     if not data_url or "," not in data_url:
         return 0
     encoded = data_url.split(",", 1)[1]
@@ -652,6 +657,8 @@ def extract_base64_bytes_from_data_url(data_url: str) -> int:
 
 
 def sanitize_upstream_details(raw: Any) -> str:
+    """Preserve useful upstream diagnostics while stripping obvious credentials."""
+
     if raw is None:
         return ""
     if isinstance(raw, (dict, list)):
@@ -663,10 +670,14 @@ def sanitize_upstream_details(raw: Any) -> str:
 
 
 def calculate_retry_delay(attempt: int) -> float:
+    """Apply exponential backoff with jitter so concurrent retries do not synchronize."""
+
     return OPENAI_RETRY_BACKOFF_SECONDS * (2**attempt) + random.uniform(0, OPENAI_RETRY_JITTER_SECONDS)
 
 
 def extract_upstream_error_details(exc: APIStatusError) -> tuple[int, str]:
+    """Recover the most useful safe-to-log error body from an upstream status failure."""
+
     status_code = exc.status_code or getattr(exc.response, "status_code", None) or 502
     body = getattr(exc, "body", None)
     if body:
@@ -689,6 +700,13 @@ def enforce_multimodal_guardrails(
     max_visual_pages_in_call: int,
     text_input: str | None = None,
 ) -> None:
+    """Reject oversized multimodal payloads before they reach the upstream API.
+
+    These checks are conservative on purpose: a local 413 is cheaper and easier
+    to explain than paying latency for a request the upstream is likely to
+    reject or time out on.
+    """
+
     image_count = len(visual_pages)
     if image_count > min(max_visual_pages_in_call, OPENAI_MAX_IMAGE_COUNT):
         raise HTTPException(status_code=413, detail="Multimodal request exceeds the maximum number of images.")
@@ -728,6 +746,8 @@ def mark_upstream_failure(
 
 
 def ensure_upstream_ready(upstream_service: str, *, stage: str) -> None:
+    """Fail fast while the local circuit breaker is open for a degraded upstream."""
+
     state = upstream_health_state[upstream_service]
     last_failure_at = state.get("last_failure_at")
     if not last_failure_at:
@@ -751,6 +771,8 @@ def ensure_upstream_ready(upstream_service: str, *, stage: str) -> None:
 
 
 def serialize_processing_error(exc: Exception, *, default_stage: str) -> dict[str, Any]:
+    """Normalize internal exceptions into the partial-result error shape."""
+
     if isinstance(exc, UpstreamServiceError):
         stage = "entity_extraction" if exc.stage.startswith("llm_") else exc.stage
         payload = {
@@ -2078,7 +2100,12 @@ def call_openai_structured(
     schema_name: str,
     step: str,
 ) -> str:
-    """Perform one structured Responses API call with retry/backoff and rich diagnostics."""
+    """Perform one structured Responses API call with retry/backoff and rich diagnostics.
+
+    The helper centralizes timeout, rate-limit, connection, and invalid-response
+    handling so the extraction pipeline can consistently choose between
+    retrying, tripping the circuit breaker, or returning a partial result.
+    """
 
     upstream_service = "openai"
     ensure_upstream_ready(upstream_service, stage=step)
@@ -2192,6 +2219,9 @@ def call_openai_structured(
             last_exc = exc
             duration_ms = (time.perf_counter() - started) * 1000
             status_code, upstream_details = extract_upstream_error_details(exc)
+            # 429 is treated separately from generic 5xx because the right
+            # mitigation is "wait and retry" rather than immediately assuming
+            # a hard upstream outage.
             is_rate_limited = status_code == 429
             details = (
                 f"OpenAI returned status {status_code} "
@@ -3468,6 +3498,8 @@ def build_openai_input_parts(
         )
 
     selected_visual_pages = visual_pages[:allowed_visual_pages]
+    # Guardrails run after truncation so batching can shrink a request into a
+    # safe size instead of failing it purely because more source pages exist.
     enforce_multimodal_guardrails(
         selected_visual_pages,
         max_visual_pages_in_call=max_visual_pages_in_call,
@@ -4084,6 +4116,9 @@ async def extract(files: list[UploadFile] = File(...)):
                     try:
                         result = await process_chunked_document_call(filtered_segments)
                     except HTTPException as fallback_exc:
+                        # If the recovery path also fails upstream, we still
+                        # return a partial response instead of turning one bad
+                        # document into a hard request failure.
                         if fallback_exc.status_code in {429, 502, 503, 504}:
                             processing_errors.append(serialize_processing_error(fallback_exc, default_stage="entity_extraction"))
                             log_event(
@@ -4138,6 +4173,9 @@ async def extract(files: list[UploadFile] = File(...)):
                         try:
                             result = await process_chunked_document_call(filtered_segments)
                         except HTTPException as fallback_exc:
+                            # Schema-invalid model output is often recoverable
+                            # via chunking, but even a failed fallback should
+                            # degrade to a partial response rather than 500.
                             if fallback_exc.status_code in {429, 502, 503, 504}:
                                 processing_errors.append(serialize_processing_error(fallback_exc, default_stage="entity_extraction"))
                                 log_event(
