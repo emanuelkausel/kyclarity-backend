@@ -1423,7 +1423,7 @@ class ExtractHardeningTests(unittest.TestCase):
         rendered_pages = render_mock.call_args.args[2]
         self.assertEqual(len(rendered_pages), main.MAX_VISUAL_PAGES_VISION)
 
-    def test_process_single_document_call_batches_visual_pages(self):
+    def test_process_single_document_call_batches_visual_pages_for_hybrid_input(self):
         captured_calls = []
 
         async def fake_retry_openai_call(**kwargs):
@@ -1435,7 +1435,7 @@ class ExtractHardeningTests(unittest.TestCase):
             with patch.object(main, "retry_openai_call", fake_retry_openai_call):
                 main.asyncio.run(
                     main.process_single_document_call(
-                        [],
+                        [main.DocumentSegment(source_file="doc.pdf", page=1, text="Ownership summary")],
                         [sample_visual_page(page=index + 1) for index in range(main.MAX_VISUAL_PAGES_PER_CALL + 2)],
                     )
                 )
@@ -1465,6 +1465,30 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertEqual(result.entities, [])
         self.assertEqual(captured["instructions"], main.VISION_EXTRACTION_PROMPT)
         self.assertIsInstance(captured["input_payload"], list)
+
+    def test_process_single_document_call_batches_vision_pages_one_by_one_by_default(self):
+        captured_calls = []
+
+        async def fake_retry_openai_call(**kwargs):
+            captured_calls.append(kwargs)
+            return ChunkExtractionResult(entities=[], relationships=[], ambiguities=[])
+
+        self.default_patches[1].stop()
+        try:
+            with patch.object(main, "retry_openai_call", fake_retry_openai_call):
+                main.asyncio.run(
+                    main.process_single_document_call(
+                        [],
+                        [sample_visual_page(page=1), sample_visual_page(page=2)],
+                    )
+                )
+        finally:
+            self.default_patches[1].start()
+
+        self.assertEqual(len(captured_calls), 2)
+        for call in captured_calls:
+            image_parts = [part for part in call["input_payload"][0]["content"] if part["type"] == "input_image"]
+            self.assertEqual(len(image_parts), 1)
 
     def test_adaptive_chunking_uses_small_overlap_and_preserves_provenance(self):
         segments = [

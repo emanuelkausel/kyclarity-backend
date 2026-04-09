@@ -70,6 +70,7 @@ PDF_LOW_TEXT_PAGE_CHARS = int(os.getenv("PDF_LOW_TEXT_PAGE_CHARS", "60"))
 PDF_RENDER_DPI = int(os.getenv("PDF_RENDER_DPI", "144"))
 MAX_VISUAL_PAGES = int(os.getenv("MAX_VISUAL_PAGES", "8"))
 MAX_VISUAL_PAGES_PER_CALL = int(os.getenv("MAX_VISUAL_PAGES_PER_CALL", "4"))
+MAX_VISUAL_PAGES_PER_CALL_VISION = int(os.getenv("MAX_VISUAL_PAGES_PER_CALL_VISION", "1"))
 MAX_VISUAL_PAGES_VISION = int(os.getenv("MAX_VISUAL_PAGES_VISION", str(MAX_VISUAL_PAGES)))
 MAX_VISUAL_PAGES_HYBRID = int(os.getenv("MAX_VISUAL_PAGES_HYBRID", str(MAX_VISUAL_PAGES_PER_CALL)))
 OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-5.2")
@@ -3056,8 +3057,13 @@ async def process_single_document_call(
             strategy=strategy,
         )
     else:
+        per_call_visual_limit = (
+            MAX_VISUAL_PAGES_PER_CALL_VISION
+            if pipeline == "vision"
+            else MAX_VISUAL_PAGES_PER_CALL
+        )
         batch_size = min(
-            MAX_VISUAL_PAGES_PER_CALL,
+            per_call_visual_limit,
             MAX_VISUAL_PAGES_HYBRID if pipeline == "hybrid" else MAX_VISUAL_PAGES_VISION,
             len(visual_pages),
         )
