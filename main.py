@@ -1194,6 +1194,49 @@ def person_core_name(name: str) -> str:
     return " ".join(tokens)
 
 
+def person_birth_token(entity: Entity) -> str:
+    return (
+        extract_embedded_date(entity.name)
+        or extract_embedded_date(entity.canonical_name)
+        or extract_embedded_date(entity.evidence_text)
+        or ""
+    )
+
+
+def person_last_name(name: str) -> str:
+    tokens = [token for token in person_name_tokens(name) if token not in PERSON_SUFFIX_TOKENS]
+    return tokens[-1] if tokens else ""
+
+
+def is_likely_ocr_person_name_variant(a: Entity, b: Entity) -> bool:
+    if a.entity_type != "person" or b.entity_type != "person":
+        return False
+    a_tokens = [token for token in person_name_tokens(a.name) if token not in PERSON_SUFFIX_TOKENS]
+    b_tokens = [token for token in person_name_tokens(b.name) if token not in PERSON_SUFFIX_TOKENS]
+    if len(a_tokens) < 2 or len(b_tokens) < 2:
+        return False
+    if a_tokens[0] != b_tokens[0]:
+        return False
+    if person_birth_token(a) != person_birth_token(b) or not person_birth_token(a):
+        return False
+    a_last = a_tokens[-1]
+    b_last = b_tokens[-1]
+    if a_last == b_last:
+        return True
+    similarity = difflib.SequenceMatcher(None, a_last, b_last).ratio()
+    return similarity >= 0.88 and abs(len(a_last) - len(b_last)) <= 1
+
+
+def entity_merge_priority(entity: Entity) -> tuple[int, int, int, int, int]:
+    return (
+        confidence_rank(entity.confidence),
+        1 if entity.registration_number else 0,
+        1 if person_birth_token(entity) else 0,
+        1 if entity.address else 0,
+        len(normalize_whitespace(entity.evidence_text or entity.name or "")),
+    )
+
+
 def extract_ownership_row_hints(text: str) -> list[str]:
     hints: list[str] = []
     patterns = [
@@ -2923,6 +2966,8 @@ def person_names_conflict(a: Entity, b: Entity) -> bool:
     b_tokens = person_name_tokens(b.name)
     if not a_tokens or not b_tokens:
         return True
+    if is_likely_ocr_person_name_variant(a, b):
+        return False
     if (a_tokens[-1] in PERSON_SUFFIX_TOKENS) != (b_tokens[-1] in PERSON_SUFFIX_TOKENS):
         return True
     if a_tokens[-1] != b_tokens[-1] and a_tokens[-1] not in PERSON_SUFFIX_TOKENS and b_tokens[-1] not in PERSON_SUFFIX_TOKENS:
@@ -2978,6 +3023,7 @@ def should_deduplicate_entity_pair(a: Entity, b: Entity) -> bool:
             return False
         return (
             person_core_name(a.name) == person_core_name(b.name)
+            or is_likely_ocr_person_name_variant(a, b)
             or entity_similarity(a, b) >= 0.95
             or (
                 a.address
@@ -3001,7 +3047,7 @@ def should_deduplicate_entity_pair(a: Entity, b: Entity) -> bool:
 
 
 def merge_semantic_entity_pair(current: Entity, candidate: Entity) -> Entity:
-    chosen = candidate if confidence_rank(candidate.confidence) > confidence_rank(current.confidence) else current
+    chosen = candidate if entity_merge_priority(candidate) > entity_merge_priority(current) else current
     fallback = current if chosen is candidate else candidate
     if not chosen.registration_number and fallback.registration_number:
         chosen, fallback = fallback, chosen
@@ -3016,7 +3062,15 @@ def merge_semantic_entity_pair(current: Entity, candidate: Entity) -> Entity:
 
 
 def base_entity_key(entity: Entity) -> tuple[str, str]:
-    key = person_core_name(entity.name) if entity.entity_type == "person" else company_core_name(entity.name)
+    if entity.entity_type == "person":
+        tokens = [token for token in person_name_tokens(entity.name) if token not in PERSON_SUFFIX_TOKENS]
+        birth_token = person_birth_token(entity)
+        if tokens and birth_token:
+            key = f"{tokens[0]} {birth_token}"
+        else:
+            key = person_core_name(entity.name)
+    else:
+        key = company_core_name(entity.name)
     return entity.entity_type, key[:12]
 
 
@@ -3136,7 +3190,7 @@ def deduplicate_relationships(relationships: list[Relationship]) -> list[Relatio
 
 
 def merge_entity_pair(current: Entity, candidate: Entity) -> Entity:
-    chosen = candidate if confidence_rank(candidate.confidence) > confidence_rank(current.confidence) else current
+    chosen = candidate if entity_merge_priority(candidate) > entity_merge_priority(current) else current
     fallback = current if chosen is candidate else candidate
     payload = chosen.model_dump()
     for field in ("jurisdiction", "registration_number", "address", "source_file", "page"):

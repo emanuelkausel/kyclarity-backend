@@ -692,6 +692,31 @@ class ExtractHardeningTests(unittest.TestCase):
         deduped = main.deduplicate_entities(entities)
         self.assertEqual(len(deduped), 2)
 
+    def test_semantic_entity_dedupe_merges_ocr_person_last_name_variant_with_same_birth_date(self):
+        entities = [
+            sample_entity(
+                entity_id="a",
+                entity_type="person",
+                name="Matthäus Ofner",
+                canonical_name="matthaeus ofner",
+                evidence_text="Matthäus Ofner, geb. 30.06.1997",
+                address=None,
+            ),
+            sample_entity(
+                entity_id="b",
+                entity_type="person",
+                name="Matthäus Offner",
+                canonical_name="matthaeus offner",
+                evidence_text="Matthäus Offner, geb. 30.06.1997",
+                address="Promenadegasse 53/1, 1170 Wien",
+            ),
+        ]
+        deduped = main.deduplicate_entities(entities)
+        self.assertEqual(len(deduped), 1)
+        self.assertEqual(deduped[0].name, "Matthäus Offner")
+        self.assertEqual(deduped[0].canonical_name, "matthaeus offner")
+        self.assertEqual(deduped[0].address, "Promenadegasse 53/1, 1170 Wien")
+
     def test_semantic_entity_dedupe_blocks_conflicting_registration_numbers(self):
         entities = [
             sample_entity(entity_id="a", registration_number="FN-1"),
