@@ -94,7 +94,9 @@ OPENAI_MAX_RETRIES = int(os.getenv("OPENAI_MAX_RETRIES", "2"))
 OPENAI_RETRY_BACKOFF_SECONDS = float(os.getenv("OPENAI_RETRY_BACKOFF_SECONDS", "1.0"))
 OPENAI_RETRY_JITTER_SECONDS = float(os.getenv("OPENAI_RETRY_JITTER_SECONDS", "0.5"))
 OPENAI_PROMPT_CACHE_RETENTION = os.getenv("OPENAI_PROMPT_CACHE_RETENTION", "24h")
-OPENAI_ENABLE_PROMPT_CACHING = env_flag("OPENAI_ENABLE_PROMPT_CACHING", not IS_PRODUCTION_DEFAULT)
+# Prompt caching can widen the retention surface for sensitive KYC documents,
+# so it stays opt-in only and is disabled by default in every environment.
+OPENAI_ENABLE_PROMPT_CACHING = env_flag("OPENAI_ENABLE_PROMPT_CACHING", False)
 OPENAI_MAX_IMAGE_COUNT = int(os.getenv("OPENAI_MAX_IMAGE_COUNT", str(MAX_VISUAL_PAGES_PER_CALL)))
 OPENAI_MAX_BASE64_BYTES = int(os.getenv("OPENAI_MAX_BASE64_BYTES", str(6 * 1024 * 1024)))
 OPENAI_MAX_TOTAL_PAYLOAD_BYTES = int(os.getenv("OPENAI_MAX_TOTAL_PAYLOAD_BYTES", str(8 * 1024 * 1024)))
@@ -116,6 +118,9 @@ DEBUG_ENDPOINTS_TOKEN = os.getenv("KYCLARITY_DEBUG_TOKEN", "").strip()
 JOB_RETENTION_COMPLETED_SECONDS = float(os.getenv("JOB_RETENTION_COMPLETED_SECONDS", "900"))
 JOB_RETENTION_FAILED_SECONDS = float(os.getenv("JOB_RETENTION_FAILED_SECONDS", "300"))
 JOB_RETENTION_TIMED_OUT_SECONDS = float(os.getenv("JOB_RETENTION_TIMED_OUT_SECONDS", "300"))
+RETENTION_INCLUDE_EVIDENCE_TEXT = env_flag("RETENTION_INCLUDE_EVIDENCE_TEXT", False)
+RETENTION_INCLUDE_SOURCE_FILE = env_flag("RETENTION_INCLUDE_SOURCE_FILE", False)
+RETENTION_INCLUDE_LEGACY_IDS = env_flag("RETENTION_INCLUDE_LEGACY_IDS", False)
 LOG_STACKTRACES = env_flag("LOG_STACKTRACES", not IS_PRODUCTION_DEFAULT)
 CORS_ALLOW_ALL = env_flag("CORS_ALLOW_ALL", not IS_PRODUCTION_DEFAULT)
 ALLOWED_CORS_ORIGINS = [origin.strip() for origin in os.getenv("ALLOWED_CORS_ORIGINS", "").split(",") if origin.strip()]
@@ -842,6 +847,35 @@ def sanitized_job_error_payload(error_payload: dict[str, Any] | None) -> dict[st
     return payload
 
 
+def minimize_payload_for_retention(payload: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Strip non-essential sensitive fields before async job results are stored.
+
+    Jobs exist to bridge long-running processing, not to retain rich customer
+    document traces. We therefore keep the frontend-facing graph shape intact
+    while nulling out high-risk provenance fields unless operators explicitly
+    opt in for short-lived debugging scenarios.
+    """
+
+    if payload is None:
+        return None
+    minimized = json.loads(json.dumps(payload))
+    for entity in minimized.get("entities", []):
+        if not RETENTION_INCLUDE_EVIDENCE_TEXT:
+            entity["evidence_text"] = None
+        if not RETENTION_INCLUDE_SOURCE_FILE:
+            entity["source_file"] = None
+        if not RETENTION_INCLUDE_LEGACY_IDS:
+            entity["legacy_id"] = None
+    for relationship in minimized.get("relationships", []):
+        if not RETENTION_INCLUDE_EVIDENCE_TEXT:
+            relationship["evidence_text"] = None
+        if not RETENTION_INCLUDE_SOURCE_FILE:
+            relationship["source_file"] = None
+        if not RETENTION_INCLUDE_LEGACY_IDS:
+            relationship["legacy_id"] = None
+    return minimized
+
+
 def serialize_job(job: ExtractionJob) -> dict[str, Any]:
     return {
         "job_id": job.job_id,
@@ -874,13 +908,15 @@ def update_job(
         job.started_at = now
     if status == "completed":
         job.completed_at = now
-        job.result = result
+        # Stored job results are minimized because async polling should not
+        # silently become a secondary persistence layer for personal data.
+        job.result = minimize_payload_for_retention(result)
         job.last_error = last_error
     elif status in {"failed", "timed_out"}:
         job.failed_at = now
         job.last_error = last_error
         if result is not None:
-            job.result = result
+            job.result = minimize_payload_for_retention(result)
 
 
 def build_job_error_payload(exc: Exception) -> dict[str, Any]:
@@ -2515,6 +2551,9 @@ def call_openai_structured(
                 "instructions": instructions,
                 "input": input_payload,
                 "text": {"format": build_json_schema(schema_model, schema_name)},
+                # Privacy-sensitive KYC documents must not be retained by the
+                # upstream API as stored response artifacts.
+                "store": False,
             }
             if OPENAI_ENABLE_PROMPT_CACHING:
                 request_kwargs["prompt_cache_key"] = f"kyclarity:{step}:{OPENAI_MODEL}"

@@ -615,6 +615,33 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertNotIn("Alice", payload)
         self.assertNotIn("12.000", payload)
 
+    def test_call_openai_structured_sets_store_false(self):
+        response = make_openai_response('{"entities":[],"relationships":[],"ambiguities":[]}')
+        with patch.object(main.client.responses, "create", return_value=response) as create_mock:
+            main.call_openai_structured(
+                instructions="Extract",
+                input_payload="hello",
+                schema_model=ChunkExtractionResult,
+                schema_name="chunk_extraction_result",
+                step="llm_single",
+            )
+        self.assertIn("store", create_mock.call_args.kwargs)
+        self.assertFalse(create_mock.call_args.kwargs["store"])
+
+    def test_prompt_caching_is_opt_in(self):
+        response = make_openai_response('{"entities":[],"relationships":[],"ambiguities":[]}')
+        with patch.object(main, "OPENAI_ENABLE_PROMPT_CACHING", False):
+            with patch.object(main.client.responses, "create", return_value=response) as create_mock:
+                main.call_openai_structured(
+                    instructions="Extract",
+                    input_payload="hello",
+                    schema_model=ChunkExtractionResult,
+                    schema_name="chunk_extraction_result",
+                    step="llm_single",
+                )
+        self.assertNotIn("prompt_cache_key", create_mock.call_args.kwargs)
+        self.assertNotIn("prompt_cache_retention", create_mock.call_args.kwargs)
+
     def test_deduplicates_entities_and_relationships(self):
         duplicate_entities = [
             sample_entity(entity_id="a", name="Acme GmbH", canonical_name="acme gmbh", confidence="medium"),
@@ -1962,6 +1989,16 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertIsNone(payload["relationships"][0]["evidence_text"])
         self.assertIsNone(payload["relationships"][0]["legacy_id"])
         self.assertIsNone(payload["relationships"][0]["source_file"])
+
+    def test_minimize_payload_for_retention_strips_sensitive_fields_by_default(self):
+        payload = main.build_response_payload(FinalUBOResult.model_validate(awaitable_final_payload()))
+        minimized = main.minimize_payload_for_retention(payload)
+        self.assertIsNone(minimized["entities"][0]["evidence_text"])
+        self.assertIsNone(minimized["entities"][0]["source_file"])
+        self.assertIsNone(minimized["entities"][0]["legacy_id"])
+        self.assertIsNone(minimized["relationships"][0]["evidence_text"])
+        self.assertIsNone(minimized["relationships"][0]["source_file"])
+        self.assertIsNone(minimized["relationships"][0]["legacy_id"])
 
     def test_response_payload_produces_unique_stable_entity_ids(self):
         result = FinalUBOResult.model_validate(
