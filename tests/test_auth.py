@@ -12,6 +12,7 @@ import os
 import time
 import unittest
 from decimal import Decimal
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -226,7 +227,7 @@ class ExtractHardeningTests(unittest.TestCase):
 
     def test_empty_upload_returns_400(self):
         response = self.upload(files={"files": ("empty.txt", io.BytesIO(b""), "text/plain")})
-        self.assert_error(response, 400, "bad_request", "Uploaded file 'empty.txt' is empty.")
+        self.assert_error(response, 400, "bad_request", "Uploaded file is empty.")
 
     def test_wrong_file_type_returns_415(self):
         response = self.upload(files={"files": ("malware.exe", io.BytesIO(b"abc"), "application/octet-stream")})
@@ -234,7 +235,7 @@ class ExtractHardeningTests(unittest.TestCase):
             response,
             415,
             "unsupported_media_type",
-            "Uploaded file 'malware.exe' has an unsupported file type.",
+            "Uploaded file has an unsupported file type.",
         )
 
     def test_wrong_content_type_returns_415(self):
@@ -243,7 +244,7 @@ class ExtractHardeningTests(unittest.TestCase):
             response,
             415,
             "unsupported_media_type",
-            "Uploaded file 'valid.txt' has an unsupported content type.",
+            "Uploaded file has an unsupported content type.",
         )
 
     def test_oversized_upload_returns_413(self):
@@ -253,7 +254,7 @@ class ExtractHardeningTests(unittest.TestCase):
             response,
             413,
             "payload_too_large",
-            "Uploaded file 'large.txt' exceeds the maximum allowed size.",
+            "Uploaded file exceeds the maximum allowed size.",
         )
 
     def test_upstream_timeout_returns_504(self):
@@ -475,6 +476,7 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertIn("configured", payload["upstreams"]["openai"])
         self.assertIn("reachable", payload["upstreams"]["openai"])
         self.assertIn("circuit_open", payload["upstreams"]["openai"])
+        self.assertNotIn("last_error_message", payload["upstreams"]["openai"])
 
     def test_create_job_returns_202_and_completed_result(self):
         response = self.create_job(headers={"X-API-Key": "test-secret", "X-Request-ID": "job-req-1"})
@@ -560,16 +562,58 @@ class ExtractHardeningTests(unittest.TestCase):
         payload = response.json()
         self.assertEqual(payload["error"]["code"], "payload_too_large")
 
-    def test_debug_pipeline_ingestion_stage_returns_summary(self):
+    def test_debug_pipeline_is_disabled_by_default(self):
         response = self.client.post(
             "/debug/pipeline?stage=ingestion",
             headers=self.base_headers,
             files={"files": ("test.txt", io.BytesIO(b"abc"), "text/plain")},
         )
+        self.assertEqual(response.status_code, 404)
+
+    def test_debug_pipeline_ingestion_stage_returns_summary_when_enabled(self):
+        with patch.object(main, "DEBUG_ENDPOINTS_ENABLED", True):
+            response = self.client.post(
+                "/debug/pipeline?stage=ingestion",
+                headers=self.base_headers,
+                files={"files": ("test.txt", io.BytesIO(b"abc"), "text/plain")},
+            )
         self.assertEqual(response.status_code, 200)
         payload = response.json()
         self.assertEqual(payload["stage"], "ingestion")
         self.assertIn("pipeline", payload)
+
+    def test_purge_expired_jobs_removes_terminal_jobs(self):
+        old_timestamp = datetime.fromtimestamp(time.time() - 3600, timezone.utc).isoformat()
+        job = main.ExtractionJob(
+            job_id="job-1",
+            request_id="req-1",
+            status="completed",
+            created_at=old_timestamp,
+            updated_at=old_timestamp,
+            completed_at=old_timestamp,
+            files=["a.pdf"],
+            result={"entities": []},
+        )
+        main.extraction_jobs["job-1"] = job
+        main.request_id_job_index["req-1"] = "job-1"
+        with patch.object(main, "JOB_RETENTION_COMPLETED_SECONDS", 1):
+            main.purge_expired_jobs()
+        self.assertNotIn("job-1", main.extraction_jobs)
+        self.assertNotIn("req-1", main.request_id_job_index)
+
+    def test_build_error_response_redacts_sensitive_details(self):
+        with patch.object(main, "PUBLIC_ERROR_INCLUDE_DETAILS", False):
+            response = main.build_error_response(
+                502,
+                "upstream_error",
+                "Upstream failure.",
+                "req-1",
+                extra_error_fields={"details": "Authorization: Bearer secret-token Alice Example 30.06.1997 EUR 12.000"},
+            )
+        payload = response.body.decode("utf-8")
+        self.assertNotIn("secret-token", payload)
+        self.assertNotIn("Alice", payload)
+        self.assertNotIn("12.000", payload)
 
     def test_deduplicates_entities_and_relationships(self):
         duplicate_entities = [
@@ -1908,6 +1952,16 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertNotIn("to_entity_name", payload["relationships"][0])
         self.assertNotIn("relationship_type", payload["relationships"][0])
         self.assertEqual(payload["graph"]["target_entity_id"], "company_acme_gmbh")
+
+    def test_response_payload_can_hide_privacy_sensitive_fields(self):
+        with patch.object(main, "RESPONSE_INCLUDE_EVIDENCE_TEXT", False), patch.object(main, "RESPONSE_INCLUDE_LEGACY_IDS", False), patch.object(main, "RESPONSE_INCLUDE_SOURCE_FILE", False):
+            payload = main.build_response_payload(FinalUBOResult.model_validate(awaitable_final_payload()))
+        self.assertIsNone(payload["entities"][0]["evidence_text"])
+        self.assertIsNone(payload["entities"][0]["legacy_id"])
+        self.assertIsNone(payload["entities"][0]["source_file"])
+        self.assertIsNone(payload["relationships"][0]["evidence_text"])
+        self.assertIsNone(payload["relationships"][0]["legacy_id"])
+        self.assertIsNone(payload["relationships"][0]["source_file"])
 
     def test_response_payload_produces_unique_stable_entity_ids(self):
         result = FinalUBOResult.model_validate(

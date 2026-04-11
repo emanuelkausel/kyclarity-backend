@@ -56,6 +56,16 @@ from schemas import ChunkExtractionResult, Entity, FinalUBOResult, Relationship
 # These runtime knobs are intentionally centralized because they affect cost,
 # latency, timeout behavior, and extraction quality across multiple stages.
 
+RUNTIME_ENV = os.getenv("ENV", "").strip().lower()
+IS_PRODUCTION_DEFAULT = os.getenv("RENDER", "").strip().lower() == "true" or RUNTIME_ENV == "production"
+
+
+def env_flag(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
 PARALLEL_LLM_CALLS = 6
 CHUNK_CHAR_LIMIT = 8000
 CHUNK_TARGET_CHARS = int(os.getenv("CHUNK_TARGET_CHARS", "3200"))
@@ -84,6 +94,7 @@ OPENAI_MAX_RETRIES = int(os.getenv("OPENAI_MAX_RETRIES", "2"))
 OPENAI_RETRY_BACKOFF_SECONDS = float(os.getenv("OPENAI_RETRY_BACKOFF_SECONDS", "1.0"))
 OPENAI_RETRY_JITTER_SECONDS = float(os.getenv("OPENAI_RETRY_JITTER_SECONDS", "0.5"))
 OPENAI_PROMPT_CACHE_RETENTION = os.getenv("OPENAI_PROMPT_CACHE_RETENTION", "24h")
+OPENAI_ENABLE_PROMPT_CACHING = env_flag("OPENAI_ENABLE_PROMPT_CACHING", not IS_PRODUCTION_DEFAULT)
 OPENAI_MAX_IMAGE_COUNT = int(os.getenv("OPENAI_MAX_IMAGE_COUNT", str(MAX_VISUAL_PAGES_PER_CALL)))
 OPENAI_MAX_BASE64_BYTES = int(os.getenv("OPENAI_MAX_BASE64_BYTES", str(6 * 1024 * 1024)))
 OPENAI_MAX_TOTAL_PAYLOAD_BYTES = int(os.getenv("OPENAI_MAX_TOTAL_PAYLOAD_BYTES", str(8 * 1024 * 1024)))
@@ -92,6 +103,22 @@ REQUEST_ID_HEADER = "X-Request-ID"
 UPSTREAM_FAILURE_THRESHOLD = int(os.getenv("UPSTREAM_FAILURE_THRESHOLD", "3"))
 UPSTREAM_CIRCUIT_OPEN_SECONDS = float(os.getenv("UPSTREAM_CIRCUIT_OPEN_SECONDS", "30"))
 JOB_PROCESSING_TIMEOUT_SECONDS = float(os.getenv("JOB_PROCESSING_TIMEOUT_SECONDS", "240"))
+PRIVACY_STRICT_MINIMIZATION = env_flag("PRIVACY_STRICT_MINIMIZATION", IS_PRODUCTION_DEFAULT)
+PRIVACY_ENABLE_PSEUDONYMIZATION = env_flag("PRIVACY_ENABLE_PSEUDONYMIZATION", False)
+OPENAI_INCLUDE_SOURCE_METADATA = env_flag("OPENAI_INCLUDE_SOURCE_METADATA", not PRIVACY_STRICT_MINIMIZATION)
+PUBLIC_ERROR_INCLUDE_DETAILS = env_flag("PUBLIC_ERROR_INCLUDE_DETAILS", not IS_PRODUCTION_DEFAULT)
+RESPONSE_INCLUDE_EVIDENCE_TEXT = env_flag("RESPONSE_INCLUDE_EVIDENCE_TEXT", not IS_PRODUCTION_DEFAULT)
+RESPONSE_INCLUDE_LEGACY_IDS = env_flag("RESPONSE_INCLUDE_LEGACY_IDS", not IS_PRODUCTION_DEFAULT)
+RESPONSE_INCLUDE_SOURCE_FILE = env_flag("RESPONSE_INCLUDE_SOURCE_FILE", not IS_PRODUCTION_DEFAULT)
+HEALTH_DETAILS_ENABLED = env_flag("HEALTH_DETAILS_ENABLED", False)
+DEBUG_ENDPOINTS_ENABLED = env_flag("DEBUG_ENDPOINTS_ENABLED", False)
+DEBUG_ENDPOINTS_TOKEN = os.getenv("KYCLARITY_DEBUG_TOKEN", "").strip()
+JOB_RETENTION_COMPLETED_SECONDS = float(os.getenv("JOB_RETENTION_COMPLETED_SECONDS", "900"))
+JOB_RETENTION_FAILED_SECONDS = float(os.getenv("JOB_RETENTION_FAILED_SECONDS", "300"))
+JOB_RETENTION_TIMED_OUT_SECONDS = float(os.getenv("JOB_RETENTION_TIMED_OUT_SECONDS", "300"))
+LOG_STACKTRACES = env_flag("LOG_STACKTRACES", not IS_PRODUCTION_DEFAULT)
+CORS_ALLOW_ALL = env_flag("CORS_ALLOW_ALL", not IS_PRODUCTION_DEFAULT)
+ALLOWED_CORS_ORIGINS = [origin.strip() for origin in os.getenv("ALLOWED_CORS_ORIGINS", "").split(",") if origin.strip()]
 
 ALLOWED_EXTENSIONS = {
     ".pdf",
@@ -190,6 +217,23 @@ GENERIC_CURRENCY_PATTERN = re.compile(
 request_id_ctx: ContextVar[str] = ContextVar("request_id", default="-")
 request_method_ctx: ContextVar[str] = ContextVar("request_method", default="-")
 request_path_ctx: ContextVar[str] = ContextVar("request_path", default="-")
+
+SENSITIVE_LOG_FIELD_NAMES = {
+    "evidence_text",
+    "content",
+    "input",
+    "instructions",
+    "address",
+    "canonical_name",
+    "name",
+    "birth_date",
+    "date_of_birth",
+    "dob",
+    "ownership_percent",
+    "prompt",
+    "output_text",
+    "data_url",
+}
 
 BASE_EXTRACTION_PROMPT = """
 You are a KYC/UBO extraction engine.
@@ -493,6 +537,60 @@ class ProcessingStrategyMetrics:
     complexity_score: float
 
 
+def clear_uploaded_file_payloads(file_payloads: list["UploadedFilePayload"]) -> None:
+    """Drop raw document bytes as soon as processing no longer needs them."""
+
+    for payload in file_payloads:
+        payload.raw = b""
+
+
+def sanitize_text_for_logs(text: Any, *, max_length: int = 240) -> str:
+    """Redact common personal and secret-bearing patterns from log strings.
+
+    The backend handles KYC/UBO records, so even operational logs must avoid
+    carrying raw names, birth dates, addresses, document snippets, prompt
+    bodies, or credentials. The sanitizer intentionally trades away forensic
+    detail for privacy-safe observability.
+    """
+
+    if text is None:
+        return ""
+    sanitized = str(text)
+    sanitized = re.sub(r"data:[^,]+,[A-Za-z0-9+/=]+", "[redacted_data_url]", sanitized)
+    sanitized = re.sub(r"(?i)(api[_-]?key|authorization)\s*[:=]\s*(?:bearer\s+)?[^,\s]+", r"\1=[redacted]", sanitized)
+    sanitized = re.sub(r"(?i)\bbearer\s+[^,\s]+", "bearer [redacted]", sanitized)
+    sanitized = re.sub(r"\b[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}\b", "[redacted_email]", sanitized)
+    sanitized = re.sub(r"\b\d{1,2}[./-]\d{1,2}[./-]\d{2,4}\b", "[redacted_date]", sanitized)
+    sanitized = re.sub(r"\b(?:EUR|USD|CHF|GBP)\s*\d[\d\s.,']*\b|[€$£]\s*\d[\d\s.,']*", "[redacted_amount]", sanitized)
+    sanitized = re.sub(r"\b\d{1,3}(?:[.,]\d+)?\s*%\b", "[redacted_percent]", sanitized)
+    sanitized = re.sub(r"\bFN\s*\d+[A-Za-z]?\b", "[redacted_registration]", sanitized, flags=re.I)
+    sanitized = re.sub(r"\b(?:[A-ZÄÖÜ][a-zäöüß]+(?:\s+[A-ZÄÖÜ][a-zäöüß]+){1,3})\b", "[redacted_name]", sanitized)
+    sanitized = re.sub(r"\s+", " ", sanitized).strip()
+    return sanitized[:max_length]
+
+
+def sanitize_value_for_logging(value: Any) -> Any:
+    """Recursively sanitize structured values before they reach JSON logs."""
+
+    if value is None:
+        return None
+    if isinstance(value, dict):
+        sanitized: dict[str, Any] = {}
+        for key, nested in value.items():
+            if str(key).lower() in SENSITIVE_LOG_FIELD_NAMES:
+                sanitized[key] = "[redacted]"
+            else:
+                sanitized[key] = sanitize_value_for_logging(nested)
+        return sanitized
+    if isinstance(value, list):
+        return [sanitize_value_for_logging(item) for item in value[:20]]
+    if isinstance(value, tuple):
+        return [sanitize_value_for_logging(item) for item in value[:20]]
+    if isinstance(value, (int, float, bool)):
+        return value
+    return sanitize_text_for_logs(value)
+
+
 class JsonFormatter(logging.Formatter):
     def format(self, record: logging.LogRecord) -> str:
         payload = {
@@ -504,7 +602,7 @@ class JsonFormatter(logging.Formatter):
             "route": getattr(record, "route", request_path_ctx.get()),
             "step": getattr(record, "step", "app"),
             "status": getattr(record, "status", "unknown"),
-            "message": record.getMessage(),
+            "message": sanitize_text_for_logs(record.getMessage()),
         }
 
         error_type = getattr(record, "error_type", None)
@@ -527,9 +625,9 @@ class JsonFormatter(logging.Formatter):
         if attempt is not None:
             payload["attempt"] = attempt
         if details:
-            payload["details"] = details
-        if record.exc_info:
-            payload["stacktrace"] = self.formatException(record.exc_info)
+            payload["details"] = sanitize_value_for_logging(details)
+        if record.exc_info and LOG_STACKTRACES:
+            payload["stacktrace"] = sanitize_text_for_logs(self.formatException(record.exc_info), max_length=1200)
 
         return json.dumps(payload, ensure_ascii=True)
 
@@ -632,7 +730,7 @@ def log_event(
 
     logger.log(
         level,
-        message,
+        sanitize_text_for_logs(message),
         extra={
             "request_id": request_id,
             "method": method,
@@ -645,10 +743,25 @@ def log_event(
             "payload_size": payload_size,
             "response_status": response_status,
             "attempt": attempt,
-            "details": details,
+            "details": sanitize_value_for_logging(details),
         },
         exc_info=exc_info,
     )
+
+
+def public_error_details(details: Any) -> str | None:
+    """Expose only sanitized error detail strings to callers.
+
+    Production callers need structured failure categories, not raw payload
+    fragments. We therefore keep details terse and sanitized by default.
+    """
+
+    if not details:
+        return None
+    sanitized = sanitize_text_for_logs(details, max_length=200)
+    if not PUBLIC_ERROR_INCLUDE_DETAILS and IS_PRODUCTION_DEFAULT:
+        return sanitized or "Details redacted by server policy."
+    return sanitized
 
 
 def build_error_response(
@@ -661,7 +774,17 @@ def build_error_response(
 ) -> JSONResponse:
     error_payload = {"code": code, "message": message, "request_id": request_id}
     if extra_error_fields:
-        error_payload.update({key: value for key, value in extra_error_fields.items() if value is not None})
+        sanitized_extra: dict[str, Any] = {}
+        for key, value in extra_error_fields.items():
+            if value is None:
+                continue
+            if key == "details":
+                detail_value = public_error_details(value)
+                if detail_value:
+                    sanitized_extra[key] = detail_value
+            else:
+                sanitized_extra[key] = sanitize_value_for_logging(value) if isinstance(value, (dict, list, tuple)) else value
+        error_payload.update(sanitized_extra)
     return JSONResponse(
         status_code=status_code,
         content={"error": error_payload},
@@ -677,6 +800,48 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def job_retention_seconds(status: str) -> float:
+    if status == "completed":
+        return JOB_RETENTION_COMPLETED_SECONDS
+    if status == "timed_out":
+        return JOB_RETENTION_TIMED_OUT_SECONDS
+    return JOB_RETENTION_FAILED_SECONDS
+
+
+def purge_expired_jobs() -> None:
+    """Drop completed/failed jobs quickly to avoid retaining personal data."""
+
+    now = time.time()
+    expired_ids: list[str] = []
+    for job_id, job in extraction_jobs.items():
+        if job.status not in {"completed", "failed", "timed_out"}:
+            continue
+        terminal_at = job.completed_at or job.failed_at or job.updated_at
+        try:
+            terminal_ts = datetime.fromisoformat(terminal_at).timestamp() if terminal_at else None
+        except Exception:
+            terminal_ts = None
+        if terminal_ts is None:
+            continue
+        if (now - terminal_ts) >= job_retention_seconds(job.status):
+            expired_ids.append(job_id)
+
+    for job_id in expired_ids:
+        job = extraction_jobs.pop(job_id, None)
+        if not job:
+            continue
+        if request_id_job_index.get(job.request_id) == job_id:
+            request_id_job_index.pop(job.request_id, None)
+
+
+def sanitized_job_error_payload(error_payload: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not error_payload:
+        return error_payload
+    payload = dict(error_payload)
+    payload["details"] = public_error_details(payload.get("details"))
+    return payload
+
+
 def serialize_job(job: ExtractionJob) -> dict[str, Any]:
     return {
         "job_id": job.job_id,
@@ -690,7 +855,7 @@ def serialize_job(job: ExtractionJob) -> dict[str, Any]:
         "retry_count": job.retry_count,
         "files": job.files,
         "result": job.result,
-        "last_error": job.last_error,
+        "last_error": sanitized_job_error_payload(job.last_error),
     }
 
 
@@ -726,14 +891,14 @@ def build_job_error_payload(exc: Exception) -> dict[str, Any]:
             "stage": "pipeline",
             "upstream_service": "pipeline",
             "type": error_code_for_status(exc.status_code),
-            "details": str(exc.detail),
+            "details": public_error_details(exc.detail) or "Request failed.",
             "request_id": request_id_ctx.get(),
         }
     return {
         "stage": "pipeline",
         "upstream_service": "pipeline",
         "type": type(exc).__name__,
-        "details": str(exc),
+        "details": public_error_details(str(exc)) or "Internal pipeline error.",
         "request_id": request_id_ctx.get(),
     }
 
@@ -755,16 +920,22 @@ def extract_base64_bytes_from_data_url(data_url: str) -> int:
 
 
 def sanitize_upstream_details(raw: Any) -> str:
-    """Preserve useful upstream diagnostics while stripping obvious credentials."""
+    """Preserve useful upstream diagnostics while stripping payload data."""
 
     if raw is None:
         return ""
-    if isinstance(raw, (dict, list)):
-        text = json.dumps(raw, ensure_ascii=True, default=str)
+    if isinstance(raw, dict):
+        filtered = {
+            key: ("[redacted]" if str(key).lower() in SENSITIVE_LOG_FIELD_NAMES else sanitize_value_for_logging(value))
+            for key, value in raw.items()
+            if str(key).lower() in {"error", "message", "type", "code", "status", "param"}
+        }
+        text = json.dumps(filtered, ensure_ascii=True, default=str)
+    elif isinstance(raw, list):
+        text = json.dumps([sanitize_value_for_logging(item) for item in raw[:5]], ensure_ascii=True, default=str)
     else:
         text = str(raw)
-    text = re.sub(r"(?i)(api[_-]?key|authorization|bearer)\s*[:=]\s*[^,\s]+", r"\1=[redacted]", text)
-    return text[:800]
+    return sanitize_text_for_logs(text, max_length=800)
 
 
 def calculate_retry_delay(attempt: int) -> float:
@@ -837,7 +1008,7 @@ def mark_upstream_failure(
     state = upstream_health_state[upstream_service]
     state["consecutive_failures"] += 1
     state["last_error_type"] = error_type
-    state["last_error_message"] = message
+    state["last_error_message"] = sanitize_text_for_logs(message, max_length=200)
     state["last_status_code"] = status_code
     state["last_failure_at"] = time.time()
     state["reachable"] = state["consecutive_failures"] < UPSTREAM_FAILURE_THRESHOLD
@@ -877,7 +1048,7 @@ def serialize_processing_error(exc: Exception, *, default_stage: str) -> dict[st
             "stage": stage,
             "upstream_service": exc.upstream_service,
             "type": exc.error_kind,
-            "details": exc.details,
+            "details": public_error_details(exc.details),
             "request_id": request_id_ctx.get(),
         }
         if exc.upstream_status_code is not None:
@@ -892,14 +1063,14 @@ def serialize_processing_error(exc: Exception, *, default_stage: str) -> dict[st
             "stage": default_stage,
             "upstream_service": "pipeline",
             "type": error_code_for_status(exc.status_code),
-            "details": str(exc.detail),
+            "details": public_error_details(exc.detail),
             "request_id": request_id_ctx.get(),
         }
     return {
         "stage": default_stage,
         "upstream_service": "pipeline",
         "type": type(exc).__name__,
-        "details": str(exc),
+        "details": public_error_details(str(exc)),
         "request_id": request_id_ctx.get(),
     }
 
@@ -909,9 +1080,7 @@ def get_api_key() -> str:
 
 
 def is_production_environment() -> bool:
-    env = os.getenv("ENV", "").strip().lower()
-    render = os.getenv("RENDER", "").strip().lower() == "true"
-    return render or env == "production"
+    return IS_PRODUCTION_DEFAULT
 
 
 def canonicalize_name(name: str) -> str:
@@ -928,6 +1097,22 @@ def confidence_rank(value: str | None) -> int:
 
 def normalize_whitespace(text: str) -> str:
     return re.sub(r"\s+", " ", text or "").strip()
+
+
+def privacy_transform_text_for_upstream(text: str) -> str:
+    """Apply optional minimization/pseudonymization before upstream model calls.
+
+    The hook is intentionally conservative. By default it only strips
+    unnecessary provenance fields such as filenames; stronger pseudonymization
+    is opt-in because it can reduce extraction quality on registry documents.
+    """
+
+    transformed = text or ""
+    if PRIVACY_ENABLE_PSEUDONYMIZATION:
+        transformed = re.sub(r"\b\d{1,2}[./-]\d{1,2}[./-]\d{2,4}\b", "[DATE]", transformed)
+        transformed = re.sub(r"\bFN\s*\d+[A-Za-z]?\b", "[REGISTRATION]", transformed, flags=re.I)
+        transformed = re.sub(r"\b[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}\b", "[EMAIL]", transformed)
+    return transformed
 
 
 def strip_diacritics(text: str) -> str:
@@ -1434,6 +1619,7 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
     """Attach request-scoped metadata so logs and error responses stay correlated."""
 
     async def dispatch(self, request: Request, call_next):
+        purge_expired_jobs()
         request_id = request.headers.get(REQUEST_ID_HEADER) or str(uuid.uuid4())
         request.state.request_id = request_id
 
@@ -1463,10 +1649,11 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
 
 app = FastAPI(title="KYClarity Ultra-Fast KYC Backend")
 app.add_middleware(RequestContextMiddleware)
+cors_origins = ["*"] if CORS_ALLOW_ALL else ALLOWED_CORS_ORIGINS
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=cors_origins,
+    allow_credentials=bool(cors_origins and cors_origins != ["*"]),
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -1688,7 +1875,7 @@ def build_visual_page_from_image(raw: bytes, filename: str) -> VisualDocumentPag
             error_type=type(exc).__name__,
             exc_info=True,
         )
-        raise HTTPException(status_code=400, detail=f"Uploaded image '{filename}' is invalid or corrupted.") from exc
+        raise HTTPException(status_code=400, detail="Uploaded image is invalid or corrupted.") from exc
     return VisualDocumentPage(source_file=filename or None, page=1, mime_type="image/png", data_url=data_url)
 
 
@@ -1740,7 +1927,7 @@ def render_pdf_pages_to_images(
                 error_type=type(exc).__name__,
                 exc_info=True,
             )
-            raise HTTPException(status_code=400, detail=f"Uploaded PDF '{filename}' is invalid or could not be rendered.") from exc
+            raise HTTPException(status_code=400, detail="Uploaded PDF is invalid or could not be rendered.") from exc
         if not images:
             continue
         rendered_pages.append(
@@ -1797,7 +1984,7 @@ def route_uploaded_file(raw: bytes, filename: str, content_type: str) -> FileIng
     input_kind = detect_input_kind(filename, content_type)
     if input_kind == "image":
         visual_page = build_visual_page_from_image(raw, filename)
-        log_event(logging.INFO, f"Pipeline selected=vision for '{filename}'", step="ingestion_route", status="ok")
+        log_event(logging.INFO, "Pipeline selected=vision for uploaded image", step="ingestion_route", status="ok")
         return FileIngestionPlan(
             pipeline="vision",
             segments=[],
@@ -1841,7 +2028,7 @@ def route_uploaded_file(raw: bytes, filename: str, content_type: str) -> FileIng
         log_event(
             logging.INFO,
             (
-                f"Pipeline selected={inspection.pipeline} for '{filename}' "
+                f"Pipeline selected={inspection.pipeline} for uploaded pdf "
                 f"(pages={inspection.page_count}, total_text_chars={inspection.total_text_chars}, "
                 f"visual_pages={len(visual_pages)})"
             ),
@@ -1858,7 +2045,7 @@ def route_uploaded_file(raw: bytes, filename: str, content_type: str) -> FileIng
 
     segments = extract_text_from_text_file(raw, filename, content_type)
     relevant_segments = filter_relevant_segments(segments) if segments else []
-    log_event(logging.INFO, f"Pipeline selected=text for '{filename}'", step="ingestion_route", status="ok")
+    log_event(logging.INFO, "Pipeline selected=text for uploaded document", step="ingestion_route", status="ok")
     return FileIngestionPlan(
         pipeline="text",
         segments=segments,
@@ -2083,17 +2270,19 @@ def choose_processing_strategy(segments: list[DocumentSegment]) -> tuple[str, Pr
 
 
 def build_single_call_input(segments: list[DocumentSegment]) -> str:
-    source_files = sorted({segment.source_file for segment in segments if segment.source_file})
     pages = sorted({segment.page for segment in segments if segment.page is not None})
     page_span = f"{pages[0]}-{pages[-1]}" if pages else "null"
     combined_blocks = "\n\n".join(build_segment_block(segment) for segment in segments if segment.text.strip())
-    return (
-        "Document file metadata:\n"
-        f"- source_files: {', '.join(source_files) if source_files else 'null'}\n"
-        f"- page_span: {page_span}\n"
-        f"- segment_count: {len(segments)}\n\n"
-        "Document content:\n"
-        f"{combined_blocks}"
+    metadata_lines = [
+        "Document file metadata:",
+        f"- page_span: {page_span}",
+        f"- segment_count: {len(segments)}",
+    ]
+    if OPENAI_INCLUDE_SOURCE_METADATA:
+        source_files = sorted({segment.source_file for segment in segments if segment.source_file})
+        metadata_lines.insert(1, f"- source_files: {', '.join(source_files) if source_files else 'null'}")
+    return privacy_transform_text_for_upstream(
+        "\n".join(metadata_lines) + "\n\nDocument content:\n" + combined_blocks
     )
 
 
@@ -2117,7 +2306,7 @@ def compute_overlap(text: str, base_overlap_chars: int) -> int:
 
 def build_segment_block(segment: DocumentSegment) -> str:
     marker_parts = []
-    if segment.source_file:
+    if OPENAI_INCLUDE_SOURCE_METADATA and segment.source_file:
         marker_parts.append(f"source_file={segment.source_file}")
     marker_parts.append(f"page={segment.page}" if segment.page is not None else "page=null")
     return f"[{' '.join(marker_parts)}]\n{segment.text.strip()}"
@@ -2318,16 +2507,20 @@ def call_openai_structured(
     for attempt in range(OPENAI_MAX_RETRIES + 1):
         started = time.perf_counter()
         try:
+            request_kwargs = {
+                "model": OPENAI_MODEL,
+                "service_tier": OPENAI_SERVICE_TIER,
+                "temperature": 0,
+                "timeout": max(OPENAI_TIMEOUT_SECONDS, 60),
+                "instructions": instructions,
+                "input": input_payload,
+                "text": {"format": build_json_schema(schema_model, schema_name)},
+            }
+            if OPENAI_ENABLE_PROMPT_CACHING:
+                request_kwargs["prompt_cache_key"] = f"kyclarity:{step}:{OPENAI_MODEL}"
+                request_kwargs["prompt_cache_retention"] = OPENAI_PROMPT_CACHE_RETENTION
             response = client.responses.create(
-                model=OPENAI_MODEL,
-                service_tier=OPENAI_SERVICE_TIER,
-                temperature=0,
-                timeout=max(OPENAI_TIMEOUT_SECONDS, 60),
-                instructions=instructions,
-                input=input_payload,
-                text={"format": build_json_schema(schema_model, schema_name)},
-                prompt_cache_key=f"kyclarity:{step}:{OPENAI_MODEL}",
-                prompt_cache_retention=OPENAI_PROMPT_CACHE_RETENTION,
+                **request_kwargs,
             )
             raw = _extract_message_content(response)
             duration_ms = (time.perf_counter() - started) * 1000
@@ -4172,11 +4365,12 @@ async def llm_process_chunk(chunk: DocumentChunk) -> ChunkExtractionResult:
 
     user_content = (
         "Document chunk metadata:\n"
-        f"- source_file: {chunk.source_file or 'null'}\n"
+        f"{f'- source_file: {chunk.source_file or 'null'}\\n' if OPENAI_INCLUDE_SOURCE_METADATA else ''}"
         f"- primary_page: {chunk.page if chunk.page is not None else 'null'}\n\n"
         "Document chunk:\n"
         f"{chunk.text}"
     )
+    user_content = privacy_transform_text_for_upstream(user_content)
     result = await retry_openai_call(
         instructions=select_extraction_prompt(has_text=True, has_visual_pages=False),
         input_payload=user_content,
@@ -4235,7 +4429,7 @@ def build_openai_input_parts(
 
     content_parts: list[dict[str, Any]] = []
     if text_input:
-        content_parts.append({"type": "input_text", "text": text_input})
+        content_parts.append({"type": "input_text", "text": privacy_transform_text_for_upstream(text_input)})
     else:
         content_parts.append(
             {
@@ -4244,11 +4438,11 @@ def build_openai_input_parts(
             }
         )
     for visual_page in selected_visual_pages:
-        metadata = (
-            f"Visual page metadata:\n"
-            f"- source_file: {visual_page.source_file or 'null'}\n"
-            f"- page: {visual_page.page if visual_page.page is not None else 'null'}"
-        )
+        metadata_lines = ["Visual page metadata:"]
+        if OPENAI_INCLUDE_SOURCE_METADATA:
+            metadata_lines.append(f"- source_file: {visual_page.source_file or 'null'}")
+        metadata_lines.append(f"- page: {visual_page.page if visual_page.page is not None else 'null'}")
+        metadata = privacy_transform_text_for_upstream("\n".join(metadata_lines))
         content_parts.append({"type": "input_text", "text": metadata})
         content_parts.append({"type": "input_image", "image_url": visual_page.data_url})
     return [{"role": "user", "content": content_parts}]
@@ -4684,6 +4878,18 @@ def stable_relationship_id(relationship: Relationship, from_entity_id: str | Non
     return f"relationship_{relationship.relationship_type}_{digest}"
 
 
+def maybe_public_field(key: str, value: Any) -> Any:
+    """Hide privacy-sensitive response fields unless explicitly enabled."""
+
+    if key == "evidence_text" and not RESPONSE_INCLUDE_EVIDENCE_TEXT:
+        return None
+    if key == "legacy_id" and not RESPONSE_INCLUDE_LEGACY_IDS:
+        return None
+    if key == "source_file" and not RESPONSE_INCLUDE_SOURCE_FILE:
+        return None
+    return value
+
+
 def build_response_payload(result: FinalUBOResult) -> dict[str, Any]:
     """Translate internal schema objects to the stable frontend response shape."""
 
@@ -4707,11 +4913,11 @@ def build_response_payload(result: FinalUBOResult) -> dict[str, Any]:
             "jurisdiction": entity.jurisdiction,
             "registration_number": entity.registration_number,
             "address": entity.address,
-            "source_file": entity.source_file,
+            "source_file": maybe_public_field("source_file", entity.source_file),
             "page": entity.page,
-            "evidence_text": entity.evidence_text,
+            "evidence_text": maybe_public_field("evidence_text", entity.evidence_text),
             "confidence": entity.confidence,
-            "legacy_id": entity.entity_id,
+            "legacy_id": maybe_public_field("legacy_id", entity.entity_id),
         }
         for entity in result.entities
     ]
@@ -4741,11 +4947,11 @@ def build_response_payload(result: FinalUBOResult) -> dict[str, Any]:
                 "type": relationship.relationship_type,
                 "ownership_percent": relationship.ownership_percent,
                 "ownership_basis": relationship.ownership_basis,
-                "source_file": relationship.source_file,
+                "source_file": maybe_public_field("source_file", relationship.source_file),
                 "page": relationship.page,
-                "evidence_text": relationship.evidence_text,
+                "evidence_text": maybe_public_field("evidence_text", relationship.evidence_text),
                 "confidence": relationship.confidence,
-                "legacy_id": relationship.relationship_id,
+                "legacy_id": maybe_public_field("legacy_id", relationship.relationship_id),
             }
         )
 
@@ -4783,6 +4989,15 @@ def require_api_key(
         raise HTTPException(status_code=401, detail="Invalid or missing API key")
 
 
+def require_debug_access(x_debug_token: str | None = Header(default=None, alias="X-Debug-Token")) -> None:
+    """Disable high-risk debug surfaces unless operators explicitly opt in."""
+
+    if not DEBUG_ENDPOINTS_ENABLED:
+        raise HTTPException(status_code=404, detail="Not found.")
+    if DEBUG_ENDPOINTS_TOKEN and not (x_debug_token and secrets.compare_digest(x_debug_token.strip(), DEBUG_ENDPOINTS_TOKEN)):
+        raise HTTPException(status_code=403, detail="Invalid or missing debug token.")
+
+
 def validate_upload(file: UploadFile, raw: bytes) -> None:
     filename = file.filename or ""
     content_type = (file.content_type or "").lower()
@@ -4791,13 +5006,13 @@ def validate_upload(file: UploadFile, raw: bytes) -> None:
     if not filename.strip():
         raise HTTPException(status_code=400, detail="Uploaded file is missing a filename.")
     if not raw:
-        raise HTTPException(status_code=400, detail=f"Uploaded file '{filename}' is empty.")
+        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
     if len(raw) > MAX_UPLOAD_SIZE_BYTES:
-        raise HTTPException(status_code=413, detail=f"Uploaded file '{filename}' exceeds the maximum allowed size.")
+        raise HTTPException(status_code=413, detail="Uploaded file exceeds the maximum allowed size.")
     if ext not in ALLOWED_EXTENSIONS:
-        raise HTTPException(status_code=415, detail=f"Uploaded file '{filename}' has an unsupported file type.")
+        raise HTTPException(status_code=415, detail="Uploaded file has an unsupported file type.")
     if content_type and content_type not in ALLOWED_CONTENT_TYPES and not content_type.startswith("text/"):
-        raise HTTPException(status_code=415, detail=f"Uploaded file '{filename}' has an unsupported content type.")
+        raise HTTPException(status_code=415, detail="Uploaded file has an unsupported content type.")
 
 
 async def read_upload_bytes(file: UploadFile) -> bytes:
@@ -4837,86 +5052,34 @@ async def extract_payload_from_uploads(file_payloads: list[UploadedFilePayload])
     processing_errors: list[dict[str, Any]] = []
     found_extractable_segments = False
     all_segments: list[DocumentSegment] = []
-    for uploaded_file in file_payloads:
-        raw = uploaded_file.raw
-        filename = uploaded_file.filename
-        content_type = uploaded_file.content_type
-        log_event(
-            logging.INFO,
-            f"Processing upload '{filename.lower()}' ({len(raw)} bytes)",
-            step="upload_validate",
-            status="ok",
-        )
-        plan = route_uploaded_file(raw, filename, content_type)
-        if not plan.segments and not plan.visual_pages:
-            continue
+    try:
+        for uploaded_file in file_payloads:
+            raw = uploaded_file.raw
+            filename = uploaded_file.filename
+            content_type = uploaded_file.content_type
+            log_event(
+                logging.INFO,
+                f"Processing upload (bytes={len(raw)})",
+                step="upload_validate",
+                status="ok",
+            )
+            plan = route_uploaded_file(raw, filename, content_type)
+            uploaded_file.raw = b""
+            if not plan.segments and not plan.visual_pages:
+                continue
 
-        found_extractable_segments = True
-        all_segments.extend(plan.segments)
-        filtered_segments = plan.relevant_segments or plan.segments
+            found_extractable_segments = True
+            all_segments.extend(plan.segments)
+            filtered_segments = plan.relevant_segments or plan.segments
 
-        if plan.pipeline in {"vision", "hybrid"}:
-            try:
-                result = await process_single_document_call(filtered_segments, plan.visual_pages)
-            except HTTPException as exc:
-                if exc.status_code == 502 and exc.detail == "Invalid upstream response." and filtered_segments:
-                    log_event(
-                        logging.INFO,
-                        f"{plan.pipeline.capitalize()} extraction failed validation; falling back to chunked text analysis",
-                        step="strategy_fallback",
-                        status="fallback",
-                    )
-                    try:
-                        result = await process_chunked_document_call(filtered_segments)
-                    except HTTPException as fallback_exc:
-                        if fallback_exc.status_code in {429, 502, 503, 504}:
-                            processing_errors.append(serialize_processing_error(fallback_exc, default_stage="entity_extraction"))
-                            log_event(
-                                logging.WARNING,
-                                "Chunked text fallback also failed; returning partial multimodal result",
-                                step="partial_fallback",
-                                status="fallback",
-                                upstream_service=getattr(fallback_exc, "upstream_service", "openai"),
-                                details=str(fallback_exc.detail),
-                            )
-                            continue
-                        raise
-                elif exc.status_code in {429, 502, 503, 504}:
-                    processing_errors.append(serialize_processing_error(exc, default_stage="entity_extraction"))
-                    log_event(
-                        logging.WARNING,
-                        "Continuing with partial result after multimodal upstream failure",
-                        step="partial_fallback",
-                        status="fallback",
-                        upstream_service=getattr(exc, "upstream_service", "openai"),
-                        details=str(exc.detail),
-                    )
-                    continue
-                else:
-                    raise
-        else:
-            strategy, metrics = choose_processing_strategy(filtered_segments)
-            single_call_input = build_single_call_input(filtered_segments)
-            if strategy == "single_call" and single_call_payload_too_large(single_call_input):
-                log_event(
-                    logging.INFO,
-                    (
-                        f"Single-call input exceeded safe limit; falling back to chunked "
-                        f"(relevant_chars={metrics.relevant_char_count}, segments={metrics.segment_count})"
-                    ),
-                    step="strategy_fallback",
-                    status="fallback",
-                )
-                strategy = "chunked"
-
-            if strategy == "single_call":
+            if plan.pipeline in {"vision", "hybrid"}:
                 try:
-                    result = await process_single_document_call(filtered_segments)
+                    result = await process_single_document_call(filtered_segments, plan.visual_pages)
                 except HTTPException as exc:
-                    if exc.status_code == 502 and exc.detail == "Invalid upstream response.":
+                    if exc.status_code == 502 and exc.detail == "Invalid upstream response." and filtered_segments:
                         log_event(
                             logging.INFO,
-                            "Single-call extraction failed validation; falling back to chunked",
+                            f"{plan.pipeline.capitalize()} extraction failed validation; falling back to chunked text analysis",
                             step="strategy_fallback",
                             status="fallback",
                         )
@@ -4927,7 +5090,7 @@ async def extract_payload_from_uploads(file_payloads: list[UploadedFilePayload])
                                 processing_errors.append(serialize_processing_error(fallback_exc, default_stage="entity_extraction"))
                                 log_event(
                                     logging.WARNING,
-                                    "Chunked fallback also failed; returning partial text result",
+                                    "Chunked text fallback also failed; returning partial multimodal result",
                                     step="partial_fallback",
                                     status="fallback",
                                     upstream_service=getattr(fallback_exc, "upstream_service", "openai"),
@@ -4939,7 +5102,7 @@ async def extract_payload_from_uploads(file_payloads: list[UploadedFilePayload])
                         processing_errors.append(serialize_processing_error(exc, default_stage="entity_extraction"))
                         log_event(
                             logging.WARNING,
-                            "Continuing with partial result after text extraction upstream failure",
+                            "Continuing with partial result after multimodal upstream failure",
                             step="partial_fallback",
                             status="fallback",
                             upstream_service=getattr(exc, "upstream_service", "openai"),
@@ -4949,23 +5112,79 @@ async def extract_payload_from_uploads(file_payloads: list[UploadedFilePayload])
                     else:
                         raise
             else:
-                try:
-                    result = await process_chunked_document_call(filtered_segments)
-                except HTTPException as exc:
-                    if exc.status_code in {429, 502, 503, 504}:
-                        processing_errors.append(serialize_processing_error(exc, default_stage="entity_extraction"))
-                        log_event(
-                            logging.WARNING,
-                            "Continuing with partial result after chunked upstream failure",
-                            step="partial_fallback",
-                            status="fallback",
-                            upstream_service=getattr(exc, "upstream_service", "openai"),
-                            details=str(exc.detail),
-                        )
-                        continue
-                    raise
+                strategy, metrics = choose_processing_strategy(filtered_segments)
+                single_call_input = build_single_call_input(filtered_segments)
+                if strategy == "single_call" and single_call_payload_too_large(single_call_input):
+                    log_event(
+                        logging.INFO,
+                        (
+                            f"Single-call input exceeded safe limit; falling back to chunked "
+                            f"(relevant_chars={metrics.relevant_char_count}, segments={metrics.segment_count})"
+                        ),
+                        step="strategy_fallback",
+                        status="fallback",
+                    )
+                    strategy = "chunked"
 
-        extracted_results.append(result)
+                if strategy == "single_call":
+                    try:
+                        result = await process_single_document_call(filtered_segments)
+                    except HTTPException as exc:
+                        if exc.status_code == 502 and exc.detail == "Invalid upstream response.":
+                            log_event(
+                                logging.INFO,
+                                "Single-call extraction failed validation; falling back to chunked",
+                                step="strategy_fallback",
+                                status="fallback",
+                            )
+                            try:
+                                result = await process_chunked_document_call(filtered_segments)
+                            except HTTPException as fallback_exc:
+                                if fallback_exc.status_code in {429, 502, 503, 504}:
+                                    processing_errors.append(serialize_processing_error(fallback_exc, default_stage="entity_extraction"))
+                                    log_event(
+                                        logging.WARNING,
+                                        "Chunked fallback also failed; returning partial text result",
+                                        step="partial_fallback",
+                                        status="fallback",
+                                        upstream_service=getattr(fallback_exc, "upstream_service", "openai"),
+                                        details=str(fallback_exc.detail),
+                                    )
+                                    continue
+                                raise
+                        elif exc.status_code in {429, 502, 503, 504}:
+                            processing_errors.append(serialize_processing_error(exc, default_stage="entity_extraction"))
+                            log_event(
+                                logging.WARNING,
+                                "Continuing with partial result after text extraction upstream failure",
+                                step="partial_fallback",
+                                status="fallback",
+                                upstream_service=getattr(exc, "upstream_service", "openai"),
+                                details=str(exc.detail),
+                            )
+                            continue
+                        else:
+                            raise
+                else:
+                    try:
+                        result = await process_chunked_document_call(filtered_segments)
+                    except HTTPException as exc:
+                        if exc.status_code in {429, 502, 503, 504}:
+                            processing_errors.append(serialize_processing_error(exc, default_stage="entity_extraction"))
+                            log_event(
+                                logging.WARNING,
+                                "Continuing with partial result after chunked upstream failure",
+                                step="partial_fallback",
+                                status="fallback",
+                                upstream_service=getattr(exc, "upstream_service", "openai"),
+                                details=str(exc.detail),
+                            )
+                            continue
+                        raise
+
+            extracted_results.append(result)
+    finally:
+        clear_uploaded_file_payloads(file_payloads)
 
     if not found_extractable_segments:
         raise HTTPException(status_code=400, detail="No extractable content found in uploaded files.")
@@ -5011,20 +5230,24 @@ async def extract_payload_from_uploads(file_payloads: list[UploadedFilePayload])
 
 @app.post("/extract", dependencies=[Depends(require_api_key)])
 async def extract(files: list[UploadFile] = File(...)):
+    purge_expired_jobs()
     file_payloads: list[UploadedFilePayload] = []
-    for uploaded_file in files:
-        raw = await read_upload_bytes(uploaded_file)
-        validate_upload(uploaded_file, raw)
-        file_payloads.append(
-            UploadedFilePayload(
-                filename=uploaded_file.filename or "",
-                content_type=(uploaded_file.content_type or "").lower(),
-                raw=raw,
+    try:
+        for uploaded_file in files:
+            raw = await read_upload_bytes(uploaded_file)
+            validate_upload(uploaded_file, raw)
+            file_payloads.append(
+                UploadedFilePayload(
+                    filename=uploaded_file.filename or "",
+                    content_type=(uploaded_file.content_type or "").lower(),
+                    raw=raw,
+                )
             )
-        )
-    payload = await extract_payload_from_uploads(file_payloads)
-    log_event(logging.INFO, "Extraction completed", step="response", status="ok")
-    return JSONResponse(payload, headers={REQUEST_ID_HEADER: request_id_ctx.get()})
+        payload = await extract_payload_from_uploads(file_payloads)
+        log_event(logging.INFO, "Extraction completed", step="response", status="ok")
+        return JSONResponse(payload, headers={REQUEST_ID_HEADER: request_id_ctx.get()})
+    finally:
+        clear_uploaded_file_payloads(file_payloads)
 
 
 async def process_extraction_job(job_id: str, file_payloads: list[UploadedFilePayload], request_id: str) -> None:
@@ -5066,6 +5289,7 @@ async def process_extraction_job(job_id: str, file_payloads: list[UploadedFilePa
             exc_info=True,
         )
     finally:
+        clear_uploaded_file_payloads(file_payloads)
         request_id_ctx.reset(request_token)
         request_method_ctx.reset(method_token)
         request_path_ctx.reset(path_token)
@@ -5073,6 +5297,7 @@ async def process_extraction_job(job_id: str, file_payloads: list[UploadedFilePa
 
 @app.post("/jobs", dependencies=[Depends(require_api_key)])
 async def create_job(request: Request, files: list[UploadFile] = File(...)):
+    purge_expired_jobs()
     if not files:
         raise HTTPException(status_code=400, detail="No files uploaded.")
 
@@ -5114,6 +5339,7 @@ async def create_job(request: Request, files: list[UploadFile] = File(...)):
 
 @app.get("/jobs/{job_id}", dependencies=[Depends(require_api_key)])
 async def get_job(job_id: str):
+    purge_expired_jobs()
     job = extraction_jobs.get(job_id)
     if job is None:
         raise HTTPException(status_code=404, detail="Job not found.")
@@ -5136,20 +5362,27 @@ def upstream_health() -> dict[str, Any]:
     if last_failure_at and openai_state.get("consecutive_failures", 0) >= UPSTREAM_FAILURE_THRESHOLD:
         circuit_open = (time.time() - last_failure_at) <= UPSTREAM_CIRCUIT_OPEN_SECONDS
     reachable = None if not configured else (False if circuit_open else bool(openai_state.get("reachable", True)))
+    public_state = {
+        "configured": configured,
+        "reachable": reachable,
+        "circuit_open": circuit_open,
+    }
+    if HEALTH_DETAILS_ENABLED:
+        public_state.update(
+            {
+                "consecutive_failures": openai_state.get("consecutive_failures"),
+                "last_error_type": openai_state.get("last_error_type"),
+                "last_status_code": openai_state.get("last_status_code"),
+                "last_failure_at": openai_state.get("last_failure_at"),
+            }
+        )
     return {
         "status": "ok" if configured and not circuit_open else "degraded",
-        "upstreams": {
-            "openai": {
-                **openai_state,
-                "configured": configured,
-                "reachable": reachable,
-                "circuit_open": circuit_open,
-            }
-        },
+        "upstreams": {"openai": public_state},
     }
 
 
-@app.post("/debug/pipeline", dependencies=[Depends(require_api_key)])
+@app.post("/debug/pipeline", dependencies=[Depends(require_api_key), Depends(require_debug_access)])
 async def debug_pipeline(stage: str = "ingestion", files: list[UploadFile] = File(...)):
     if not files:
         raise HTTPException(status_code=400, detail="No files uploaded.")
