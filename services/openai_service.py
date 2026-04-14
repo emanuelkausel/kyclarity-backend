@@ -11,7 +11,7 @@ from collections import defaultdict
 from typing import Any
 
 from fastapi import HTTPException
-from openai import APIStatusError, OpenAI
+from openai import APIStatusError, OpenAI, OpenAIError
 
 from config.runtime import (
     OPENAI_MAX_BASE64_BYTES,
@@ -29,7 +29,38 @@ from domain.logging_utils import log_event
 from domain.privacy import sanitize_text_for_logs
 from services.cache_service import extract_base64_bytes_from_data_url
 
-client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
+_openai_client: OpenAI | None = None
+
+
+def get_openai_client() -> OpenAI:
+    """Lazily build the upstream client so process startup never depends on the OpenAI key.
+
+    The backend must be able to boot, serve health endpoints, and report a
+    degraded configuration state even when the OpenAI credential is absent.
+    Eager client construction at import time turns a recoverable config issue
+    into a hard process crash during deploy.
+    """
+
+    global _openai_client
+    if _openai_client is not None:
+        return _openai_client
+
+    api_key = os.getenv("OPENAI_API_KEY")
+    if not api_key:
+        raise OpenAIError("OPENAI_API_KEY environment variable is required for upstream extraction.")
+
+    _openai_client = OpenAI(api_key=api_key)
+    return _openai_client
+
+
+class _LazyOpenAIClientProxy:
+    """Keep backward-compatible `client.responses.create` access without eager initialization."""
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(get_openai_client(), name)
+
+
+client = _LazyOpenAIClientProxy()
 
 upstream_health_state: dict[str, dict[str, Any]] = defaultdict(
     lambda: {
