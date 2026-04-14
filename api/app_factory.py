@@ -4,6 +4,8 @@ This module keeps framework wiring separate from the extraction and graph
 processing code so the runtime entrypoint stays thin and easy to reason about.
 """
 
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
@@ -19,10 +21,23 @@ from services.backend_service import (
 )
 
 
+@asynccontextmanager
+async def app_lifespan(_: FastAPI):
+    """Run startup hooks in a version-compatible way.
+
+    Render may resolve a different FastAPI minor version than local development.
+    Using lifespan avoids depending on `add_event_handler`, which is not
+    consistently available across all installed versions.
+    """
+
+    await startup_event()
+    yield
+
+
 def create_app() -> FastAPI:
     """Create the FastAPI app with middleware, routes, and handlers."""
 
-    app = FastAPI(title="KYClarity Ultra-Fast KYC Backend")
+    app = FastAPI(title="KYClarity Ultra-Fast KYC Backend", lifespan=app_lifespan)
     app.add_middleware(RequestContextMiddleware)
     app.add_middleware(
         CORSMiddleware,
@@ -32,7 +47,6 @@ def create_app() -> FastAPI:
         allow_headers=["*"],
         expose_headers=["X-Request-ID"],
     )
-    app.add_event_handler("startup", startup_event)
     register_error_handlers(app)
     app.include_router(extract_router)
     app.include_router(jobs_router)
