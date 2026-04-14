@@ -10,23 +10,18 @@ from __future__ import annotations
 from collections import defaultdict
 from typing import Any
 
+from domain.deduplication import normalize_relationship
+from domain.normalization import canonicalize_name, company_core_name, confidence_rank
+from domain.target_resolution import resolve_target_entity
 from schemas import Entity, Relationship, UBOAnalysis
 
 
-def _core():
-    from services import backend_service as core
-
-    return core
-
-
 def add_fn_ambiguity_notes(entities: list[Entity], ambiguities: list[str]) -> list[str]:
-    core = _core()
-
     grouped: dict[str, set[str]] = defaultdict(set)
     for entity in entities:
         if entity.entity_type != "company":
             continue
-        grouped[core.company_core_name(entity.name)].add(entity.registration_number or "")
+        grouped[company_core_name(entity.name)].add(entity.registration_number or "")
     notes = list(ambiguities)
     for core_name, reg_numbers in grouped.items():
         meaningful = {value for value in reg_numbers if value}
@@ -46,11 +41,9 @@ def make_ubo_item(
     confidence: str,
     is_fallback_ubo: bool = False,
 ) -> dict[str, Any]:
-    core = _core()
-
     return {
         "person_name": person_name,
-        "canonical_name": core.canonicalize_name(person_name),
+        "canonical_name": canonicalize_name(person_name),
         "total_effective_ownership_percent": round(percent, 4) if percent is not None else None,
         "control_basis": [control_basis],
         "chains": sorted(set(chains)),
@@ -68,19 +61,17 @@ def build_ubo_analysis(
 ) -> Any:
     """Derive UBOs deterministically from the normalized relationship graph."""
 
-    core = _core()
-
     entity_by_name = {entity.name: entity for entity in entities}
     incoming_ownership: dict[str, list[Relationship]] = defaultdict(list)
     outgoing_role_edges: dict[str, list[Relationship]] = defaultdict(list)
     for relationship in relationships:
-        normalized = core.normalize_relationship(relationship)
+        normalized = normalize_relationship(relationship)
         if normalized.relationship_type == "owns" and normalized.ownership_percent is not None:
             incoming_ownership[normalized.to_entity_name].append(normalized)
         else:
             outgoing_role_edges[normalized.from_entity_name].append(normalized)
 
-    target_entity = core.resolve_target_entity(entities, relationships)
+    target_entity = resolve_target_entity(entities, relationships)
     chains: list[dict[str, Any]] = []
     ownership_totals: defaultdict[str, float] = defaultdict(float)
     ownership_chain_strings: defaultdict[str, list[str]] = defaultdict(list)
@@ -118,9 +109,7 @@ def build_ubo_analysis(
             else:
                 if owner_entity.entity_type in {"foundation", "trust"}:
                     existing = foundation_exposure.get(owner_name)
-                    foundation_exposure[owner_name] = (
-                        effective_percent if existing is None else max(existing, effective_percent)
-                    )
+                    foundation_exposure[owner_name] = effective_percent if existing is None else max(existing, effective_percent)
                 walk_ownership(owner_name, effective_percent, next_path, visited)
 
     if target_entity:
@@ -162,10 +151,10 @@ def build_ubo_analysis(
             relevant_foundations.add(foundation_name)
     for foundation_name in relevant_foundations:
         for relationship in relationships:
-            normalized = core.normalize_relationship(relationship)
+            normalized = normalize_relationship(relationship)
             if normalized.relationship_type not in foundation_role_types:
                 continue
-            if core.canonicalize_name(normalized.to_entity_name) != core.canonicalize_name(foundation_name):
+            if canonicalize_name(normalized.to_entity_name) != canonicalize_name(foundation_name):
                 continue
             person = entity_by_name.get(normalized.from_entity_name)
             if not person or person.entity_type != "person":
@@ -196,13 +185,13 @@ def build_ubo_analysis(
     control_ubos: list[dict[str, Any]] = []
     control_role_types = {"controls", "general_partner_of"}
     for relationship in relationships:
-        normalized = core.normalize_relationship(relationship)
+        normalized = normalize_relationship(relationship)
         if normalized.relationship_type not in control_role_types:
             continue
         person = entity_by_name.get(normalized.from_entity_name)
         if not person or person.entity_type != "person":
             continue
-        if target_entity and core.canonicalize_name(normalized.to_entity_name) != core.canonicalize_name(target_entity.name):
+        if target_entity and canonicalize_name(normalized.to_entity_name) != canonicalize_name(target_entity.name):
             continue
         chain_str = f"{person.name} -> {normalized.to_entity_name}"
         control_chain_strings[person.name].append(chain_str)
@@ -226,13 +215,13 @@ def build_ubo_analysis(
 
     if target_entity:
         for relationship in relationships:
-            normalized = core.normalize_relationship(relationship)
+            normalized = normalize_relationship(relationship)
             if normalized.relationship_type not in control_role_types:
                 continue
             controller_entity = entity_by_name.get(normalized.from_entity_name)
             if not controller_entity or controller_entity.entity_type != "company":
                 continue
-            if core.canonicalize_name(normalized.to_entity_name) != core.canonicalize_name(target_entity.name):
+            if canonicalize_name(normalized.to_entity_name) != canonicalize_name(target_entity.name):
                 continue
             for owner_rel in incoming_ownership.get(controller_entity.name, []):
                 owner_person = entity_by_name.get(owner_rel.from_entity_name)
@@ -260,17 +249,14 @@ def build_ubo_analysis(
                     )
                 )
 
-    seen_ubo_keys = {
-        core.canonicalize_name(item["person_name"])
-        for item in ownership_ubos + foundation_ubos + control_ubos
-    }
+    seen_ubo_keys = {canonicalize_name(item["person_name"]) for item in ownership_ubos + foundation_ubos + control_ubos}
     fallback_ubos: list[dict[str, Any]] = []
     if not seen_ubo_keys and target_entity:
         for relationship in relationships:
-            normalized = core.normalize_relationship(relationship)
+            normalized = normalize_relationship(relationship)
             if normalized.relationship_type != "managing_director_of":
                 continue
-            if core.canonicalize_name(normalized.to_entity_name) != core.canonicalize_name(target_entity.name):
+            if canonicalize_name(normalized.to_entity_name) != canonicalize_name(target_entity.name):
                 continue
             person = entity_by_name.get(normalized.from_entity_name)
             if not person or person.entity_type != "person":
@@ -297,7 +283,7 @@ def build_ubo_analysis(
     all_ubo_items = ownership_ubos + foundation_ubos + control_ubos + fallback_ubos
     deduped_ubo_items: dict[str, dict[str, Any]] = {}
     for item in all_ubo_items:
-        key = core.canonicalize_name(item["person_name"])
+        key = canonicalize_name(item["person_name"])
         if key not in deduped_ubo_items:
             deduped_ubo_items[key] = item
             continue
@@ -307,7 +293,7 @@ def build_ubo_analysis(
             current["total_effective_ownership_percent"] = item["total_effective_ownership_percent"]
         current["is_fallback_ubo"] = current["is_fallback_ubo"] and item["is_fallback_ubo"]
         current["control_basis"] = sorted(set(current["control_basis"] + item["control_basis"]))
-        if core.confidence_rank(item["confidence"]) > core.confidence_rank(current["confidence"]):
+        if confidence_rank(item["confidence"]) > confidence_rank(current["confidence"]):
             current["confidence"] = item["confidence"]
 
     notes: list[str] = []

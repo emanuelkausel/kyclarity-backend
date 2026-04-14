@@ -690,14 +690,6 @@ def build_json_schema(schema_model: type[BaseModel], schema_name: str) -> dict[s
 # coherent ownership graph. This is where the backend enforces stable IDs,
 # dedupe, endpoint repair, percentage precedence, and final graph consistency.
 #
-def resolve_company_entity(entities: list[Entity]) -> Entity | None:
-    companies = [entity for entity in entities if entity.entity_type == "company"]
-    if not companies:
-        return None
-    companies.sort(key=lambda entity: (entity.registration_number is not None, len(entity.evidence_text), confidence_rank(entity.confidence)), reverse=True)
-    return companies[0]
-
-
 def ensure_address_entities(entities: list[Entity]) -> list[Entity]:
     """Materialize address entities for structured `registered_at` edges.
 
