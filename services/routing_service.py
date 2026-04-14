@@ -2,9 +2,9 @@
 
 The functions in this module decide which segments are worth sending to the
 LLM, when chunking is necessary, and when deterministic parser-first output is
-already strong enough. Implementations continue to resolve complex helper
-dependencies via the backend-service facade to preserve behavior and test
-patchability.
+already strong enough. Utility-style routing heuristics are imported directly;
+the parser-first extraction block still uses the backend facade while the
+remaining dependencies are extracted incrementally.
 """
 
 from __future__ import annotations
@@ -12,6 +12,28 @@ from __future__ import annotations
 import hashlib
 import logging
 import re
+
+from config.runtime import (
+    CHUNK_CHAR_LIMIT,
+    CHUNK_OVERLAP_CHARS,
+    CHUNK_TARGET_CHARS,
+    COMPLEXITY_THRESHOLD,
+    OCR_NOISE_THRESHOLD,
+    OPENAI_INCLUDE_SOURCE_METADATA,
+    PRIVACY_STRICT_MINIMIZATION,
+    ProcessingStrategyMetrics,
+    SINGLE_CALL_MAX_PAGES,
+    SINGLE_CALL_MAX_RELEVANT_CHARS,
+    SINGLE_CALL_MAX_SEGMENTS,
+    STRICT_LLM_MAX_CHARS,
+    STRICT_LLM_MAX_SEGMENTS,
+    DocumentChunk,
+    DocumentSegment,
+)
+from domain.logging_utils import log_event
+from domain.normalization import normalize_whitespace
+from services.ingestion_service import collect_document_text
+from services.parser_service import extract_ownership_row_hints, has_register_ownership_markers
 
 
 def _core():
@@ -23,8 +45,7 @@ def _core():
 def score_segment_relevance(segment) -> int:
     """Cheap relevance scoring used to avoid wasting model calls on obvious noise."""
 
-    core = _core()
-    text = core.normalize_whitespace(segment.text).lower()
+    text = normalize_whitespace(segment.text).lower()
     if not text:
         return 0
 
@@ -56,9 +77,9 @@ def score_segment_relevance(segment) -> int:
         score += 3
     if re.search(r"\b\d{1,3}(?:[.,]\d+)?\s*(percent|%)\b", text):
         score += 2
-    if core.extract_ownership_row_hints(segment.text):
+    if extract_ownership_row_hints(segment.text):
         score += 4
-    if core.has_register_ownership_markers(segment.text):
+    if has_register_ownership_markers(segment.text):
         score += 4
     if re.search(r"\b(?:eur|usd|chf|gbp|€)\b", text) and re.search(r"\d[.\s,'’]\d{3}", text):
         score += 2
@@ -72,12 +93,11 @@ def score_segment_relevance(segment) -> int:
 def filter_relevant_segments(segments: list) -> list:
     """Keep relevant segments conservatively; fall back to all segments on uncertainty."""
 
-    core = _core()
     relevant = [segment for segment in segments if score_segment_relevance(segment) > 0]
     if not relevant:
-        core.log_event(logging.INFO, "Segment pre-filter kept all segments", step="segment_filter", status="fallback")
+        log_event(logging.INFO, "Segment pre-filter kept all segments", step="segment_filter", status="fallback")
         return segments
-    core.log_event(
+    log_event(
         logging.INFO,
         f"Segment pre-filter kept {len(relevant)} of {len(segments)} segments",
         step="segment_filter",
@@ -87,7 +107,6 @@ def filter_relevant_segments(segments: list) -> list:
 
 
 def estimate_ocr_noise(segments: list) -> float:
-    core = _core()
     text = "\n".join(segment.text for segment in segments if segment.text).strip()
     if not text:
         return 0.0
@@ -117,14 +136,13 @@ def has_table_or_list_heaviness(segments: list) -> bool:
 
 
 def estimate_document_complexity(segments: list) -> float:
-    core = _core()
     if not segments:
         return 0.0
     normalized_lines = [
-        core.normalize_whitespace(line).lower()
+        normalize_whitespace(line).lower()
         for segment in segments
         for line in segment.text.splitlines()
-        if line.strip() and len(core.normalize_whitespace(line)) >= 40
+        if line.strip() and len(normalize_whitespace(line)) >= 40
     ]
     repeated_lines = len(normalized_lines) - len(set(normalized_lines))
     repeated_ratio = repeated_lines / max(len(normalized_lines), 1)
@@ -141,10 +159,9 @@ def estimate_document_complexity(segments: list) -> float:
 
 
 def collect_processing_strategy_metrics(segments: list):
-    core = _core()
     relevant_char_count = sum(len(segment.text) for segment in segments)
     page_count = len({segment.page for segment in segments if segment.page is not None})
-    return core.ProcessingStrategyMetrics(
+    return ProcessingStrategyMetrics(
         relevant_char_count=relevant_char_count,
         page_count=page_count,
         segment_count=len(segments),
@@ -156,30 +173,29 @@ def collect_processing_strategy_metrics(segments: list):
 def choose_processing_strategy(segments: list) -> tuple[str, object]:
     """Choose single-call versus chunked processing without involving another model."""
 
-    core = _core()
     metrics = collect_processing_strategy_metrics(segments)
     has_high_value_ownership = any(
-        core.extract_ownership_row_hints(segment.text) or core.has_register_ownership_markers(segment.text)
+        extract_ownership_row_hints(segment.text) or has_register_ownership_markers(segment.text)
         for segment in segments
     )
     table_heavy = has_table_or_list_heaviness(segments)
     chunked_reasons = [
-        metrics.relevant_char_count > core.SINGLE_CALL_MAX_RELEVANT_CHARS,
-        metrics.page_count > core.SINGLE_CALL_MAX_PAGES,
-        metrics.segment_count > core.SINGLE_CALL_MAX_SEGMENTS,
-        metrics.ocr_noise_score >= core.OCR_NOISE_THRESHOLD,
-        metrics.complexity_score >= core.COMPLEXITY_THRESHOLD,
+        metrics.relevant_char_count > SINGLE_CALL_MAX_RELEVANT_CHARS,
+        metrics.page_count > SINGLE_CALL_MAX_PAGES,
+        metrics.segment_count > SINGLE_CALL_MAX_SEGMENTS,
+        metrics.ocr_noise_score >= OCR_NOISE_THRESHOLD,
+        metrics.complexity_score >= COMPLEXITY_THRESHOLD,
         table_heavy,
     ]
     if (
         has_high_value_ownership
-        and metrics.relevant_char_count <= min(core.SINGLE_CALL_MAX_RELEVANT_CHARS, 5500)
+        and metrics.relevant_char_count <= min(SINGLE_CALL_MAX_RELEVANT_CHARS, 5500)
         and metrics.page_count <= 3
-        and metrics.ocr_noise_score < core.OCR_NOISE_THRESHOLD
+        and metrics.ocr_noise_score < OCR_NOISE_THRESHOLD
     ):
         chunked_reasons[-1] = False
     strategy = "chunked" if any(chunked_reasons) else "single_call"
-    core.log_event(
+    log_event(
         logging.INFO,
         (
             f"Strategy selected={strategy} "
@@ -194,9 +210,8 @@ def choose_processing_strategy(segments: list) -> tuple[str, object]:
 
 
 def build_segment_block(segment) -> str:
-    core = _core()
     marker_parts = []
-    if core.OPENAI_INCLUDE_SOURCE_METADATA and segment.source_file:
+    if OPENAI_INCLUDE_SOURCE_METADATA and segment.source_file:
         marker_parts.append(f"source_file={segment.source_file}")
     marker_parts.append(f"page={segment.page}" if segment.page is not None else "page=null")
     return f"[{' '.join(marker_parts)}]\n{segment.text.strip()}"
@@ -227,10 +242,9 @@ def prepare_segments_for_llm(
 ) -> list:
     """Define the privacy boundary for text forwarded to the LLM."""
 
-    core = _core()
     if not segments:
         return []
-    if not core.PRIVACY_STRICT_MINIMIZATION:
+    if not PRIVACY_STRICT_MINIMIZATION:
         return segments
 
     structured_classes = {
@@ -244,14 +258,14 @@ def prepare_segments_for_llm(
         segments,
         key=lambda segment: (
             score_segment_relevance(segment),
-            core.has_register_ownership_markers(segment.text),
-            bool(core.extract_ownership_row_hints(segment.text)),
+            has_register_ownership_markers(segment.text),
+            bool(extract_ownership_row_hints(segment.text)),
             -(segment.page or 0),
         ),
         reverse=True,
     )
-    max_segments = core.STRICT_LLM_MAX_SEGMENTS if document_class in structured_classes else max(core.STRICT_LLM_MAX_SEGMENTS, 6)
-    max_chars = core.STRICT_LLM_MAX_CHARS if document_class in structured_classes else max(core.STRICT_LLM_MAX_CHARS, 9000)
+    max_segments = STRICT_LLM_MAX_SEGMENTS if document_class in structured_classes else max(STRICT_LLM_MAX_SEGMENTS, 6)
+    max_chars = STRICT_LLM_MAX_CHARS if document_class in structured_classes else max(STRICT_LLM_MAX_CHARS, 9000)
 
     selected: list = []
     total_chars = 0
@@ -276,36 +290,33 @@ def should_deescalate_hybrid_to_text(
 ) -> bool:
     """Prefer text-only extraction when structured text already carries the key evidence."""
 
-    core = _core()
     if not segments or not visual_pages:
         return False
     if document_class not in {"corporate_register_excerpt", "shareholder_list", "share_capital_table", "partnership_register"}:
         return False
-    full_text = core.collect_document_text(segments)
+    full_text = collect_document_text(segments)
     ownership_segments = [
         segment
         for segment in segments
-        if core.has_register_ownership_markers(segment.text) or bool(core.extract_ownership_row_hints(segment.text))
+        if has_register_ownership_markers(segment.text) or bool(extract_ownership_row_hints(segment.text))
     ]
     return (
         len(ownership_segments) >= 1
-        and len(segments) <= core.STRICT_LLM_MAX_SEGMENTS
-        and len(full_text) <= core.STRICT_LLM_MAX_CHARS
+        and len(segments) <= STRICT_LLM_MAX_SEGMENTS
+        and len(full_text) <= STRICT_LLM_MAX_CHARS
     )
 
 
 def single_call_payload_too_large(input_text: str) -> bool:
-    core = _core()
-    return len(input_text) > min(core.CHUNK_CHAR_LIMIT, core.SINGLE_CALL_MAX_RELEVANT_CHARS + 1500)
+    return len(input_text) > min(CHUNK_CHAR_LIMIT, SINGLE_CALL_MAX_RELEVANT_CHARS + 1500)
 
 
 def compute_overlap(text: str, base_overlap_chars: int) -> int:
-    core = _core()
     overlap = max(120, min(base_overlap_chars, 180))
     tail = text[-300:]
     if not tail:
         return overlap
-    if core.extract_ownership_row_hints(tail) or len(re.findall(r"\d{1,3}(?:[.,]\d+)?\s*%", tail)) >= 2:
+    if extract_ownership_row_hints(tail) or len(re.findall(r"\d{1,3}(?:[.,]\d+)?\s*%", tail)) >= 2:
         return min(overlap + 100, 280)
     if not re.search(r"[.!?]\s+[A-Z(\"\[]", tail) or re.search(r"[:;]\s*$", tail):
         return min(overlap + 80, 260)
@@ -317,7 +328,6 @@ def compute_overlap(text: str, base_overlap_chars: int) -> int:
 def split_text_for_chunking(text: str) -> list[str]:
     """Split on readable boundaries while protecting ownership-heavy blocks."""
 
-    core = _core()
     blocks = [part.strip() for part in re.split(r"\n\s*\n", text) if part.strip()]
     if not blocks:
         return [text.strip()]
@@ -325,7 +335,7 @@ def split_text_for_chunking(text: str) -> list[str]:
     current_group: list[str] = []
     current_has_ownership = False
     for block in blocks:
-        block_has_ownership = bool(core.extract_ownership_row_hints(block)) or len(
+        block_has_ownership = bool(extract_ownership_row_hints(block)) or len(
             re.findall(r"\d{1,3}(?:[.,]\d+)?\s*%", block)
         ) >= 2
         if current_group and not (current_has_ownership or block_has_ownership):
@@ -347,18 +357,17 @@ def split_text_for_chunking(text: str) -> list[str]:
 
 
 def dedupe_chunks(chunks: list) -> list:
-    core = _core()
     seen: set[str] = set()
     deduped: list = []
     for chunk in chunks:
-        normalized = core.normalize_whitespace(chunk.text).lower()
+        normalized = normalize_whitespace(chunk.text).lower()
         digest = hashlib.sha256(normalized.encode("utf-8")).hexdigest()
         if digest in seen:
             continue
         seen.add(digest)
         deduped.append(chunk)
     if len(deduped) != len(chunks):
-        core.log_event(
+        log_event(
             logging.INFO,
             f"Suppressed {len(chunks) - len(deduped)} duplicate chunks",
             step="chunk_dedupe",
@@ -376,21 +385,20 @@ def adaptive_chunk_segments(
 ) -> list:
     """Create chunks that balance coherence, provenance, and token efficiency."""
 
-    core = _core()
     total_chars = sum(len(segment.text or "") for segment in segments)
     if (
         segments
         and total_chars <= int(target_chars * 1.2)
-        and any(core.has_register_ownership_markers(segment.text) or core.extract_ownership_row_hints(segment.text) for segment in segments)
+        and any(has_register_ownership_markers(segment.text) or extract_ownership_row_hints(segment.text) for segment in segments)
     ):
         chunk_text = "\n\n".join(build_segment_block(segment) for segment in segments if segment.text.strip()).strip()
         if chunk_text:
-            chunk = core.DocumentChunk(
+            chunk = DocumentChunk(
                 source_file=segments[0].source_file,
                 page=segments[0].page,
                 text=chunk_text,
             )
-            core.log_event(logging.INFO, "Created 1 ownership-preserving chunk", step="chunk_text", status="ok")
+            log_event(logging.INFO, "Created 1 ownership-preserving chunk", step="chunk_text", status="ok")
             return [chunk]
 
     chunks: list = []
@@ -408,7 +416,7 @@ def adaptive_chunk_segments(
             current_parts = []
             current_len = 0
             return
-        chunks.append(core.DocumentChunk(source_file=current_source, page=current_page, text=chunk_text))
+        chunks.append(DocumentChunk(source_file=current_source, page=current_page, text=chunk_text))
         overlap_len = compute_overlap(chunk_text, overlap_chars)
         overlap_text = chunk_text[-overlap_len:].strip() if overlap_len > 0 else ""
         current_parts = [overlap_text] if overlap_text else []
@@ -422,7 +430,7 @@ def adaptive_chunk_segments(
             if not block:
                 continue
             block_text = build_segment_block(
-                core.DocumentSegment(source_file=segment.source_file, page=segment.page, text=block)
+                DocumentSegment(source_file=segment.source_file, page=segment.page, text=block)
             )
             block_len = len(block_text)
             if current_parts and current_len + block_len > max_chars:
