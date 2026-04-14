@@ -71,6 +71,7 @@ CURRENCY_SYMBOL_TO_CODE = {
 GENERIC_CURRENCY_PATTERN = re.compile(
     r"\b(EUR|USD|CHF|GBP|PLN|CZK|HUF|AUD|CAD|JPY|SEK|NOK|DKK|RON|BGN|RSD|TRY|CNY|HKD|SGD)\b|[€$£]"
 )
+SUPPORTED_CURRENCY_PATTERN = r"(?:EUR|USD|CHF|GBP|PLN|CZK|HUF|AUD|CAD|JPY|SEK|NOK|DKK|RON|BGN|RSD|TRY|CNY|HKD|SGD|[€$£])"
 
 
 class SegmentLike(Protocol):
@@ -307,8 +308,8 @@ def extract_money_amount_candidates(value: str | None) -> list[ParsedMoneyAmount
     candidates: list[ParsedMoneyAmount] = []
     seen: set[tuple[Decimal, str | None, str]] = set()
     patterns = [
-        rf"(?P<currency>[A-Z]{{3}}|[€$£])\s*(?P<amount>{amount_pattern})",
-        rf"(?P<amount>{amount_pattern})\s*(?P<currency>[A-Z]{{3}}|[€$£])",
+        rf"(?P<currency>{SUPPORTED_CURRENCY_PATTERN})\s*(?P<amount>{amount_pattern})",
+        rf"(?P<amount>{amount_pattern})\s*(?P<currency>{SUPPORTED_CURRENCY_PATTERN})",
     ]
 
     for pattern in patterns:
@@ -399,8 +400,8 @@ def parse_contribution_line_amount(value: str | None) -> ParsedMoneyAmount | Non
     if not text:
         return None
     terminal_patterns = (
-        r"((?:[A-Z]{3}|[€$£])\s*[0-9][0-9\s.'’,]*(?:[.,]\d{2})?)\s*$",
-        r"([0-9][0-9\s.'’,]*(?:[.,]\d{2})?\s*(?:[A-Z]{3}|[€$£]))\s*$",
+        rf"(({SUPPORTED_CURRENCY_PATTERN})\s*[0-9][0-9\s.'’,]*(?:[.,]\d{{2}})?)\s*$",
+        rf"([0-9][0-9\s.'’,]*(?:[.,]\d{{2}})?\s*({SUPPORTED_CURRENCY_PATTERN}))\s*$",
     )
     for pattern in terminal_patterns:
         match = re.search(pattern, text, re.I)

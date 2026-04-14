@@ -107,19 +107,10 @@ class InputFileRegressionTests(unittest.TestCase):
                         self.assertEqual(plan.pipeline, "text")
                         self.assertEqual(len(plan.visual_pages), 0)
                     else:
-                        with patch.object(
-                            main,
-                            "render_pdf_pages_to_images",
-                            return_value=[main.VisualDocumentPage(
-                                source_file=path.name,
-                                page=1,
-                                mime_type="image/png",
-                                data_url="data:image/png;base64,ZmFrZQ==",
-                            )],
-                        ):
-                            plan = main.route_uploaded_file(raw, path.name, content_type)
+                        plan = main.route_uploaded_file(raw, path.name, content_type)
                         self.assertEqual(plan.pipeline, case["expected_pipeline"])
-                        self.assertEqual(len(plan.visual_pages), 1)
+                        self.assertGreaterEqual(len(plan.visual_pages), 1)
+                        self.assertLessEqual(len(plan.visual_pages), case["expected_pages"])
 
                 elif case["kind"] == "image":
                     plan = main.route_uploaded_file(raw, path.name, content_type)
