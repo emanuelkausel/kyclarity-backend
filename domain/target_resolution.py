@@ -6,6 +6,8 @@ the document without depending on the backend orchestration facade.
 
 from __future__ import annotations
 
+from collections import defaultdict
+
 from domain.deduplication import normalize_relationship
 from domain.normalization import canonicalize_name, confidence_rank, normalize_relationship_endpoint_name
 from schemas import Entity, Relationship
@@ -72,6 +74,8 @@ def resolve_target_entity(entities: list[Entity], relationships: list[Relationsh
         if entity.entity_type in preferred_types
     }
     candidate_scores: dict[str, int] = {}
+    incoming_owns: defaultdict[str, int] = defaultdict(int)
+    outgoing_owns: defaultdict[str, int] = defaultdict(int)
     relationship_weights = {
         "general_partner_of": 6,
         "limited_partner_of": 5,
@@ -89,6 +93,9 @@ def resolve_target_entity(entities: list[Entity], relationships: list[Relationsh
 
     for relationship in relationships:
         normalized = normalize_relationship(relationship)
+        if normalized.relationship_type == "owns" and normalize_ownership_percent(normalized.ownership_percent) is not None:
+            incoming_owns[canonicalize_name(normalized.to_entity_name)] += 1
+            outgoing_owns[canonicalize_name(normalized.from_entity_name)] += 1
         weight = relationship_weights.get(normalized.relationship_type)
         if weight is None:
             continue
@@ -110,6 +117,17 @@ def resolve_target_entity(entities: list[Entity], relationships: list[Relationsh
             ):
                 continue
             candidate_scores[candidate_key] = candidate_scores.get(candidate_key, 0) + weight
+
+    # When a document contains a full ownership chain, the economically relevant
+    # target is usually the terminal company that receives ownership from one or
+    # more upstream entities but does not itself own another company in the same
+    # extracted graph. Without this bias, a foundation with many governance
+    # roles can incorrectly outrank the downstream operating company.
+    for candidate_key, entity in entity_by_name.items():
+        if entity.entity_type != "company":
+            continue
+        if incoming_owns.get(candidate_key, 0) and not outgoing_owns.get(candidate_key, 0):
+            candidate_scores[candidate_key] = candidate_scores.get(candidate_key, 0) + 20
 
     if candidate_scores:
         ranked_candidates = sorted(

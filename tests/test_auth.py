@@ -1741,6 +1741,27 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertEqual(target.entity_type, "company")
         self.assertEqual(target.name, "Find My Werkstatt GmbH")
 
+    def test_resolve_target_entity_prefers_terminal_operating_company_over_upstream_foundation(self):
+        entities = [
+            sample_entity(entity_id="f1", entity_type="foundation", name="ACF Privatstiftung", canonical_name="acf privatstiftung", registration_number="FN 523424t"),
+            sample_entity(entity_id="c1", name="IMFARR HDG Beteiligungs GmbH", canonical_name="imfarr hdg beteiligungs gmbh", registration_number="FN 521915y"),
+            sample_entity(entity_id="c2", name="IMFARR Beteiligungs GmbH", canonical_name="imfarr beteiligungs gmbh", registration_number="FN 301503m"),
+            sample_entity(entity_id="p1", entity_type="person", name="Dr. Robert Briem", canonical_name="robert briem"),
+            sample_entity(entity_id="p2", entity_type="person", name="Mag. Nazli Farrokhnia", canonical_name="nazli farrokhnia"),
+            sample_entity(entity_id="p3", entity_type="person", name="Nemat David Farrokhnia", canonical_name="nemat david farrokhnia"),
+        ]
+        relationships = [
+            sample_relationship(relationship_id="r1", from_entity_name="Dr. Robert Briem", to_entity_name="ACF Privatstiftung", relationship_type="foundation_board_member_of"),
+            sample_relationship(relationship_id="r2", from_entity_name="Mag. Nazli Farrokhnia", to_entity_name="ACF Privatstiftung", relationship_type="foundation_board_member_of"),
+            sample_relationship(relationship_id="r3", from_entity_name="Nemat David Farrokhnia", to_entity_name="ACF Privatstiftung", relationship_type="founder_of_foundation"),
+            sample_relationship(relationship_id="r4", from_entity_name="ACF Privatstiftung", to_entity_name="IMFARR HDG Beteiligungs GmbH", relationship_type="owns", ownership_percent=100.0),
+            sample_relationship(relationship_id="r5", from_entity_name="IMFARR HDG Beteiligungs GmbH", to_entity_name="IMFARR Beteiligungs GmbH", relationship_type="owns", ownership_percent=93.93),
+            sample_relationship(relationship_id="r6", from_entity_name="IMFARR Beteiligungs GmbH", to_entity_name="Rathausstr. 20/1, 1010 Wien", relationship_type="registered_at"),
+        ]
+        target = main.resolve_target_entity(entities, relationships)
+        self.assertIsNotNone(target)
+        self.assertEqual(target.name, "IMFARR Beteiligungs GmbH")
+
     def test_swiss_ag_direct_ownership_ubo(self):
         entities = [
             sample_entity(entity_id="c1", name="Alpen AG", canonical_name="alpen ag", jurisdiction="Switzerland", registration_number="CHE-123.456.789"),
@@ -1953,6 +1974,29 @@ class ExtractHardeningTests(unittest.TestCase):
         analysis = main.build_ubo_analysis(entities, relationships, None, None, [])
         self.assertEqual({item.person_name for item in analysis.foundation_ubos}, {"Stifter A", "Vorstand B", "Begünstigte C"})
         self.assertTrue(all(item.control_basis == ["foundation_control"] for item in analysis.foundation_ubos))
+
+    def test_build_ubo_analysis_resolves_titled_foundation_role_names_via_aliases(self):
+        entities = [
+            sample_entity(entity_id="f1", entity_type="foundation", name="ACF Privatstiftung", canonical_name="acf privatstiftung"),
+            sample_entity(entity_id="p1", entity_type="person", name="Robert Briem", canonical_name="robert briem"),
+            sample_entity(entity_id="p2", entity_type="person", name="Nazli Farrokhnia", canonical_name="nazli farrokhnia"),
+        ]
+        relationships = [
+            sample_relationship(
+                relationship_id="r1",
+                from_entity_name="Dr. Robert Briem",
+                to_entity_name="ACF Privatstiftung",
+                relationship_type="foundation_board_member_of",
+            ),
+            sample_relationship(
+                relationship_id="r2",
+                from_entity_name="Mag. Nazli Farrokhnia",
+                to_entity_name="ACF Privatstiftung",
+                relationship_type="foundation_board_member_of",
+            ),
+        ]
+        analysis = main.build_ubo_analysis(entities, relationships, None, None, [])
+        self.assertEqual({item.person_name for item in analysis.foundation_ubos}, {"Robert Briem", "Nazli Farrokhnia"})
 
     def test_extract_endpoint_uses_python_ubo_engine_without_final_llm_call(self):
         response = self.upload(headers={"X-API-Key": "test-secret"})

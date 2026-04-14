@@ -12,6 +12,7 @@ from typing import Any
 
 from domain.deduplication import normalize_relationship
 from domain.normalization import canonicalize_name, company_core_name, confidence_rank
+from domain.reference_resolution import build_entity_alias_index, resolve_entity_reference
 from domain.target_resolution import resolve_target_entity
 from schemas import Entity, Relationship, UBOAnalysis
 
@@ -62,6 +63,7 @@ def build_ubo_analysis(
     """Derive UBOs deterministically from the normalized relationship graph."""
 
     entity_by_name = {entity.name: entity for entity in entities}
+    alias_index = build_entity_alias_index(entities)
     incoming_ownership: dict[str, list[Relationship]] = defaultdict(list)
     outgoing_role_edges: dict[str, list[Relationship]] = defaultdict(list)
     for relationship in relationships:
@@ -156,7 +158,15 @@ def build_ubo_analysis(
                 continue
             if canonicalize_name(normalized.to_entity_name) != canonicalize_name(foundation_name):
                 continue
-            person = entity_by_name.get(normalized.from_entity_name)
+            # Foundation diagrams often mix titled and untitled name variants
+            # ("Dr. Robert Briem" vs "Robert Briem"). Resolve through the shared
+            # alias index so those roles are not dropped from deterministic UBO
+            # classification just because the raw strings differ.
+            person = resolve_entity_reference(
+                normalized.from_entity_name,
+                alias_index=alias_index,
+                preferred_types=("person",),
+            )
             if not person or person.entity_type != "person":
                 continue
             chain_parts = [person.name, foundation_name]
