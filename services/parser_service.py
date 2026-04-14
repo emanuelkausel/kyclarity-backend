@@ -18,7 +18,12 @@ from config.jurisdictions import (
     strip_person_titles,
 )
 from config.runtime import DocumentSegment, ParsedMoneyAmount
-from domain.normalization import canonicalize_name, normalize_whitespace, transliterate_text
+from domain.normalization import (
+    canonicalize_name,
+    normalize_whitespace,
+    tokens_contained_loosely,
+    transliterate_text,
+)
 from parsers import share_capital as share_capital_parser
 from schemas import Entity, FinalUBOResult, Relationship
 
@@ -421,8 +426,9 @@ def build_parser_fallback_segments(
 def _matches_relationship_name(text: str, name: str) -> bool:
     normalized_text = canonicalize_name(strip_person_birth_details(strip_person_titles(text)))
     normalized_name = canonicalize_name(strip_person_birth_details(strip_person_titles(name)))
-    name_tokens = [token for token in normalized_name.split() if len(token) > 1]
-    return bool(name_tokens) and all(token in normalized_text for token in name_tokens)
+    name_tokens = [token for token in transliterate_text(normalized_name).split() if len(token) > 1]
+    text_tokens = [token for token in transliterate_text(normalized_text).split() if len(token) > 1]
+    return tokens_contained_loosely(name_tokens, text_tokens)
 
 
 def _extract_shareholder_marker(relationship: Relationship) -> str | None:

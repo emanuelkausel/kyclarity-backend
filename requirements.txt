@@ -3,7 +3,7 @@ uvicorn[standard]==0.38.0
 pdfplumber==0.11.8
 pytesseract==0.3.13
 pdf2image
-pillow==9.4.0
+pillow==10.4.0
 python-multipart==0.0.20
 openai==2.8.1
 tqdm==4.65.0

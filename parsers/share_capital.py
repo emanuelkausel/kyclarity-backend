@@ -463,10 +463,23 @@ def extract_shareholder_contributions_details(segments: Sequence[SegmentLike]) -
             if is_total_line(line):
                 current_holder = None
                 continue
-            if not header_seen:
-                continue
             parsed_amount = parse_contribution_line_amount(line)
             normalized_name = normalize_shareholder_name_candidate(line)
+            if looks_like_shareholder_name_line(line):
+                # OCR frequently drops the contribution header but still keeps
+                # row labels such as "A"/"B"/"C". Preserve that holder state so
+                # the following amount line can still be attached deterministically.
+                if header_seen or re.match(r"^[A-Z]\s+", line):
+                    current_holder = {
+                        "name": normalized_name,
+                        "evidence_text": line,
+                        "page": segment.page,
+                        "source_file": segment.source_file,
+                    }
+                if not header_seen and parsed_amount is None:
+                    continue
+            if not header_seen and current_holder is None and not has_ownership_context(line):
+                continue
             if parsed_amount is not None and is_valid_shareholder_candidate(normalized_name, line):
                 contributions.append(
                     RawShareholderEntry(
@@ -482,14 +495,6 @@ def extract_shareholder_contributions_details(segments: Sequence[SegmentLike]) -
                     )
                 )
                 current_holder = None
-                continue
-            if looks_like_shareholder_name_line(line):
-                current_holder = {
-                    "name": normalized_name,
-                    "evidence_text": line,
-                    "page": segment.page,
-                    "source_file": segment.source_file,
-                }
                 continue
             if parsed_amount is None:
                 continue

@@ -14,6 +14,7 @@ from domain.normalization import (
     confidence_rank,
     normalize_company_suffixes,
     normalize_relationship_endpoint_name,
+    tokens_contained_loosely,
 )
 from schemas import Entity
 from services.parser_service import extract_registration_number, strip_person_birth_details
@@ -76,6 +77,18 @@ def resolve_entity_reference(
                 continue
             seen_keys.add(dedupe_key)
             candidates.append(entity)
+    if not candidates:
+        fuzzy_needles = [key.split() for key in lookup_keys if key]
+        for alias, alias_entities in alias_index.items():
+            alias_tokens = alias.split()
+            if not any(tokens_contained_loosely(needle_tokens, alias_tokens) for needle_tokens in fuzzy_needles):
+                continue
+            for entity in alias_entities:
+                dedupe_key = id(entity)
+                if dedupe_key in seen_keys:
+                    continue
+                seen_keys.add(dedupe_key)
+                candidates.append(entity)
     if not candidates:
         return None
 

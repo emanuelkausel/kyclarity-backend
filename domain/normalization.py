@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import difflib
 import re
 import unicodedata
 
@@ -76,3 +77,36 @@ def person_last_name(name: str) -> str:
 def normalize_relationship_endpoint_name(name: str) -> str:
     normalized = canonicalize_name(transliterate_text(name))
     return normalize_company_suffixes(normalized)
+
+
+def tokens_match_loosely(left: str, right: str, *, min_ratio: float = 0.84) -> bool:
+    """Treat minor OCR/LLM spelling drift as the same token when still close.
+
+    Register excerpts frequently flip one letter in surnames or company stems
+    (for example "Ofner/Offner" or "Film/Firm"). The threshold stays fairly
+    high so we only absorb small transcription noise rather than broad guesses.
+    """
+
+    left_normalized = normalize_whitespace(transliterate_text(left))
+    right_normalized = normalize_whitespace(transliterate_text(right))
+    if not left_normalized or not right_normalized:
+        return False
+    if left_normalized == right_normalized:
+        return True
+    if len(left_normalized) < 4 or len(right_normalized) < 4:
+        return False
+    return difflib.SequenceMatcher(None, left_normalized, right_normalized).ratio() >= min_ratio
+
+
+def tokens_contained_loosely(needle_tokens: list[str], haystack_tokens: list[str]) -> bool:
+    """Check whether every relevant token is present, allowing small OCR drift."""
+
+    filtered_needles = [token for token in needle_tokens if len(token) > 1]
+    filtered_haystack = [token for token in haystack_tokens if len(token) > 1]
+    if not filtered_needles or not filtered_haystack:
+        return False
+    for needle in filtered_needles:
+        if any(candidate == needle or tokens_match_loosely(candidate, needle) for candidate in filtered_haystack):
+            continue
+        return False
+    return True

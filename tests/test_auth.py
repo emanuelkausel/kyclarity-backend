@@ -118,6 +118,13 @@ def make_png_bytes():
     return buffer.getvalue()
 
 
+def make_noisy_png_bytes(width: int = 2400, height: int = 2400):
+    buffer = io.BytesIO()
+    image = Image.effect_noise((width, height), 100).convert("RGB")
+    image.save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
 class ExtractHardeningTests(unittest.TestCase):
     def setUp(self):
         # The default patches keep endpoint tests focused on backend orchestration
@@ -563,6 +570,14 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertEqual(response.status_code, 413)
         payload = response.json()
         self.assertEqual(payload["error"]["code"], "payload_too_large")
+
+    def test_build_visual_page_from_image_compresses_large_images_below_guardrail(self):
+        raw = make_noisy_png_bytes()
+        with patch.object(main, "OPENAI_MAX_BASE64_BYTES", 250_000):
+            page = main.build_visual_page_from_image(raw, "large.png")
+        payload_bytes = main.extract_base64_bytes_from_data_url(page.data_url)
+        self.assertLessEqual(payload_bytes, 250_000)
+        self.assertIn(page.mime_type, {"image/png", "image/jpeg"})
 
     def test_debug_pipeline_is_disabled_by_default(self):
         response = self.client.post(
