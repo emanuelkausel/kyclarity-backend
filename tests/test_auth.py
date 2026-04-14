@@ -1446,6 +1446,76 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertEqual(analysis.fallback_ubos, [])
         self.assertEqual(analysis.control_ubos[0].person_name, "Anna Beispiel")
 
+    def test_normalize_relationship_converts_partnership_evidence_to_role_edge(self):
+        relationship = sample_relationship(
+            relationship_id="r-partner",
+            from_entity_name="Anna Beispiel",
+            to_entity_name="Beispiel GmbH & Co KG",
+            relationship_type="owns",
+            ownership_percent=33.3333,
+            evidence_text="Kommanditist Anna Beispiel, Haftsumme EUR 80",
+        )
+        normalized = main.normalize_relationship(relationship)
+        self.assertEqual(normalized.relationship_type, "limited_partner_of")
+        self.assertIsNone(normalized.ownership_percent)
+
+    def test_post_process_partnership_register_extracts_roles_without_synthetic_ownership(self):
+        segments = [
+            main.DocumentSegment(
+                source_file="kg.pdf",
+                page=1,
+                text=(
+                    "FIRMA\n"
+                    "1 Beispiel GmbH & Co KG\n"
+                    "RECHTSFORM\n"
+                    "1 Kommanditgesellschaft\n"
+                    "UNBESCHRÄNKT HAFTENDE/R GESELLSCHAFTER/IN\n"
+                    "A Verwaltungs GmbH\n"
+                    "1 vertritt seit 11.12.2019 selbständig\n"
+                    "KOMMANDITIST/IN HAFTSUMME\n"
+                    "B Anna Beispiel, geb. 01.01.1990\n"
+                    "1 ...................................................... EUR 80\n"
+                ),
+            )
+        ]
+        result = main.FinalUBOResult(
+            entities=[
+                sample_entity(
+                    entity_id="c1",
+                    name="Beispiel GmbH & Co KG",
+                    canonical_name="beispiel gmbh co kg",
+                    registration_number="FN 12345 i",
+                    evidence_text="Beispiel GmbH & Co KG Kommanditgesellschaft",
+                ),
+                sample_entity(
+                    entity_id="c2",
+                    name="Verwaltungs GmbH",
+                    canonical_name="verwaltungs gmbh",
+                    registration_number="FN 54321 x",
+                    evidence_text="Verwaltungs GmbH",
+                ),
+                sample_entity(
+                    entity_id="p1",
+                    entity_type="person",
+                    name="Anna Beispiel, geb. 01.01.1990",
+                    canonical_name="anna beispiel 1990 01 01",
+                    evidence_text="Anna Beispiel, geb. 01.01.1990",
+                ),
+            ],
+            relationships=[],
+            ubo_analysis=UBOAnalysis(),
+        )
+
+        processed = main.post_process_final_output(result, segments, [])
+        rel_types = {(rel.from_entity_name, rel.relationship_type, rel.to_entity_name) for rel in processed.relationships}
+
+        self.assertIn(("Verwaltungs GmbH", "general_partner_of", "Beispiel GmbH & Co KG"), rel_types)
+        self.assertIn(("Anna Beispiel", "limited_partner_of", "Beispiel GmbH & Co KG"), rel_types)
+        self.assertFalse(any(rel.relationship_type == "owns" for rel in processed.relationships))
+        self.assertTrue(
+            any("Liability amounts were not converted into ownership percentages" in note for note in processed.ubo_analysis.unresolved_ambiguities)
+        )
+
     def test_resolve_target_entity_prefers_document_subject_over_shareholder(self):
         entities = [
             sample_entity(entity_id="c1", name="Find My Werkstatt GmbH", canonical_name="find my werkstatt gmbh", registration_number="FN 619122 z"),

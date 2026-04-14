@@ -1179,6 +1179,36 @@ def normalize_person_name(name: str) -> str:
     return normalized
 
 
+PARTNERSHIP_LEGAL_FORM_PATTERN = re.compile(
+    r"\b("
+    r"gmbh\s*&\s*co\s*kg|"
+    r"kommanditgesellschaft|"
+    r"kommanditist(?:/in)?|"
+    r"komplement[aä]r(?:in)?|"
+    r"unbeschr[aä]nkt\s+haftende(?:/r)?\s+gesellschafter(?:/in)?|"
+    r"offene\s+gesellschaft|"
+    r"offene\s+handelsgesellschaft|"
+    r"\bkg\b|"
+    r"\bog\b|"
+    r"\bohg\b|"
+    r"limited\s+partnership|"
+    r"general\s+partner|"
+    r"limited\s+partner"
+    r")\b",
+    re.I,
+)
+
+PARTNERSHIP_LIMITED_PARTNER_PATTERN = re.compile(
+    r"\b(kommanditist(?:/in)?|limited\s+partner|haftsumme)\b",
+    re.I,
+)
+
+PARTNERSHIP_GENERAL_PARTNER_PATTERN = re.compile(
+    r"\b(komplement[aä]r(?:in)?|general\s+partner|unbeschr[aä]nkt\s+haftende(?:/r)?\s+gesellschafter(?:/in)?)\b",
+    re.I,
+)
+
+
 def person_name_tokens(name: str) -> list[str]:
     return [token for token in normalize_person_name(name).split() if token]
 
@@ -2915,6 +2945,9 @@ def normalize_relationship(relationship: Relationship) -> Relationship:
     payload["to_entity_name"] = normalize_whitespace(relationship.to_entity_name)
     payload["ownership_percent"] = normalize_ownership_percent(relationship.ownership_percent)
     evidence_lower = (payload.get("evidence_text") or "").lower()
+    partnership_role = partnership_role_from_evidence(payload.get("evidence_text"))
+    if partnership_role and relationship.relationship_type in {"owns", "shareholder_of", "director_of", "other_role", "controls"}:
+        payload["relationship_type"] = partnership_role
     if relationship.relationship_type == "director_of" and re.search(r"geschäftsführer|geschaeftsfuehrer|\bgf\b|managing director|g[ée]rant", evidence_lower, re.I):
         payload["relationship_type"] = "managing_director_of"
     if relationship.relationship_type in {"other_role", "director_of"} and re.search(r"kommanditist|limited partner", evidence_lower, re.I):
@@ -3272,6 +3305,10 @@ def filter_irrelevant_relationships(relationships: list[Relationship], entities:
             if relationship.ownership_percent is None and not share_capital_parser.has_ownership_context(relationship.evidence_text):
                 continue
         payload = relationship.model_dump()
+        partnership_role = partnership_role_from_evidence(relationship.evidence_text)
+        if partnership_role and relationship.relationship_type in {"owns", "shareholder_of", "director_of", "other_role", "controls"}:
+            payload["relationship_type"] = partnership_role
+            payload["ownership_percent"] = None
         if relationship.relationship_type == "director_of" and re.search(r"geschäftsführer|geschaeftsfuehrer|managing director|g[ée]rant", evidence, re.I):
             payload["relationship_type"] = "managing_director_of"
         if relationship.relationship_type in {"director_of", "other_role"} and re.search(r"kommanditist|limited partner", evidence, re.I):
@@ -3380,14 +3417,167 @@ def contribution_lookup_key(name: str | None) -> str:
     return canonicalize_name(strip_person_birth_details(strip_person_titles(name or "")))
 
 
+def partnership_role_from_evidence(evidence_text: str | None) -> str | None:
+    evidence = normalize_whitespace(evidence_text or "")
+    if not evidence:
+        return None
+    if PARTNERSHIP_LIMITED_PARTNER_PATTERN.search(evidence):
+        return "limited_partner_of"
+    if PARTNERSHIP_GENERAL_PARTNER_PATTERN.search(evidence):
+        return "general_partner_of"
+    return None
+
+
+def target_structure_kind(
+    entities: list[Entity],
+    relationships: list[Relationship],
+    segments: list[DocumentSegment],
+) -> str:
+    """Classify the document subject so ownership derivation respects legal form.
+
+    Capital-company heuristics work well for GmbH/AG style cap tables, but they
+    produce false ownership percentages for partnerships where the register only
+    exposes partner roles or liability amounts. We therefore classify the
+    document subject before deriving percentages.
+    """
+
+    target = resolve_target_entity(entities, relationships) or resolve_company_entity(entities)
+    candidate_texts = [segment.text for segment in segments]
+    if target is not None:
+        candidate_texts.extend([target.name, target.canonical_name, target.evidence_text or ""])
+    full_text = normalize_whitespace(" ".join(text for text in candidate_texts if text))
+    return "partnership" if PARTNERSHIP_LEGAL_FORM_PATTERN.search(full_text) else "capital_company"
+
+
+def _extract_registry_role_name(line: str) -> str | None:
+    compact = normalize_whitespace(line)
+    if not compact:
+        return None
+    match = re.match(r"^(?:\d+\s+)?([A-Z])\s+(.+)$", compact)
+    if not match:
+        return None
+    candidate = normalize_whitespace(match.group(2))
+    if not candidate or re.match(r"^(vertritt|eingetragen|antrag|seite)\b", candidate, re.I):
+        return None
+    return candidate
+
+
+def extract_partnership_role_relationships(
+    segments: list[DocumentSegment],
+    entities: list[Entity],
+    relationships: list[Relationship],
+) -> tuple[list[Relationship], list[str]]:
+    """Recover KG/OG partner roles directly from register sections.
+
+    Partnership excerpts often list Komplementaer/Kommanditist sections without
+    explicit ownership percentages. These are valid role facts, but must not be
+    converted into `owns` edges or synthetic percentages.
+    """
+
+    if target_structure_kind(entities, relationships, segments) != "partnership":
+        return [], []
+
+    target = resolve_target_entity(entities, relationships) or resolve_company_entity(entities)
+    if target is None or target.entity_type != "company":
+        return [], []
+
+    alias_index = build_entity_alias_index(entities)
+    recovered: list[Relationship] = []
+    notes: list[str] = []
+    seen: set[tuple[str, str, str]] = set()
+    header_role: str | None = None
+    pending_lines: list[str] = []
+
+    def flush_role_block() -> None:
+        nonlocal pending_lines
+        if not header_role or not pending_lines:
+            pending_lines = []
+            return
+        name_line = pending_lines[0]
+        matched_entity = resolve_entity_reference(
+            name_line,
+            alias_index=alias_index,
+            preferred_types=("person", "company"),
+        )
+        source_name = matched_entity.name if matched_entity is not None else name_line
+        evidence_text = "\n".join(pending_lines)
+        key = (
+            canonicalize_name(source_name),
+            canonicalize_name(target.name),
+            header_role,
+        )
+        if key not in seen:
+            recovered.append(
+                Relationship.model_validate(
+                    {
+                        "relationship_id": f"rel-{uuid.uuid4()}",
+                        "from_entity_name": source_name,
+                        "to_entity_name": target.name,
+                        "relationship_type": header_role,
+                        "ownership_percent": None,
+                        "ownership_basis": "unknown",
+                        "source_file": None,
+                        "page": None,
+                        "evidence_text": evidence_text,
+                        "confidence": "high",
+                    }
+                )
+            )
+            seen.add(key)
+        pending_lines = []
+
+    for segment in segments:
+        header_role = None
+        pending_lines = []
+        for raw_line in segment.text.splitlines():
+            compact = normalize_whitespace(raw_line)
+            if not compact:
+                continue
+            if re.search(r"vollzugsübersicht|vollzugsuebersicht|personen|information der|business register", compact, re.I):
+                flush_role_block()
+                header_role = None
+                continue
+            if PARTNERSHIP_GENERAL_PARTNER_PATTERN.search(compact):
+                flush_role_block()
+                header_role = "general_partner_of"
+                continue
+            if PARTNERSHIP_LIMITED_PARTNER_PATTERN.search(compact):
+                flush_role_block()
+                header_role = "limited_partner_of"
+                continue
+            if header_role is None:
+                continue
+            extracted_name = _extract_registry_role_name(compact)
+            if extracted_name:
+                flush_role_block()
+                pending_lines = [extracted_name]
+                continue
+            if pending_lines and (
+                re.search(r"\b(?:eur|usd|chf|gbp|pln|czk|huf)\b|[€$£]", compact, re.I)
+                or re.search(r"\bvertritt\b", compact, re.I)
+            ):
+                pending_lines.append(compact)
+        flush_role_block()
+
+    if recovered:
+        notes.append(
+            "Partnership register roles were extracted as partner relationships. Liability amounts were not converted into ownership percentages."
+        )
+    return recovered, notes
+
+
 def apply_share_capital_relationship_updates(
     relationships: list[Relationship],
     entities: list[Entity],
     share_capital: float | None,
     contributions: list[dict[str, Any]],
+    *,
+    structure_kind: str = "capital_company",
 ) -> list[Relationship]:
     """Reconcile parsed capital contributions with extracted ownership relationships."""
 
+    if structure_kind == "partnership":
+        return relationships
     if share_capital is None or share_capital <= 0:
         return relationships
 
@@ -3951,6 +4141,7 @@ def resolve_target_entity(entities: list[Entity], relationships: list[Relationsh
         # not an upstream shareholder that itself happens to have owners. Roles that
         # are inherently target-facing therefore get the strongest weight.
         "general_partner_of": 6,
+        "limited_partner_of": 5,
         "managing_director_of": 6,
         "director_of": 6,
         "registered_at": 7,
@@ -4320,9 +4511,34 @@ def post_process_final_output(
     """Finalize raw extraction output into the stable API response model."""
 
     normalized_entities = [normalize_person_entity(normalize_entity(entity)) for entity in result.entities]
+    structure_kind = target_structure_kind(normalized_entities, result.relationships, segments)
+    partnership_relationships, partnership_notes = extract_partnership_role_relationships(
+        segments,
+        normalized_entities,
+        result.relationships,
+    )
     capital_result = share_capital_parser.extract_share_capital_details(segments)
     contribution_entries = share_capital_parser.extract_shareholder_contributions_details(segments)
-    if capital_result.amount is None or not contribution_entries:
+    if structure_kind == "partnership":
+        # Partnership registers often expose liability amounts rather than true
+        # equity percentages. We keep the role facts, but suppress the
+        # capital-company derivation path so `Haftsumme` never turns into
+        # synthetic ownership percentages.
+        if contribution_entries or capital_result.amount is not None:
+            log_event(
+                logging.INFO,
+                "Suppressed ownership percentage derivation for partnership-style register excerpt",
+                step="share_capital_parse",
+                status="suppressed",
+            )
+        capital_result = share_capital_parser.ShareCapitalExtraction(
+            amount=None,
+            evidence_text=None,
+            source_kind=None,
+            decision_trace=(),
+        )
+        contribution_entries = []
+    if structure_kind != "partnership" and (capital_result.amount is None or not contribution_entries):
         fallback_segments = build_parser_fallback_segments(result, ambiguities)
         if fallback_segments:
             if capital_result.amount is None:
@@ -4347,7 +4563,7 @@ def post_process_final_output(
                         step="shareholder_parse",
                         status="fallback",
                     )
-    if not contribution_entries:
+    if structure_kind != "partnership" and not contribution_entries:
         contribution_entries = share_capital_parser.coerce_contribution_entries(
             recover_contributions_from_extracted_evidence(result, ambiguities)
         )
@@ -4398,8 +4614,19 @@ def post_process_final_output(
             step="ownership_percent",
             status="ok",
         )
-    filtered_relationships = filter_irrelevant_relationships(result.relationships, normalized_entities)
-    capital_relationships = apply_share_capital_relationship_updates(filtered_relationships, normalized_entities, share_capital, contributions)
+    if partnership_notes:
+        ambiguities = [*ambiguities, *partnership_notes]
+    filtered_relationships = filter_irrelevant_relationships(
+        [*result.relationships, *partnership_relationships],
+        normalized_entities,
+    )
+    capital_relationships = apply_share_capital_relationship_updates(
+        filtered_relationships,
+        normalized_entities,
+        share_capital,
+        contributions,
+        structure_kind=structure_kind,
+    )
     repaired_relationships, repaired_relationship_keys = repair_relationship_targets(
         normalized_entities,
         capital_relationships,
@@ -4945,7 +5172,15 @@ def resolve_entity_reference(
 def relationship_endpoint_type_preferences(relationship_type: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
     if relationship_type == "registered_at":
         return ("company", "foundation", "trust", "person"), ("address",)
-    if relationship_type in {"owns", "shareholder_of", "managing_director_of", "director_of", "general_partner_of", "controls"}:
+    if relationship_type in {
+        "owns",
+        "shareholder_of",
+        "managing_director_of",
+        "director_of",
+        "general_partner_of",
+        "limited_partner_of",
+        "controls",
+    }:
         return ("person", "company", "foundation", "trust"), ("company", "foundation", "trust")
     return ("person", "company", "foundation", "trust", "government_body", "document", "address"), (
         "company",
