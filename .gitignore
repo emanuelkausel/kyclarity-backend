@@ -1,0 +1,13 @@
+# macOS / editor noise
+.DS_Store
+.vscode/
+
+# Python cache and local environments
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# Local document corpus and generated fixtures
+input files/

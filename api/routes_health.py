@@ -8,6 +8,11 @@ from services.backend_service import debug_pipeline, root, upstream_health
 router = APIRouter()
 
 
+@router.get("/health")
+def health_route():
+    return root()
+
+
 @router.get("/health/upstreams", dependencies=[Depends(require_api_key)])
 def upstream_health_route():
     return upstream_health()
