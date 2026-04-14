@@ -438,13 +438,47 @@ def _capital_scope_candidates(text: str) -> list[str]:
         return []
     snippets: list[str] = []
     for match in CAPITAL_LABEL_REGEX.finditer(compact):
-        tail = compact[match.end() : match.end() + 120]
+        tail = compact[match.end() : match.end() + 320]
         stop = SECTION_BREAK_REGEX.search(tail)
         scoped_tail = tail[: stop.start()] if stop else tail
         snippet = normalize_whitespace(f"{compact[match.start():match.end()]} {scoped_tail}")
         if snippet:
             snippets.append(snippet)
     return snippets
+
+
+def _extract_label_adjacent_capital_amount(snippet: str) -> ParsedMoneyAmount | None:
+    """Prefer the first money amount immediately following a capital label.
+
+    OCR-flattened register pages often place filing dates and reference numbers
+    later in the same line. For capital extraction we want the first
+    label-adjacent amount rather than the globally largest digit sequence.
+    """
+
+    compact = normalize_whitespace(snippet)
+    if not compact:
+        return None
+    label_match = CAPITAL_LABEL_REGEX.search(compact)
+    if not label_match:
+        return None
+    tail = compact[label_match.end() : label_match.end() + 220]
+    for match in re.finditer(
+        rf"(?P<currency>{SUPPORTED_CURRENCY_PATTERN}|[A-Z]{{3}})\s*(?P<amount>[1-9][0-9]{{0,2}}(?:[.,][0-9]{{3}})+(?:[.,]\d{{2}})?|[1-9][0-9]{{3,}}(?:[.,]\d{{2}})?)",
+        tail,
+        re.I,
+    ):
+        numeric = _parse_localized_decimal(match.group("amount"))
+        if numeric is None:
+            continue
+        currency = detect_currency(match.group("currency"))
+        return ParsedMoneyAmount(
+            amount=numeric,
+            currency=currency,
+            raw_text=normalize_whitespace(match.group(0)),
+            source_kind="document_explicit",
+            decision_trace=("capital_label_adjacent_amount", f"raw:{normalize_whitespace(match.group(0))}"),
+        )
+    return None
 
 
 def _extract_first_row_amount(row_text: str) -> ParsedMoneyAmount | None:
@@ -522,7 +556,11 @@ def _extract_inline_contribution_rows(segment: SegmentLike) -> list[RawSharehold
         if header_match:
             break
     if header_match is None:
-        return []
+        synthetic_header = re.search(r"\b(stammeinlage|share capital|capital contribution)\b", compact, re.I)
+        if synthetic_header and re.search(r"\b(gesellschafter|shareholder)\b", compact, re.I):
+            header_match = synthetic_header
+        else:
+            return []
 
     section = compact[header_match.end() :]
     stop = re.search(r"\b(?:summen?|personen|vollzugsübersicht|vollzugsuebersicht|information der)\b", section, re.I)
@@ -557,6 +595,40 @@ def _extract_inline_contribution_rows(segment: SegmentLike) -> list[RawSharehold
                 decision_trace=("single_line_ocr_contribution_block", *amount_match.decision_trace),
             )
         )
+    if rows:
+        return rows
+
+    # Liechtenstein register excerpts sometimes flatten one entire shareholder
+    # grid into a single OCR line without row labels. Recover the company name
+    # and the subscribed contribution from the amount-name table sequence.
+    grid_pattern = re.compile(
+        rf"(?P<capital>(?:{SUPPORTED_CURRENCY_PATTERN}|[A-Z]{{3}})\s*[1-9][0-9]{{0,2}}(?:[.,][0-9]{{3}})+(?:[.,]\d{{2}})?|"
+        rf"(?:{SUPPORTED_CURRENCY_PATTERN}|[A-Z]{{3}})\s*[1-9][0-9]{{3,}}(?:[.,]\d{{2}})?)\s*[|/]\s*\d+\s*"
+        rf"(?P<contribution>(?:{SUPPORTED_CURRENCY_PATTERN}|[A-Z]{{3}})\s*[1-9][0-9]{{0,2}}(?:[.,][0-9]{{3}})+(?:[.,]\d{{2}})?|"
+        rf"(?:{SUPPORTED_CURRENCY_PATTERN}|[A-Z]{{3}})\s*[1-9][0-9]{{3,}}(?:[.,]\d{{2}})?)\s*[|/]\s*"
+        rf"(?P<name>.+?(?:GmbH|GesmbH|AG|KG|OG|OHG|LLC|Ltd|Limited))\b",
+        re.I,
+    )
+    for match in grid_pattern.finditer(section):
+        contribution_amount = select_best_money_amount(match.group("contribution"))
+        if contribution_amount is None:
+            continue
+        name_candidate = _truncate_inline_name(match.group("name"))
+        if not is_valid_shareholder_candidate(name_candidate, match.group(0)):
+            continue
+        rows.append(
+            RawShareholderEntry(
+                name=name_candidate,
+                amount=contribution_amount.amount,
+                currency=contribution_amount.currency,
+                ownership_percent=None,
+                evidence_text=normalize_whitespace(match.group(0)),
+                page=segment.page,
+                source_file=segment.source_file,
+                source_kind="document_explicit",
+                decision_trace=("single_line_ocr_register_grid", *contribution_amount.decision_trace),
+            )
+        )
     return rows
 
 
@@ -569,7 +641,7 @@ def extract_share_capital_details(segments: Sequence[SegmentLike]) -> ShareCapit
     for segment in segments:
         lines = [normalize_whitespace(line) for line in segment.text.splitlines() if normalize_whitespace(line)]
         for snippet in _capital_scope_candidates(segment.text):
-            parsed = select_best_money_amount(snippet)
+            parsed = _extract_label_adjacent_capital_amount(snippet) or select_best_money_amount(snippet)
             if parsed is not None:
                 return ShareCapitalExtraction(
                     amount=parsed.amount,

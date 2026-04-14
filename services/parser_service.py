@@ -352,7 +352,28 @@ def parse_register_subject_entity(segments: list[DocumentSegment]) -> Entity | N
                             source_file=segment.source_file,
                             page=segment.page,
                             entity_type="company",
+                            registration_number=extract_registration_number(segment.text),
+                            jurisdiction=infer_jurisdiction(segment.text, company_name, candidate),
                         )
+        compact_text = normalize_whitespace(segment.text)
+        if compact_text:
+            inline_firma_match = re.search(
+                r"(?:\bfirma\b.*?(?:\||_|\[ref\]|\bsitz\b)\s*)(?P<name>[A-ZÄÖÜ][^|]{2,100}?(?:GmbH|GesmbH|AG|KG|OG|OHG|LLC|Ltd|Limited))\b",
+                compact_text,
+                re.I,
+            )
+            if inline_firma_match:
+                company_name = strip_registry_enumerator(inline_firma_match.group("name"))
+                if _looks_like_company_name_candidate(company_name):
+                    return build_parser_entity(
+                        name=company_name,
+                        evidence_text=inline_firma_match.group(0),
+                        source_file=segment.source_file,
+                        page=segment.page,
+                        entity_type="company",
+                        registration_number=extract_registration_number(segment.text),
+                        jurisdiction=infer_jurisdiction(segment.text, company_name, inline_firma_match.group(0)),
+                    )
         for index, line in enumerate(lines):
             if re.match(r"^(?:\d+\s+)?firma\b", line, re.I):
                 for candidate in lines[index + 1 : index + 4]:
@@ -370,6 +391,8 @@ def parse_register_subject_entity(segments: list[DocumentSegment]) -> Entity | N
                             source_file=segment.source_file,
                             page=segment.page,
                             entity_type="company",
+                            registration_number=extract_registration_number(segment.text),
+                            jurisdiction=infer_jurisdiction(segment.text, cleaned_candidate, candidate),
                         )
         for line in lines[:5]:
             cleaned_line = strip_registry_enumerator(line)
@@ -380,6 +403,8 @@ def parse_register_subject_entity(segments: list[DocumentSegment]) -> Entity | N
                     source_file=segment.source_file,
                     page=segment.page,
                     entity_type="company",
+                    registration_number=extract_registration_number(segment.text),
+                    jurisdiction=infer_jurisdiction(segment.text, cleaned_line, line),
                 )
     return None
 

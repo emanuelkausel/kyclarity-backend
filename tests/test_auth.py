@@ -2127,6 +2127,54 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertIsNotNone(entity)
         self.assertEqual(entity.name, "JW Consulting GmbH")
 
+    def test_parse_register_subject_entity_supports_single_line_register_ocr(self):
+        segments = [
+            main.DocumentSegment(
+                source_file="register.pdf",
+                page=1,
+                text=(
+                    "Handelsregister-Auszug Registernummer FL-0002.744.826-7 [Firma _ [Ref] Sitz 1] _|TB Energie Beteiligungs GmbH 1| Vaduz | "
+                    "Ref [Stammkapital]"
+                ),
+            )
+        ]
+        entity = main.parse_register_subject_entity(segments)
+        self.assertIsNotNone(entity)
+        self.assertEqual(entity.name, "TB Energie Beteiligungs GmbH")
+        self.assertEqual(entity.registration_number, "FL-0002.744.826-7")
+        self.assertEqual(entity.jurisdiction, "Liechtenstein")
+
+    def test_extract_share_capital_prefers_first_amount_after_capital_label_in_single_line_register(self):
+        segments = [
+            main.DocumentSegment(
+                source_file="register.pdf",
+                page=1,
+                text=(
+                    "Handelsregister-Auszug TB Energie Beteiligungs GmbH Vaduz Stammkapital CHF 10000.00 | 1 CHF 1000.00 | "
+                    "TB FüLis Management GmbH 1 | TR-Nr 10633 18.08.2025"
+                ),
+            )
+        ]
+        amount, evidence = main.extract_share_capital(segments)
+        self.assertEqual(amount, 10000.0)
+        self.assertIn("Stammkapital", evidence or "")
+
+    def test_extract_shareholder_contributions_supports_single_line_register_grid(self):
+        segments = [
+            main.DocumentSegment(
+                source_file="register.pdf",
+                page=1,
+                text=(
+                    "Handelsregister-Auszug Stammkapital Stammeinlage Gesellschafter | CHF 10000.00 | 1 CHF 1000.00 | "
+                    "TB FüLis Management GmbH | clo RATUS Aktiengesellschaft"
+                ),
+            )
+        ]
+        contributions = main.extract_shareholder_contributions(segments)
+        self.assertEqual(len(contributions), 1)
+        self.assertEqual(contributions[0]["name"], "TB FüLis Management GmbH")
+        self.assertEqual(contributions[0]["amount"], 1000.0)
+
     def test_classify_document_structure_prefers_corporate_register_over_trust_name_fragment(self):
         segments = [
             main.DocumentSegment(
