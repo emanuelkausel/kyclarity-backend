@@ -16,16 +16,77 @@ from typing import Any
 
 from fastapi import HTTPException, UploadFile
 from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import JSONResponse
 from openai import APIConnectionError, APIStatusError, APITimeoutError, OpenAIError
 from pydantic import BaseModel, ValidationError
 
-from schemas import ChunkExtractionResult, FinalUBOResult
-
-
-def _core():
-    from services import backend_service as core
-
-    return core
+from config.runtime import (
+    CHUNK_CHAR_LIMIT,
+    CHUNK_MAX_CHARS,
+    CHUNK_OVERLAP_CHARS,
+    CHUNK_TARGET_CHARS,
+    DocumentChunk,
+    HYBRID_EXTRACTION_PROMPT,
+    MAX_VISUAL_PAGES_HYBRID,
+    MAX_VISUAL_PAGES_PER_CALL,
+    MAX_VISUAL_PAGES_PER_CALL_VISION,
+    MAX_VISUAL_PAGES_VISION,
+    OPENAI_ENABLE_PROMPT_CACHING,
+    OPENAI_INCLUDE_SOURCE_METADATA,
+    OPENAI_MAX_IMAGE_COUNT,
+    OPENAI_MAX_RETRIES,
+    OPENAI_MODEL,
+    OPENAI_PROMPT_CACHE_RETENTION,
+    OPENAI_SERVICE_TIER,
+    OPENAI_TIMEOUT_SECONDS,
+    PARALLEL_LLM_CALLS,
+    REQUEST_ID_HEADER,
+    TEXT_EXTRACTION_PROMPT,
+    UploadedFilePayload,
+    VISION_EXTRACTION_PROMPT,
+    request_id_ctx,
+)
+from domain.deduplication import (
+    deduplicate_entities,
+    deduplicate_relationships,
+    merge_entities,
+    merge_relationships,
+    normalize_entity,
+    normalize_relationship,
+)
+from domain.logging_utils import log_event
+from domain.privacy import clear_document_segments, clear_uploaded_file_payloads, clear_visual_pages, privacy_transform_text_for_upstream
+from schemas import ChunkExtractionResult, Entity, FinalUBOResult, Relationship
+from services.cache_service import (
+    build_extraction_cache_key,
+    estimate_payload_size,
+    get_cached_extraction_result,
+    store_cached_extraction_result,
+)
+from services.ingestion_service import route_uploaded_file
+from services.job_service import purge_expired_jobs
+from services.openai_service import (
+    UpstreamServiceError,
+    calculate_retry_delay,
+    client,
+    enforce_multimodal_guardrails,
+    ensure_upstream_ready,
+    extract_upstream_error_details,
+    mark_upstream_failure,
+    mark_upstream_success,
+    serialize_processing_error,
+)
+from services.postprocess_service import build_response_payload, post_process_final_output
+from services.routing_service import (
+    adaptive_chunk_segments,
+    build_deterministic_document_facts,
+    build_single_call_input,
+    choose_processing_strategy,
+    prepare_segments_for_llm,
+    should_deescalate_hybrid_to_text,
+    single_call_payload_too_large,
+)
+from services.upload_service import read_upload_bytes, validate_upload
 
 
 def _extract_message_content(response: Any) -> str:
@@ -78,21 +139,19 @@ def call_openai_structured(
 ) -> str:
     """Perform one structured Responses API call with retry/backoff and rich diagnostics."""
 
-    core = _core()
-
     upstream_service = "openai"
-    core.ensure_upstream_ready(upstream_service, stage=step)
-    payload_size = core.estimate_payload_size(input_payload)
+    ensure_upstream_ready(upstream_service, stage=step)
+    payload_size = estimate_payload_size(input_payload)
     last_exc: Exception | None = None
 
-    for attempt in range(core.OPENAI_MAX_RETRIES + 1):
+    for attempt in range(OPENAI_MAX_RETRIES + 1):
         started = time.perf_counter()
         try:
             request_kwargs = {
-                "model": core.OPENAI_MODEL,
-                "service_tier": core.OPENAI_SERVICE_TIER,
+                "model": OPENAI_MODEL,
+                "service_tier": OPENAI_SERVICE_TIER,
                 "temperature": 0,
-                "timeout": max(core.OPENAI_TIMEOUT_SECONDS, 60),
+                "timeout": max(OPENAI_TIMEOUT_SECONDS, 60),
                 "instructions": instructions,
                 "input": input_payload,
                 "text": {"format": build_json_schema(schema_model, schema_name)},
@@ -100,16 +159,16 @@ def call_openai_structured(
                 # upstream API as stored response artifacts.
                 "store": False,
             }
-            if core.OPENAI_ENABLE_PROMPT_CACHING:
-                request_kwargs["prompt_cache_key"] = f"kyclarity:{step}:{core.OPENAI_MODEL}"
-                request_kwargs["prompt_cache_retention"] = core.OPENAI_PROMPT_CACHE_RETENTION
-            response = core.client.responses.create(**request_kwargs)
+            if OPENAI_ENABLE_PROMPT_CACHING:
+                request_kwargs["prompt_cache_key"] = f"kyclarity:{step}:{OPENAI_MODEL}"
+                request_kwargs["prompt_cache_retention"] = OPENAI_PROMPT_CACHE_RETENTION
+            response = client.responses.create(**request_kwargs)
             raw = _extract_message_content(response)
             duration_ms = (time.perf_counter() - started) * 1000
-            core.mark_upstream_success(upstream_service)
-            core.log_event(
+            mark_upstream_success(upstream_service)
+            log_event(
                 logging.INFO,
-                f"Upstream call succeeded (model={core.OPENAI_MODEL}, service_tier={core.OPENAI_SERVICE_TIER})",
+                f"Upstream call succeeded (model={OPENAI_MODEL}, service_tier={OPENAI_SERVICE_TIER})",
                 step=step,
                 status="ok",
                 duration_ms=duration_ms,
@@ -122,17 +181,17 @@ def call_openai_structured(
         except APITimeoutError as exc:
             last_exc = exc
             duration_ms = (time.perf_counter() - started) * 1000
-            core.mark_upstream_failure(
+            mark_upstream_failure(
                 upstream_service,
                 error_type=type(exc).__name__,
                 message="OpenAI request timed out.",
                 status_code=504,
             )
-            core.log_event(
+            log_event(
                 logging.ERROR,
                 "Upstream timeout",
                 step=step,
-                status="retrying" if attempt < core.OPENAI_MAX_RETRIES else "failed",
+                status="retrying" if attempt < OPENAI_MAX_RETRIES else "failed",
                 error_type=type(exc).__name__,
                 duration_ms=duration_ms,
                 upstream_service=upstream_service,
@@ -142,10 +201,10 @@ def call_openai_structured(
                 details="OpenAI request timed out.",
                 exc_info=True,
             )
-            if attempt < core.OPENAI_MAX_RETRIES:
-                time.sleep(core.calculate_retry_delay(attempt))
+            if attempt < OPENAI_MAX_RETRIES:
+                time.sleep(calculate_retry_delay(attempt))
                 continue
-            raise core.UpstreamServiceError(
+            raise UpstreamServiceError(
                 status_code=504,
                 message="Upstream timeout during document analysis.",
                 stage=step,
@@ -153,23 +212,23 @@ def call_openai_structured(
                 error_kind="timeout",
                 details="OpenAI request timed out.",
                 upstream_status_code=504,
-                model=core.OPENAI_MODEL,
+                model=OPENAI_MODEL,
                 retry_attempt=attempt + 1,
             ) from exc
         except APIConnectionError as exc:
             last_exc = exc
             duration_ms = (time.perf_counter() - started) * 1000
-            core.mark_upstream_failure(
+            mark_upstream_failure(
                 upstream_service,
                 error_type=type(exc).__name__,
                 message="OpenAI connection error.",
                 status_code=503,
             )
-            core.log_event(
+            log_event(
                 logging.ERROR,
                 "Upstream connection failure",
                 step=step,
-                status="retrying" if attempt < core.OPENAI_MAX_RETRIES else "failed",
+                status="retrying" if attempt < OPENAI_MAX_RETRIES else "failed",
                 error_type=type(exc).__name__,
                 duration_ms=duration_ms,
                 upstream_service=upstream_service,
@@ -179,10 +238,10 @@ def call_openai_structured(
                 details="OpenAI connection error.",
                 exc_info=True,
             )
-            if attempt < core.OPENAI_MAX_RETRIES:
-                time.sleep(core.calculate_retry_delay(attempt))
+            if attempt < OPENAI_MAX_RETRIES:
+                time.sleep(calculate_retry_delay(attempt))
                 continue
-            raise core.UpstreamServiceError(
+            raise UpstreamServiceError(
                 status_code=503,
                 message="Upstream connection error during document analysis.",
                 stage=step,
@@ -190,32 +249,32 @@ def call_openai_structured(
                 error_kind="connection",
                 details="OpenAI connection error.",
                 upstream_status_code=503,
-                model=core.OPENAI_MODEL,
+                model=OPENAI_MODEL,
                 retry_attempt=attempt + 1,
             ) from exc
         except APIStatusError as exc:
             last_exc = exc
             duration_ms = (time.perf_counter() - started) * 1000
-            status_code, upstream_details = core.extract_upstream_error_details(exc)
+            status_code, upstream_details = extract_upstream_error_details(exc)
             is_rate_limited = status_code == 429
             details = (
                 f"OpenAI returned status {status_code} "
-                f"(model={core.OPENAI_MODEL}, attempt={attempt + 1}, stage={step}): "
+                f"(model={OPENAI_MODEL}, attempt={attempt + 1}, stage={step}): "
                 f"{upstream_details or 'No body returned.'}"
             )
-            core.mark_upstream_failure(
+            mark_upstream_failure(
                 upstream_service,
                 error_type=type(exc).__name__,
                 message=details,
                 status_code=status_code,
             )
-            core.log_event(
+            log_event(
                 logging.ERROR,
                 f"Upstream returned status {status_code}",
                 step=step,
                 status=(
                     "retrying"
-                    if attempt < core.OPENAI_MAX_RETRIES and (status_code >= 500 or is_rate_limited)
+                    if attempt < OPENAI_MAX_RETRIES and (status_code >= 500 or is_rate_limited)
                     else "failed"
                 ),
                 error_type=type(exc).__name__,
@@ -227,10 +286,10 @@ def call_openai_structured(
                 details=details,
                 exc_info=True,
             )
-            if attempt < core.OPENAI_MAX_RETRIES and (status_code >= 500 or is_rate_limited):
-                time.sleep(core.calculate_retry_delay(attempt))
+            if attempt < OPENAI_MAX_RETRIES and (status_code >= 500 or is_rate_limited):
+                time.sleep(calculate_retry_delay(attempt))
                 continue
-            raise core.UpstreamServiceError(
+            raise UpstreamServiceError(
                 status_code=429 if is_rate_limited else 502,
                 message=(
                     "Upstream rate limit reached during document analysis."
@@ -242,20 +301,20 @@ def call_openai_structured(
                 error_kind="rate_limit" if is_rate_limited else ("invalid_response" if status_code < 500 else "connection"),
                 details=details,
                 upstream_status_code=status_code,
-                model=core.OPENAI_MODEL,
+                model=OPENAI_MODEL,
                 retry_attempt=attempt + 1,
             ) from exc
         except OpenAIError as exc:
             last_exc = exc
             duration_ms = (time.perf_counter() - started) * 1000
             details = "Unexpected OpenAI SDK error."
-            core.mark_upstream_failure(
+            mark_upstream_failure(
                 upstream_service,
                 error_type=type(exc).__name__,
                 message=details,
                 status_code=502,
             )
-            core.log_event(
+            log_event(
                 logging.ERROR,
                 "Unexpected upstream error",
                 step=step,
@@ -269,7 +328,7 @@ def call_openai_structured(
                 details=details,
                 exc_info=True,
             )
-            raise core.UpstreamServiceError(
+            raise UpstreamServiceError(
                 status_code=502,
                 message="Unexpected upstream service error.",
                 stage=step,
@@ -277,20 +336,20 @@ def call_openai_structured(
                 error_kind="connection",
                 details=details,
                 upstream_status_code=502,
-                model=core.OPENAI_MODEL,
+                model=OPENAI_MODEL,
                 retry_attempt=attempt + 1,
             ) from exc
         except ValueError as exc:
             last_exc = exc
             duration_ms = (time.perf_counter() - started) * 1000
             details = str(exc)
-            core.mark_upstream_failure(
+            mark_upstream_failure(
                 upstream_service,
                 error_type=type(exc).__name__,
                 message=details,
                 status_code=502,
             )
-            core.log_event(
+            log_event(
                 logging.ERROR,
                 details,
                 step=step,
@@ -304,7 +363,7 @@ def call_openai_structured(
                 details=details,
                 exc_info=True,
             )
-            raise core.UpstreamServiceError(
+            raise UpstreamServiceError(
                 status_code=502,
                 message="Invalid upstream response.",
                 stage=step,
@@ -312,11 +371,11 @@ def call_openai_structured(
                 error_kind="invalid_response",
                 details=details,
                 upstream_status_code=502,
-                model=core.OPENAI_MODEL,
+                model=OPENAI_MODEL,
                 retry_attempt=attempt + 1,
             ) from exc
 
-    raise core.UpstreamServiceError(
+    raise UpstreamServiceError(
         status_code=502,
         message="Unexpected upstream service error.",
         stage=step,
@@ -324,8 +383,8 @@ def call_openai_structured(
         error_kind="connection",
         details=str(last_exc) if last_exc else "Unknown upstream failure.",
         upstream_status_code=502,
-        model=core.OPENAI_MODEL,
-        retry_attempt=core.OPENAI_MAX_RETRIES + 1,
+        model=OPENAI_MODEL,
+        retry_attempt=OPENAI_MAX_RETRIES + 1,
     ) from last_exc
 
 
@@ -349,20 +408,18 @@ async def retry_openai_call(
     step: str,
     cache_scope: str,
 ) -> BaseModel:
-    core = _core()
-
-    cache_key = core.build_extraction_cache_key(
+    cache_key = build_extraction_cache_key(
         cache_scope=cache_scope, schema_name=schema_name, input_payload=input_payload
     )
-    cached = core.get_cached_extraction_result(cache_key, schema)
+    cached = get_cached_extraction_result(cache_key, schema)
     if cached is not None:
         return cached
     current_input = input_payload
     last_exc: Exception | None = None
 
-    for attempt in range(core.OPENAI_MAX_RETRIES + 1):
+    for attempt in range(OPENAI_MAX_RETRIES + 1):
         raw = await run_in_threadpool(
-            core.call_openai_structured,
+            call_openai_structured,
             instructions=instructions,
             input_payload=current_input,
             schema_model=schema,
@@ -370,22 +427,22 @@ async def retry_openai_call(
             step=step,
         )
         try:
-            validated = core.validate_structured_payload(raw, schema, step=step)
-            core.store_cached_extraction_result(cache_key, validated)
+            validated = validate_structured_payload(raw, schema, step=step)
+            store_cached_extraction_result(cache_key, validated)
             return validated
         except (ValidationError, ValueError, json.JSONDecodeError) as exc:
             last_exc = exc
-            core.log_event(
+            log_event(
                 logging.WARNING,
                 f"Structured validation failed on attempt {attempt + 1}: {str(exc)}",
                 step=f"{step}_validate",
-                status="retrying" if attempt < core.OPENAI_MAX_RETRIES else "failed",
+                status="retrying" if attempt < OPENAI_MAX_RETRIES else "failed",
                 error_type=type(exc).__name__,
                 upstream_service="openai",
                 attempt=attempt + 1,
                 details=str(exc),
             )
-            if attempt >= core.OPENAI_MAX_RETRIES:
+            if attempt >= OPENAI_MAX_RETRIES:
                 break
             retry_note = (
                 "Retry instruction: The previous output failed schema validation. "
@@ -399,7 +456,7 @@ async def retry_openai_call(
                     {"role": "user", "content": [{"type": "input_text", "text": retry_note}]},
                 ]
 
-    raise core.UpstreamServiceError(
+    raise UpstreamServiceError(
         status_code=502,
         message="Invalid upstream response.",
         stage=step,
@@ -407,18 +464,16 @@ async def retry_openai_call(
         error_kind="invalid_response",
         details=str(last_exc) if last_exc else "Structured validation failed.",
         upstream_status_code=502,
-        model=core.OPENAI_MODEL,
-        retry_attempt=core.OPENAI_MAX_RETRIES + 1,
+        model=OPENAI_MODEL,
+        retry_attempt=OPENAI_MAX_RETRIES + 1,
     ) from last_exc
 
 
 async def llm_process_chunk(chunk) -> ChunkExtractionResult:
     """Run one text chunk through the extraction prompt and normalize the result."""
 
-    core = _core()
-
     source_file_line = ""
-    if core.OPENAI_INCLUDE_SOURCE_METADATA:
+    if OPENAI_INCLUDE_SOURCE_METADATA:
         source_file_line = f"- source_file: {chunk.source_file or 'null'}\n"
     user_content = (
         "Document chunk metadata:\n"
@@ -427,9 +482,9 @@ async def llm_process_chunk(chunk) -> ChunkExtractionResult:
         "Document chunk:\n"
         f"{chunk.text}"
     )
-    user_content = core.privacy_transform_text_for_upstream(user_content)
-    result = await core.retry_openai_call(
-        instructions=core.select_extraction_prompt(has_text=True, has_visual_pages=False),
+    user_content = privacy_transform_text_for_upstream(user_content)
+    result = await retry_openai_call(
+        instructions=select_extraction_prompt(has_text=True, has_visual_pages=False),
         input_payload=user_content,
         schema=ChunkExtractionResult,
         schema_name="chunk_extraction_result",
@@ -437,8 +492,8 @@ async def llm_process_chunk(chunk) -> ChunkExtractionResult:
         cache_scope="text_chunk",
     )
 
-    normalized_entities = [core.normalize_entity(entity) for entity in result.entities]
-    normalized_relationships = [core.normalize_relationship(relationship) for relationship in result.relationships]
+    normalized_entities = [normalize_entity(entity) for entity in result.entities]
+    normalized_relationships = [normalize_relationship(relationship) for relationship in result.relationships]
     return ChunkExtractionResult(
         entities=normalized_entities,
         relationships=normalized_relationships,
@@ -454,28 +509,26 @@ def build_openai_input_parts(
 ) -> list[dict[str, Any]] | str:
     """Build the exact user payload sent to the Responses API."""
 
-    core = _core()
-
     visual_pages = visual_pages or []
     if not visual_pages:
         return text_input or ""
 
-    max_visual_pages_in_call = max_visual_pages_in_call or core.MAX_VISUAL_PAGES_PER_CALL
-    allowed_visual_pages = min(max_visual_pages_in_call, core.OPENAI_MAX_IMAGE_COUNT)
+    max_visual_pages_in_call = max_visual_pages_in_call or MAX_VISUAL_PAGES_PER_CALL
+    allowed_visual_pages = min(max_visual_pages_in_call, OPENAI_MAX_IMAGE_COUNT)
     total_visual_pages = len(visual_pages)
     if total_visual_pages > allowed_visual_pages:
-        core.log_event(
+        log_event(
             logging.INFO,
             (
                 f"Truncated visual inputs from {total_visual_pages} to {allowed_visual_pages} "
-                f"(max_visual_pages_per_call={max_visual_pages_in_call}, max_image_count={core.OPENAI_MAX_IMAGE_COUNT})"
+                f"(max_visual_pages_per_call={max_visual_pages_in_call}, max_image_count={OPENAI_MAX_IMAGE_COUNT})"
             ),
             step="visual_pages_truncated",
             status="ok",
         )
 
     selected_visual_pages = visual_pages[:allowed_visual_pages]
-    core.enforce_multimodal_guardrails(
+    enforce_multimodal_guardrails(
         selected_visual_pages,
         max_visual_pages_in_call=max_visual_pages_in_call,
         text_input=text_input,
@@ -483,7 +536,7 @@ def build_openai_input_parts(
 
     content_parts: list[dict[str, Any]] = []
     if text_input:
-        content_parts.append({"type": "input_text", "text": core.privacy_transform_text_for_upstream(text_input)})
+        content_parts.append({"type": "input_text", "text": privacy_transform_text_for_upstream(text_input)})
     else:
         content_parts.append(
             {
@@ -493,10 +546,10 @@ def build_openai_input_parts(
         )
     for visual_page in selected_visual_pages:
         metadata_lines = ["Visual page metadata:"]
-        if core.OPENAI_INCLUDE_SOURCE_METADATA:
+        if OPENAI_INCLUDE_SOURCE_METADATA:
             metadata_lines.append(f"- source_file: {visual_page.source_file or 'null'}")
         metadata_lines.append(f"- page: {visual_page.page if visual_page.page is not None else 'null'}")
-        metadata = core.privacy_transform_text_for_upstream("\n".join(metadata_lines))
+        metadata = privacy_transform_text_for_upstream("\n".join(metadata_lines))
         content_parts.append({"type": "input_text", "text": metadata})
         content_parts.append({"type": "input_image", "image_url": visual_page.data_url})
     return [{"role": "user", "content": content_parts}]
@@ -507,12 +560,11 @@ def select_extraction_prompt(
     has_text: bool,
     has_visual_pages: bool,
 ) -> str:
-    core = _core()
     if has_text and has_visual_pages:
-        return core.HYBRID_EXTRACTION_PROMPT
+        return HYBRID_EXTRACTION_PROMPT
     if has_visual_pages:
-        return core.VISION_EXTRACTION_PROMPT
-    return core.TEXT_EXTRACTION_PROMPT
+        return VISION_EXTRACTION_PROMPT
+    return TEXT_EXTRACTION_PROMPT
 
 
 def estimate_multimodal_timeout_risk(*, text_input: str | None, visual_pages_in_call: int, pipeline: str) -> str:
@@ -546,31 +598,28 @@ async def execute_structured_extraction_call(
     strategy: str,
 ) -> ChunkExtractionResult:
     """Execute one multimodal extraction call with timeout-risk observability."""
-
-    core = _core()
-
-    timeout_risk = core.estimate_multimodal_timeout_risk(
+    timeout_risk = estimate_multimodal_timeout_risk(
         text_input=input_text,
         visual_pages_in_call=len(visual_pages),
         pipeline=pipeline,
     )
-    core.log_event(
+    log_event(
         logging.INFO,
         (
             f"Preparing multimodal extraction call "
             f"(pipeline={pipeline}, strategy={strategy}, visual_pages_total={len(visual_pages)}, "
-            f"visual_pages_in_call={len(visual_pages)}, timeout_seconds={core.OPENAI_TIMEOUT_SECONDS}, timeout_risk={timeout_risk})"
+            f"visual_pages_in_call={len(visual_pages)}, timeout_seconds={OPENAI_TIMEOUT_SECONDS}, timeout_risk={timeout_risk})"
         ),
         step="multimodal_call",
         status="ok",
     )
-    input_payload = core.build_openai_input_parts(
+    input_payload = build_openai_input_parts(
         text_input=input_text,
         visual_pages=visual_pages,
         max_visual_pages_in_call=max(len(visual_pages), 1),
     )
-    return await core.retry_openai_call(
-        instructions=core.select_extraction_prompt(
+    return await retry_openai_call(
+        instructions=select_extraction_prompt(
             has_text=bool(input_text and input_text.strip()),
             has_visual_pages=bool(visual_pages),
         ),
@@ -585,14 +634,12 @@ async def execute_structured_extraction_call(
 async def process_single_document_call(segments: list, visual_pages: list | None = None) -> ChunkExtractionResult:
     """Process one document in as few model calls as safely possible."""
 
-    core = _core()
-
     visual_pages = visual_pages or []
-    input_text = core.build_single_call_input(segments) if segments else None
+    input_text = build_single_call_input(segments) if segments else None
     pipeline = "hybrid" if input_text and visual_pages else ("vision" if visual_pages else "text")
     strategy = "single_call"
     if not visual_pages:
-        result = await core.execute_structured_extraction_call(
+        result = await execute_structured_extraction_call(
             input_text=input_text,
             visual_pages=[],
             step="llm_single",
@@ -601,23 +648,23 @@ async def process_single_document_call(segments: list, visual_pages: list | None
         )
     else:
         per_call_visual_limit = (
-            core.MAX_VISUAL_PAGES_PER_CALL_VISION
+            MAX_VISUAL_PAGES_PER_CALL_VISION
             if pipeline == "vision"
-            else core.MAX_VISUAL_PAGES_PER_CALL
+            else MAX_VISUAL_PAGES_PER_CALL
         )
         batch_size = min(
             per_call_visual_limit,
-            core.MAX_VISUAL_PAGES_HYBRID if pipeline == "hybrid" else core.MAX_VISUAL_PAGES_VISION,
+            MAX_VISUAL_PAGES_HYBRID if pipeline == "hybrid" else MAX_VISUAL_PAGES_VISION,
             len(visual_pages),
         )
         while True:
             try:
                 batch_results: list[ChunkExtractionResult] = []
-                visual_batches = core.chunk_visual_pages(visual_pages, batch_size)
+                visual_batches = chunk_visual_pages(visual_pages, batch_size)
                 for index, visual_batch in enumerate(visual_batches):
                     batch_text = input_text if index == 0 else None
                     batch_results.append(
-                        await core.execute_structured_extraction_call(
+                        await execute_structured_extraction_call(
                             input_text=batch_text,
                             visual_pages=visual_batch,
                             step="llm_single",
@@ -634,7 +681,7 @@ async def process_single_document_call(segments: list, visual_pages: list | None
             except HTTPException as exc:
                 if exc.status_code in {502, 504} and batch_size > 1 and visual_pages:
                     next_batch_size = max(1, batch_size // 2)
-                    core.log_event(
+                    log_event(
                         logging.INFO,
                         (
                             f"Reducing multimodal batch size from {batch_size} to {next_batch_size} "
@@ -646,7 +693,7 @@ async def process_single_document_call(segments: list, visual_pages: list | None
                     batch_size = next_batch_size
                     continue
                 if exc.status_code in {502, 504} and input_text and pipeline == "hybrid":
-                    core.log_event(
+                    log_event(
                         logging.INFO,
                         (
                             "Hybrid multimodal extraction failed after batch reduction; "
@@ -655,7 +702,7 @@ async def process_single_document_call(segments: list, visual_pages: list | None
                         step="strategy_fallback",
                         status="fallback",
                     )
-                    result = await core.execute_structured_extraction_call(
+                    result = await execute_structured_extraction_call(
                         input_text=input_text,
                         visual_pages=[],
                         step="llm_single",
@@ -672,39 +719,37 @@ async def process_single_document_call(segments: list, visual_pages: list | None
     pages = {segment.page for segment in segments if segment.page is not None}
     if not pages:
         pages = {visual_page.page for visual_page in visual_pages if visual_page.page is not None}
-    fallback_chunk = core.DocumentChunk(
+    fallback_chunk = DocumentChunk(
         source_file=source_file,
         page=next(iter(pages)) if len(pages) == 1 else None,
         text=input_text or "",
     )
     normalized = ChunkExtractionResult(
-        entities=[core.normalize_entity(entity) for entity in result.entities],
-        relationships=[core.normalize_relationship(relationship) for relationship in result.relationships],
+        entities=[normalize_entity(entity) for entity in result.entities],
+        relationships=[normalize_relationship(relationship) for relationship in result.relationships],
         ambiguities=result.ambiguities,
     )
-    return core.enrich_missing_provenance(normalized, fallback_chunk)
+    return enrich_missing_provenance(normalized, fallback_chunk)
 
 
 async def process_chunked_document_call(segments: list) -> ChunkExtractionResult:
     """Run the chunked text pipeline with bounded parallelism."""
 
-    core = _core()
-
-    chunks = core.adaptive_chunk_segments(
+    chunks = adaptive_chunk_segments(
         segments,
-        target_chars=min(core.CHUNK_TARGET_CHARS, core.CHUNK_MAX_CHARS),
-        max_chars=min(core.CHUNK_MAX_CHARS, core.CHUNK_CHAR_LIMIT),
-        overlap_chars=core.CHUNK_OVERLAP_CHARS,
+        target_chars=min(CHUNK_TARGET_CHARS, CHUNK_MAX_CHARS),
+        max_chars=min(CHUNK_MAX_CHARS, CHUNK_CHAR_LIMIT),
+        overlap_chars=CHUNK_OVERLAP_CHARS,
     )
     if not chunks:
         return ChunkExtractionResult(entities=[], relationships=[], ambiguities=[])
 
-    sem = asyncio.Semaphore(core.PARALLEL_LLM_CALLS)
+    sem = asyncio.Semaphore(PARALLEL_LLM_CALLS)
 
     async def guarded_chunk_call(chunk) -> ChunkExtractionResult:
         async with sem:
-            result = await core.llm_process_chunk(chunk)
-            return core.enrich_missing_provenance(result, chunk)
+            result = await llm_process_chunk(chunk)
+            return enrich_missing_provenance(result, chunk)
 
     results = await asyncio.gather(*(guarded_chunk_call(chunk) for chunk in chunks))
     return ChunkExtractionResult(
@@ -717,29 +762,25 @@ async def process_chunked_document_call(segments: list) -> ChunkExtractionResult
 def enrich_missing_provenance(result: ChunkExtractionResult, chunk) -> ChunkExtractionResult:
     """Backfill provenance omitted by the model using the source chunk metadata."""
 
-    core = _core()
-
     entities = []
     for entity in result.entities:
         payload = entity.model_dump()
         payload["source_file"] = payload.get("source_file") or chunk.source_file
         payload["page"] = payload.get("page") if payload.get("page") is not None else chunk.page
-        entities.append(core.Entity.model_validate(payload))
+        entities.append(Entity.model_validate(payload))
 
     relationships = []
     for relationship in result.relationships:
         payload = relationship.model_dump()
         payload["source_file"] = payload.get("source_file") or chunk.source_file
         payload["page"] = payload.get("page") if payload.get("page") is not None else chunk.page
-        relationships.append(core.Relationship.model_validate(payload))
+        relationships.append(Relationship.model_validate(payload))
 
     return ChunkExtractionResult(entities=entities, relationships=relationships, ambiguities=result.ambiguities)
 
 
 async def extract_payload_from_uploads(file_payloads: list) -> dict[str, Any]:
     """Run the full extraction pipeline on already materialized uploads."""
-
-    core = _core()
 
     if not file_payloads:
         raise HTTPException(status_code=400, detail="No files uploaded.")
@@ -754,13 +795,13 @@ async def extract_payload_from_uploads(file_payloads: list) -> dict[str, Any]:
             raw = uploaded_file.raw
             filename = uploaded_file.filename
             content_type = uploaded_file.content_type
-            core.log_event(
+            log_event(
                 logging.INFO,
                 f"Processing upload (bytes={len(raw)})",
                 step="upload_validate",
                 status="ok",
             )
-            plan = core.route_uploaded_file(raw, filename, content_type)
+            plan = route_uploaded_file(raw, filename, content_type)
             uploaded_file.raw = b""
             if not plan.segments and not plan.visual_pages:
                 continue
@@ -769,26 +810,26 @@ async def extract_payload_from_uploads(file_payloads: list) -> dict[str, Any]:
             all_segments.extend(plan.segments)
             processed_visual_pages.extend(plan.visual_pages)
             filtered_segments = plan.relevant_segments or plan.segments
-            deterministic_result, parser_sufficient, parser_notes = core.build_deterministic_document_facts(plan)
-            llm_segments = core.prepare_segments_for_llm(
+            deterministic_result, parser_sufficient, parser_notes = build_deterministic_document_facts(plan)
+            llm_segments = prepare_segments_for_llm(
                 filtered_segments,
                 document_class=plan.document_class,
             )
             visual_pages_for_extraction = plan.visual_pages
-            if plan.pipeline == "hybrid" and core.should_deescalate_hybrid_to_text(
+            if plan.pipeline == "hybrid" and should_deescalate_hybrid_to_text(
                 document_class=plan.document_class,
                 segments=llm_segments,
                 visual_pages=plan.visual_pages,
             ):
                 visual_pages_for_extraction = []
-                core.log_event(
+                log_event(
                     logging.INFO,
                     f"De-escalated hybrid extraction to text-only for class={plan.document_class}",
                     step="strategy_fallback",
                     status="fallback",
                 )
             if plan.decision_trace:
-                core.log_event(
+                log_event(
                     logging.INFO,
                     (
                         f"Document class selected={plan.document_class}; "
@@ -798,7 +839,7 @@ async def extract_payload_from_uploads(file_payloads: list) -> dict[str, Any]:
                     status="ok",
                 )
             if parser_notes:
-                core.log_event(
+                log_event(
                     logging.INFO,
                     f"Parser extracted structured facts with {len(parser_notes)} parser notes",
                     step="parser_first",
@@ -807,7 +848,7 @@ async def extract_payload_from_uploads(file_payloads: list) -> dict[str, Any]:
 
             if parser_sufficient and deterministic_result is not None:
                 extracted_results.append(deterministic_result)
-                core.log_event(
+                log_event(
                     logging.INFO,
                     f"Skipping LLM extraction because parser sufficiency passed for class={plan.document_class}",
                     step="parser_sufficiency",
@@ -816,7 +857,7 @@ async def extract_payload_from_uploads(file_payloads: list) -> dict[str, Any]:
                 continue
             if deterministic_result is not None and not llm_segments and not visual_pages_for_extraction:
                 extracted_results.append(deterministic_result)
-                core.log_event(
+                log_event(
                     logging.INFO,
                     "Skipping LLM extraction because minimization left no safe high-signal text segments",
                     step="privacy_minimization",
@@ -826,25 +867,25 @@ async def extract_payload_from_uploads(file_payloads: list) -> dict[str, Any]:
 
             if visual_pages_for_extraction:
                 try:
-                    result = await core.process_single_document_call(llm_segments, visual_pages_for_extraction)
+                    result = await process_single_document_call(llm_segments, visual_pages_for_extraction)
                 except HTTPException as exc:
                     if exc.status_code == 502 and exc.detail == "Invalid upstream response." and llm_segments:
-                        core.log_event(
+                        log_event(
                             logging.INFO,
                             f"{plan.pipeline.capitalize()} extraction failed validation; falling back to chunked text analysis",
                             step="strategy_fallback",
                             status="fallback",
                         )
                         try:
-                            result = await core.process_chunked_document_call(llm_segments)
+                            result = await process_chunked_document_call(llm_segments)
                         except HTTPException as fallback_exc:
                             if fallback_exc.status_code in {429, 502, 503, 504}:
                                 processing_errors.append(
-                                    core.serialize_processing_error(
+                                    serialize_processing_error(
                                         fallback_exc, default_stage="entity_extraction"
                                     )
                                 )
-                                core.log_event(
+                                log_event(
                                     logging.WARNING,
                                     "Chunked text fallback also failed; returning partial multimodal result",
                                     step="partial_fallback",
@@ -856,9 +897,9 @@ async def extract_payload_from_uploads(file_payloads: list) -> dict[str, Any]:
                             raise
                     elif exc.status_code in {429, 502, 503, 504}:
                         processing_errors.append(
-                            core.serialize_processing_error(exc, default_stage="entity_extraction")
+                            serialize_processing_error(exc, default_stage="entity_extraction")
                         )
-                        core.log_event(
+                        log_event(
                             logging.WARNING,
                             "Continuing with partial result after multimodal upstream failure",
                             step="partial_fallback",
@@ -870,10 +911,10 @@ async def extract_payload_from_uploads(file_payloads: list) -> dict[str, Any]:
                     else:
                         raise
             else:
-                strategy, metrics = core.choose_processing_strategy(llm_segments)
-                single_call_input = core.build_single_call_input(llm_segments)
-                if strategy == "single_call" and core.single_call_payload_too_large(single_call_input):
-                    core.log_event(
+                strategy, metrics = choose_processing_strategy(llm_segments)
+                single_call_input = build_single_call_input(llm_segments)
+                if strategy == "single_call" and single_call_payload_too_large(single_call_input):
+                    log_event(
                         logging.INFO,
                         (
                             f"Single-call input exceeded safe limit; falling back to chunked "
@@ -886,25 +927,25 @@ async def extract_payload_from_uploads(file_payloads: list) -> dict[str, Any]:
 
                 if strategy == "single_call":
                     try:
-                        result = await core.process_single_document_call(llm_segments)
+                        result = await process_single_document_call(llm_segments)
                     except HTTPException as exc:
                         if exc.status_code == 502 and exc.detail == "Invalid upstream response.":
-                            core.log_event(
+                            log_event(
                                 logging.INFO,
                                 "Single-call extraction failed validation; falling back to chunked",
                                 step="strategy_fallback",
                                 status="fallback",
                             )
                             try:
-                                result = await core.process_chunked_document_call(llm_segments)
+                                result = await process_chunked_document_call(llm_segments)
                             except HTTPException as fallback_exc:
                                 if fallback_exc.status_code in {429, 502, 503, 504}:
                                     processing_errors.append(
-                                        core.serialize_processing_error(
+                                        serialize_processing_error(
                                             fallback_exc, default_stage="entity_extraction"
                                         )
                                     )
-                                    core.log_event(
+                                    log_event(
                                         logging.WARNING,
                                         "Chunked fallback also failed; returning partial text result",
                                         step="partial_fallback",
@@ -916,9 +957,9 @@ async def extract_payload_from_uploads(file_payloads: list) -> dict[str, Any]:
                                 raise
                         elif exc.status_code in {429, 502, 503, 504}:
                             processing_errors.append(
-                                core.serialize_processing_error(exc, default_stage="entity_extraction")
+                                serialize_processing_error(exc, default_stage="entity_extraction")
                             )
-                            core.log_event(
+                            log_event(
                                 logging.WARNING,
                                 "Continuing with partial result after text extraction upstream failure",
                                 step="partial_fallback",
@@ -931,13 +972,13 @@ async def extract_payload_from_uploads(file_payloads: list) -> dict[str, Any]:
                             raise
                 else:
                     try:
-                        result = await core.process_chunked_document_call(llm_segments)
+                        result = await process_chunked_document_call(llm_segments)
                     except HTTPException as exc:
                         if exc.status_code in {429, 502, 503, 504}:
                             processing_errors.append(
-                                core.serialize_processing_error(exc, default_stage="entity_extraction")
+                                serialize_processing_error(exc, default_stage="entity_extraction")
                             )
-                            core.log_event(
+                            log_event(
                                 logging.WARNING,
                                 "Continuing with partial result after chunked upstream failure",
                                 step="partial_fallback",
@@ -967,8 +1008,8 @@ async def extract_payload_from_uploads(file_payloads: list) -> dict[str, Any]:
                 )
             extracted_results.append(result)
     finally:
-        core.clear_uploaded_file_payloads(file_payloads)
-        core.clear_visual_pages(processed_visual_pages)
+        clear_uploaded_file_payloads(file_payloads)
+        clear_visual_pages(processed_visual_pages)
 
     if not found_extractable_segments:
         raise HTTPException(status_code=400, detail="No extractable content found in uploaded files.")
@@ -976,22 +1017,22 @@ async def extract_payload_from_uploads(file_payloads: list) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail="No processable document content found.")
 
     deduped_entities = (
-        core.deduplicate_entities([entity for result in extracted_results for entity in result.entities])
+        deduplicate_entities([entity for result in extracted_results for entity in result.entities])
         if extracted_results
         else []
     )
     deduped_relationships = (
-        core.deduplicate_relationships(
+        deduplicate_relationships(
             [relationship for result in extracted_results for relationship in result.relationships]
         )
         if extracted_results
         else []
     )
-    merged_entities = core.merge_entities(deduped_entities) if deduped_entities else []
-    merged_relationships = core.merge_relationships(deduped_relationships) if deduped_relationships else []
+    merged_entities = merge_entities(deduped_entities) if deduped_entities else []
+    merged_relationships = merge_relationships(deduped_relationships) if deduped_relationships else []
     ambiguities = [ambiguity for result in extracted_results for ambiguity in result.ambiguities] if extracted_results else []
 
-    final_output = core.post_process_final_output(
+    final_output = post_process_final_output(
         FinalUBOResult.model_validate(
             {
                 "entities": [entity.model_dump(mode="json") for entity in merged_entities],
@@ -1013,8 +1054,8 @@ async def extract_payload_from_uploads(file_payloads: list) -> dict[str, Any]:
         all_segments,
         ambiguities,
     )
-    payload = core.build_response_payload(final_output)
-    core.clear_document_segments(all_segments)
+    payload = build_response_payload(final_output)
+    clear_document_segments(all_segments)
     if processing_errors:
         payload["partial"] = True
         payload["processing_errors"] = processing_errors
@@ -1022,23 +1063,21 @@ async def extract_payload_from_uploads(file_payloads: list) -> dict[str, Any]:
 
 
 async def extract(files: list[UploadFile]):
-    core = _core()
-
-    core.purge_expired_jobs()
+    purge_expired_jobs()
     file_payloads: list = []
     try:
         for uploaded_file in files:
-            raw = await core.read_upload_bytes(uploaded_file)
-            core.validate_upload(uploaded_file, raw)
+            raw = await read_upload_bytes(uploaded_file)
+            validate_upload(uploaded_file, raw)
             file_payloads.append(
-                core.UploadedFilePayload(
+                UploadedFilePayload(
                     filename=uploaded_file.filename or "",
                     content_type=(uploaded_file.content_type or "").lower(),
                     raw=raw,
                 )
             )
-        payload = await core.extract_payload_from_uploads(file_payloads)
-        core.log_event(logging.INFO, "Extraction completed", step="response", status="ok")
-        return core.JSONResponse(payload, headers={core.REQUEST_ID_HEADER: core.request_id_ctx.get()})
+        payload = await extract_payload_from_uploads(file_payloads)
+        log_event(logging.INFO, "Extraction completed", step="response", status="ok")
+        return JSONResponse(payload, headers={REQUEST_ID_HEADER: request_id_ctx.get()})
     finally:
-        core.clear_uploaded_file_payloads(file_payloads)
+        clear_uploaded_file_payloads(file_payloads)

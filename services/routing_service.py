@@ -2,9 +2,8 @@
 
 The functions in this module decide which segments are worth sending to the
 LLM, when chunking is necessary, and when deterministic parser-first output is
-already strong enough. Utility-style routing heuristics are imported directly;
-the parser-first extraction block still uses the backend facade while the
-remaining dependencies are extracted incrementally.
+already strong enough. Routing heuristics now import their dependencies
+directly so strategy selection no longer depends on the backend facade.
 """
 
 from __future__ import annotations
@@ -30,18 +29,31 @@ from config.runtime import (
     DocumentChunk,
     DocumentSegment,
 )
+from domain.deduplication import (
+    choose_preferred_value,
+    deduplicate_entities,
+    deduplicate_relationships,
+    merge_entities,
+    merge_relationships,
+)
 from domain.logging_utils import log_event
 from domain.normalization import normalize_whitespace
+from domain.privacy import privacy_transform_text_for_upstream
 from services.ingestion_service import collect_document_text
-from services.parser_service import extract_ownership_row_hints, has_register_ownership_markers
-
-
-def _core():
-    from services import backend_service as core
-
-    return core
-
-
+from services.parser_service import (
+    build_parser_entity,
+    build_parser_relationship,
+    extract_ownership_row_hints,
+    extract_shareholder_contributions,
+    has_register_ownership_markers,
+    infer_entity_type_from_name,
+    normalize_ownership_percent,
+    parse_management_names,
+    parse_register_address,
+    parse_register_subject_entity,
+)
+from services.relationship_service import extract_partnership_role_relationships
+from schemas import ChunkExtractionResult, Entity
 def score_segment_relevance(segment) -> int:
     """Cheap relevance scoring used to avoid wasting model calls on obvious noise."""
 
@@ -218,7 +230,6 @@ def build_segment_block(segment) -> str:
 
 
 def build_single_call_input(segments: list) -> str:
-    core = _core()
     pages = sorted({segment.page for segment in segments if segment.page is not None})
     page_span = f"{pages[0]}-{pages[-1]}" if pages else "null"
     combined_blocks = "\n\n".join(build_segment_block(segment) for segment in segments if segment.text.strip())
@@ -227,10 +238,10 @@ def build_single_call_input(segments: list) -> str:
         f"- page_span: {page_span}",
         f"- segment_count: {len(segments)}",
     ]
-    if core.OPENAI_INCLUDE_SOURCE_METADATA:
+    if OPENAI_INCLUDE_SOURCE_METADATA:
         source_files = sorted({segment.source_file for segment in segments if segment.source_file})
         metadata_lines.insert(1, f"- source_files: {', '.join(source_files) if source_files else 'null'}")
-    return core.privacy_transform_text_for_upstream(
+    return privacy_transform_text_for_upstream(
         "\n".join(metadata_lines) + "\n\nDocument content:\n" + combined_blocks
     )
 
@@ -446,7 +457,6 @@ def adaptive_chunk_segments(
 
 
 def parse_register_legend_relationships(segments: list, subject_entity) -> list:
-    core = _core()
     if subject_entity is None:
         return []
     relationships: list = []
@@ -460,11 +470,11 @@ def parse_register_legend_relationships(segments: list, subject_entity) -> list:
         "geschäftsführer": "managing_director_of",
     }
     for segment in segments:
-        compact = core.normalize_whitespace(segment.text).lower()
+        compact = normalize_whitespace(segment.text).lower()
         for label, relationship_type in label_map.items():
             if label in compact:
                 relationships.append(
-                    core.build_parser_relationship(
+                    build_parser_relationship(
                         from_name=label,
                         to_name=subject_entity.name,
                         relationship_type=relationship_type,
@@ -480,7 +490,6 @@ def parse_register_legend_relationships(segments: list, subject_entity) -> list:
 def build_deterministic_document_facts(plan) -> tuple[object | None, bool, list[str]]:
     """Extract parser-first facts for structured register-style documents."""
 
-    core = _core()
     if not plan.segments:
         return None, False, []
 
@@ -496,21 +505,21 @@ def build_deterministic_document_facts(plan) -> tuple[object | None, bool, list[
     entities: list = []
     relationships: list = []
     ambiguities: list[str] = []
-    subject_entity = core.parse_register_subject_entity(plan.segments)
+    subject_entity = parse_register_subject_entity(plan.segments)
     if subject_entity is not None:
         entities.append(subject_entity)
     else:
         ambiguities.append("parser_register: subject entity could not be resolved deterministically")
 
     if subject_entity is not None:
-        address, address_evidence, address_page = core.parse_register_address(plan.segments)
+        address, address_evidence, address_page = parse_register_address(plan.segments)
         if address and address_evidence:
             subject_payload = subject_entity.model_dump()
             subject_payload["address"] = address
-            subject_payload["evidence_text"] = core.choose_preferred_value(subject_payload.get("evidence_text"), address_evidence)
-            subject_entity = core.Entity.model_validate(subject_payload)
+            subject_payload["evidence_text"] = choose_preferred_value(subject_payload.get("evidence_text"), address_evidence)
+            subject_entity = Entity.model_validate(subject_payload)
             entities[0] = subject_entity
-            address_entity = core.build_parser_entity(
+            address_entity = build_parser_entity(
                 name=address,
                 evidence_text=address_evidence,
                 source_file=subject_entity.source_file,
@@ -521,7 +530,7 @@ def build_deterministic_document_facts(plan) -> tuple[object | None, bool, list[
             )
             entities.append(address_entity)
             relationships.append(
-                core.build_parser_relationship(
+                build_parser_relationship(
                     from_name=subject_entity.name,
                     to_name=address_entity.name,
                     relationship_type="registered_at",
@@ -531,8 +540,8 @@ def build_deterministic_document_facts(plan) -> tuple[object | None, bool, list[
                 )
             )
 
-        for manager_name, evidence_text, page in core.parse_management_names(plan.segments):
-            manager_entity = core.build_parser_entity(
+        for manager_name, evidence_text, page in parse_management_names(plan.segments):
+            manager_entity = build_parser_entity(
                 name=manager_name,
                 evidence_text=evidence_text,
                 source_file=subject_entity.source_file,
@@ -542,7 +551,7 @@ def build_deterministic_document_facts(plan) -> tuple[object | None, bool, list[
             )
             entities.append(manager_entity)
             relationships.append(
-                core.build_parser_relationship(
+                build_parser_relationship(
                     from_name=manager_entity.name,
                     to_name=subject_entity.name,
                     relationship_type="managing_director_of",
@@ -552,35 +561,35 @@ def build_deterministic_document_facts(plan) -> tuple[object | None, bool, list[
                 )
             )
 
-    contributions = core.extract_shareholder_contributions(plan.segments)
+    contributions = extract_shareholder_contributions(plan.segments)
     if subject_entity is not None and contributions:
         for contribution in contributions:
-            owner_name = core.normalize_whitespace(contribution.get("name") or "")
+            owner_name = normalize_whitespace(contribution.get("name") or "")
             if not owner_name:
                 continue
-            owner_entity = core.build_parser_entity(
+            owner_entity = build_parser_entity(
                 name=owner_name,
                 evidence_text=contribution.get("evidence_text") or owner_name,
                 source_file=subject_entity.source_file,
                 page=contribution.get("page"),
-                entity_type=core.infer_entity_type_from_name(owner_name),
+                entity_type=infer_entity_type_from_name(owner_name),
                 jurisdiction=subject_entity.jurisdiction,
             )
             entities.append(owner_entity)
             relationships.append(
-                core.build_parser_relationship(
+                build_parser_relationship(
                     from_name=owner_entity.name,
                     to_name=subject_entity.name,
                     relationship_type="shareholder_of",
                     evidence_text=contribution.get("evidence_text") or owner_name,
                     source_file=subject_entity.source_file,
                     page=contribution.get("page"),
-                    ownership_percent=core.normalize_ownership_percent(contribution.get("ownership_percent")),
+                    ownership_percent=normalize_ownership_percent(contribution.get("ownership_percent")),
                 )
             )
 
     if plan.document_class == "partnership_register" and subject_entity is not None:
-        partnership_relationships, partnership_notes = core.extract_partnership_role_relationships(plan.segments, entities, relationships)
+        partnership_relationships, partnership_notes = extract_partnership_role_relationships(plan.segments, entities, relationships)
         relationships.extend(partnership_relationships)
         ambiguities.extend(f"parser_partnership: {note}" for note in partnership_notes)
 
@@ -596,10 +605,10 @@ def build_deterministic_document_facts(plan) -> tuple[object | None, bool, list[
     if has_subject and not has_structured_relationships:
         ambiguities.append("parser_register: subject entity found but no high-confidence structured relationships extracted")
 
-    deduped_entities = core.merge_entities(core.deduplicate_entities(entities)) if entities else []
-    deduped_relationships = core.merge_relationships(core.deduplicate_relationships(relationships)) if relationships else []
+    deduped_entities = merge_entities(deduplicate_entities(entities)) if entities else []
+    deduped_relationships = merge_relationships(deduplicate_relationships(relationships)) if relationships else []
     return (
-        core.ChunkExtractionResult.model_validate(
+        ChunkExtractionResult.model_validate(
             {
                 "entities": [entity.model_dump(mode="json") for entity in deduped_entities],
                 "relationships": [relationship.model_dump(mode="json") for relationship in deduped_relationships],

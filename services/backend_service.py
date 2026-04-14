@@ -10,10 +10,8 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import difflib
 import io
 import logging
-import os
 import re
 import secrets
 import time
@@ -39,10 +37,12 @@ from parsers import share_capital as share_capital_parser
 from schemas import Entity, FinalUBOResult
 
 from config.runtime import *  # noqa: F401,F403 - compatibility facade re-exports runtime settings and dataclasses
+from domain.entity_utils import *  # noqa: F401,F403 - compatibility facade for stable ID and entity merge helpers
 from domain.logging_utils import *  # noqa: F401,F403 - compatibility facade for handlers and structured logging
 from domain.normalization import *  # noqa: F401,F403 - compatibility facade for pure name and endpoint normalization helpers
 from domain.privacy import *  # noqa: F401,F403 - compatibility facade for privacy boundaries
 from domain.deduplication import *  # noqa: F401,F403 - compatibility facade for semantic dedupe helpers
+from domain.reference_resolution import *  # noqa: F401,F403 - compatibility facade for alias lookup and endpoint resolution
 from domain.relationship_resolution import *  # noqa: F401,F403 - compatibility facade for graph repair helpers
 from domain.target_resolution import *  # noqa: F401,F403 - compatibility facade for target selection helpers
 from services.cache_service import *  # noqa: F401,F403 - compatibility facade for short-lived extraction caching
@@ -54,6 +54,7 @@ from services.parser_service import *  # noqa: F401,F403 - compatibility facade 
 from services.postprocess_service import *  # noqa: F401,F403 - compatibility facade for final payload assembly
 from services.relationship_service import *  # noqa: F401,F403 - compatibility facade for relationship graph normalization helpers
 from services.routing_service import *  # noqa: F401,F403 - compatibility facade for extraction strategy helpers
+from services.upload_service import *  # noqa: F401,F403 - compatibility facade for upload validation helpers
 from services.ubo_service import *  # noqa: F401,F403 - compatibility facade for deterministic UBO derivation
 
 
@@ -116,74 +117,6 @@ def privacy_transform_text_for_upstream(text: str) -> str:
         transformed = re.sub(r"\b[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}\b", "[EMAIL]", transformed)
     transformed = re.sub(r"\n{3,}", "\n\n", transformed)
     return transformed
-
-
-PARTNERSHIP_LEGAL_FORM_PATTERN = re.compile(
-    r"\b("
-    r"gmbh\s*&\s*co\s*kg|"
-    r"kommanditgesellschaft|"
-    r"kommanditist(?:/in)?|"
-    r"komplement(?:aer|[aä])r?(?:in)?|"
-    r"unbeschr(?:aenkt|[aä]nkt)\s+haftende(?:/r)?\s+gesellschafter(?:/in)?|"
-    r"offene\s+gesellschaft|"
-    r"offene\s+handelsgesellschaft|"
-    r"\bkg\b|"
-    r"\bog\b|"
-    r"\bohg\b|"
-    r"limited\s+partnership|"
-    r"general\s+partner|"
-    r"limited\s+partner"
-    r")\b",
-    re.I,
-)
-
-PARTNERSHIP_LIMITED_PARTNER_PATTERN = re.compile(
-    r"\b(kommanditist(?:/in)?|limited\s+partner|haftsumme)\b",
-    re.I,
-)
-
-PARTNERSHIP_GENERAL_PARTNER_PATTERN = re.compile(
-    r"\b(komplement(?:aer|[aä])r?(?:in)?|general\s+partner|unbeschr(?:aenkt|[aä]nkt)\s+haftende(?:/r)?\s+gesellschafter(?:/in)?)\b",
-    re.I,
-)
-
-
-def person_birth_token(entity: Entity) -> str:
-    return (
-        extract_embedded_date(entity.name)
-        or extract_embedded_date(entity.canonical_name)
-        or extract_embedded_date(entity.evidence_text)
-        or ""
-    )
-
-
-def is_likely_ocr_person_name_variant(a: Entity, b: Entity) -> bool:
-    if a.entity_type != "person" or b.entity_type != "person":
-        return False
-    a_tokens = [token for token in person_name_tokens(a.name) if token not in PERSON_SUFFIX_TOKENS]
-    b_tokens = [token for token in person_name_tokens(b.name) if token not in PERSON_SUFFIX_TOKENS]
-    if len(a_tokens) < 2 or len(b_tokens) < 2:
-        return False
-    if a_tokens[0] != b_tokens[0]:
-        return False
-    if person_birth_token(a) != person_birth_token(b) or not person_birth_token(a):
-        return False
-    a_last = a_tokens[-1]
-    b_last = b_tokens[-1]
-    if a_last == b_last:
-        return True
-    similarity = difflib.SequenceMatcher(None, a_last, b_last).ratio()
-    return similarity >= 0.88 and abs(len(a_last) - len(b_last)) <= 1
-
-
-def entity_merge_priority(entity: Entity) -> tuple[int, int, int, int, int]:
-    return (
-        confidence_rank(entity.confidence),
-        1 if entity.registration_number else 0,
-        1 if person_birth_token(entity) else 0,
-        1 if entity.address else 0,
-        len(normalize_whitespace(entity.evidence_text or entity.name or "")),
-    )
 
 
 def validate_runtime_configuration() -> None:
@@ -342,110 +275,6 @@ def build_json_schema(schema_model: type[BaseModel], schema_name: str) -> dict[s
     }
 
 
-# ---------------------------------------------------------------------------
-# Deterministic graph normalization
-# ---------------------------------------------------------------------------
-#
-# Everything below takes raw extraction candidates and turns them into one
-# coherent ownership graph. This is where the backend enforces stable IDs,
-# dedupe, endpoint repair, percentage precedence, and final graph consistency.
-#
-def ensure_address_entities(entities: list[Entity]) -> list[Entity]:
-    """Materialize address entities for structured `registered_at` edges.
-
-    Many extractors capture addresses as scalar fields on people/companies but
-    do not emit a separate address node. The graph layer, however, expects
-    `registered_at` to point to an address entity rather than back to the
-    source entity itself. Creating deterministic address entities here prevents
-    self-referential `registered_at` loops in the final JSON.
-    """
-
-    expanded = list(entities)
-    existing_addresses = {
-        canonicalize_name(entity.name): entity
-        for entity in entities
-        if entity.entity_type == "address"
-    }
-    for entity in entities:
-        normalized_address = normalize_whitespace(entity.address or "")
-        if not normalized_address:
-            continue
-        address_key = canonicalize_name(normalized_address)
-        if not address_key or address_key in existing_addresses:
-            continue
-        address_entity = Entity.model_validate(
-            {
-                "entity_id": f"address-{uuid.uuid4()}",
-                "entity_type": "address",
-                "name": normalized_address,
-                "canonical_name": canonicalize_name(normalized_address),
-                "jurisdiction": entity.jurisdiction,
-                "registration_number": None,
-                "address": normalized_address,
-                "source_file": entity.source_file,
-                "page": entity.page,
-                "evidence_text": normalized_address,
-                "confidence": entity.confidence,
-            }
-        )
-        expanded.append(address_entity)
-        existing_addresses[address_key] = address_entity
-    return expanded
-
-
-def compute_share_percentages(
-    share_capital: float | None,
-    contributions: list[dict[str, Any]],
-) -> dict[str, float]:
-    decisions = share_capital_parser.compute_share_percentage_decisions(share_capital, contributions)
-    percentages: dict[str, float] = {}
-    for contribution in contributions:
-        key = contribution_lookup_key(contribution.get("name"))
-        raw_key = canonicalize_name(contribution.get("name") or "")
-        decision = decisions.get(raw_key)
-        if key and decision is not None:
-            percentages[key] = share_capital_parser.decimal_to_float(decision.percent)
-    return percentages
-
-
-def derive_share_capital_from_contributions(
-    contributions: list[dict[str, Any]],
-) -> tuple[float | None, str | None]:
-    """Derive capital from explicit shareholder contributions when no capital line was found."""
-
-    normalized_entries = share_capital_parser.coerce_contribution_entries(contributions)
-    # Only do this when we have multiple explicit contribution rows. A single
-    # contribution line is not enough to prove we have the full cap table.
-    if len(normalized_entries) < 2:
-        return None, None
-    total = sum((entry.amount for entry in normalized_entries), share_capital_parser.coerce_share_capital_decimal(0))
-    if total is None or total <= 0:
-        return None, None
-    return share_capital_parser.decimal_to_float(total), "Summe der expliziten Gesellschaftereinlagen"
-
-
-def extract_embedded_date(text: str | None) -> str | None:
-    """Extract a canonical YYYY_MM_DD token from free-form dates when present."""
-
-    if not text:
-        return None
-    match = re.search(r"\b(\d{2})[./-](\d{2})[./-](\d{4})\b", text)
-    if match:
-        day, month, year = match.groups()
-        return f"{year}_{month}_{day}"
-    match = re.search(r"\b(\d{4})[./-](\d{2})[./-](\d{2})\b", text)
-    if match:
-        year, month, day = match.groups()
-        return f"{year}_{month}_{day}"
-    return None
-
-
-def slugify_identifier(text: str | None) -> str:
-    normalized = canonicalize_name(text or "")
-    normalized = re.sub(r"[^a-z0-9]+", "_", normalized).strip("_")
-    return normalized or "unknown"
-
-
 def require_api_key(
     x_api_key: str | None = Header(default=None, alias="X-API-Key"),
     authorization: str | None = Header(default=None, alias="Authorization"),
@@ -472,50 +301,6 @@ def require_debug_access(x_debug_token: str | None = Header(default=None, alias=
         raise HTTPException(status_code=404, detail="Not found.")
     if DEBUG_ENDPOINTS_TOKEN and not (x_debug_token and secrets.compare_digest(x_debug_token.strip(), DEBUG_ENDPOINTS_TOKEN)):
         raise HTTPException(status_code=403, detail="Invalid or missing debug token.")
-
-
-def validate_upload(file: UploadFile, raw: bytes) -> None:
-    filename = file.filename or ""
-    content_type = (file.content_type or "").lower()
-    ext = os.path.splitext(filename.lower())[1]
-
-    if not filename.strip():
-        raise HTTPException(status_code=400, detail="Uploaded file is missing a filename.")
-    if not raw:
-        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
-    if len(raw) > MAX_UPLOAD_SIZE_BYTES:
-        raise HTTPException(status_code=413, detail="Uploaded file exceeds the maximum allowed size.")
-    if ext not in ALLOWED_EXTENSIONS:
-        raise HTTPException(status_code=415, detail="Uploaded file has an unsupported file type.")
-    if content_type and content_type not in ALLOWED_CONTENT_TYPES and not content_type.startswith("text/"):
-        raise HTTPException(status_code=415, detail="Uploaded file has an unsupported content type.")
-
-
-async def read_upload_bytes(file: UploadFile) -> bytes:
-    try:
-        raw = await file.read()
-    except Exception as exc:
-        log_event(
-            logging.ERROR,
-            "Failed to read uploaded file",
-            step="upload_read",
-            status="failed",
-            error_type=type(exc).__name__,
-            exc_info=True,
-        )
-        raise HTTPException(status_code=400, detail="Failed to read uploaded file.") from exc
-    finally:
-        try:
-            await file.close()
-        except Exception as exc:
-            log_event(
-                logging.WARNING,
-                "Failed to close uploaded file stream",
-                step="upload_close",
-                status="failed",
-                error_type=type(exc).__name__,
-            )
-    return raw
 
 
 # ---------------------------------------------------------------------------
