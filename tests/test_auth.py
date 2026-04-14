@@ -1982,6 +1982,116 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertEqual(len(plan.visual_pages), 1)
         render_mock.assert_called_once()
 
+    def test_classify_document_structure_identifies_corporate_register_excerpt(self):
+        segments = [
+            main.DocumentSegment(
+                source_file="register.pdf",
+                page=1,
+                text=(
+                    "FIRMA\nFind My Werkstatt GmbH\nRECHTSFORM\nGesellschaft mit beschraenkter Haftung\n"
+                    "GESCHAEFTSANSCHRIFT\nPromenadegasse 53/1, 1170 Wien"
+                ),
+            )
+        ]
+        document_class, reasons = main.classify_document_structure(
+            filename="register.pdf",
+            pipeline="text",
+            segments=segments,
+            visual_pages=[],
+        )
+        self.assertEqual(document_class, "corporate_register_excerpt")
+        self.assertTrue(reasons)
+
+    def test_classify_document_structure_identifies_partnership_register(self):
+        segments = [
+            main.DocumentSegment(
+                source_file="kg.pdf",
+                page=1,
+                text=(
+                    "MS SPIRIT HANDELS GmbH & Co KG\nRECHTSFORM\nKommanditgesellschaft\n"
+                    "UNBESCHRAENKT HAFTENDE/R GESELLSCHAFTER/IN\nThree Rocks GmbH"
+                ),
+            )
+        ]
+        document_class, reasons = main.classify_document_structure(
+            filename="kg.pdf",
+            pipeline="text",
+            segments=segments,
+            visual_pages=[],
+        )
+        self.assertEqual(document_class, "partnership_register")
+        self.assertTrue(reasons)
+
+    def test_build_deterministic_document_facts_extracts_register_subject_and_shareholders(self):
+        segments = [
+            main.DocumentSegment(
+                source_file="register.pdf",
+                page=1,
+                text=(
+                    "FIRMA\nFind My Werkstatt GmbH\nRECHTSFORM\nGesellschaft mit beschraenkter Haftung\n"
+                    "GESCHAEFTSANSCHRIFT\nPromenadegasse 53/1, 1170 Wien\nGESCHAEFTSFUEHRER/IN\n"
+                    "Matthaeus Offner, geb. 30.06.1997"
+                ),
+            ),
+            main.DocumentSegment(
+                source_file="register.pdf",
+                page=2,
+                text=(
+                    "GESELLSCHAFTER/IN STAMMEINLAGE HIERAUF GELEISTET\n"
+                    "A W1 Omnichannel Marketing GmbH EUR 12.000\n"
+                    "B pubbles FilmgesmbH EUR 12.000\n"
+                    "C Matthaeus Offner, geb. 30.06.1997 EUR 12.000\n"
+                    "KAPITAL EUR 36.000"
+                ),
+            ),
+        ]
+        plan = main.FileIngestionPlan(
+            pipeline="text",
+            segments=segments,
+            visual_pages=[],
+            relevant_segments=segments,
+            document_class="share_capital_table",
+            decision_trace=["shareholder contribution markers detected"],
+        )
+        result, sufficient, notes = main.build_deterministic_document_facts(plan)
+        self.assertTrue(sufficient)
+        self.assertIsNotNone(result)
+        entity_names = {entity.name for entity in result.entities}
+        relationship_types = {(rel.from_entity_name, rel.to_entity_name, rel.relationship_type) for rel in result.relationships}
+        self.assertIn("Find My Werkstatt GmbH", entity_names)
+        self.assertIn("Promenadegasse 53/1, 1170 Wien", entity_names)
+        self.assertIn(("Matthaeus Offner, geb. 30.06.1997", "Find My Werkstatt GmbH", "managing_director_of"), relationship_types)
+        self.assertIn(("W1 Omnichannel Marketing GmbH", "Find My Werkstatt GmbH", "shareholder_of"), relationship_types)
+        self.assertEqual(notes, [])
+
+    def test_build_deterministic_document_facts_extracts_partnership_roles(self):
+        segments = [
+            main.DocumentSegment(
+                source_file="kg.pdf",
+                page=1,
+                text=(
+                    "MS SPIRIT HANDELS GmbH & Co KG\nRECHTSFORM\nKommanditgesellschaft\n"
+                    "UNBESCHRAENKT HAFTENDE/R GESELLSCHAFTER/IN\nThree Rocks GmbH\n"
+                    "KOMMANDITIST/IN HAFTSUMME\nA Benedikt-Alexander Kragora EUR 80\n"
+                    "B Michael Hunoldt EUR 80"
+                ),
+            )
+        ]
+        plan = main.FileIngestionPlan(
+            pipeline="text",
+            segments=segments,
+            visual_pages=[],
+            relevant_segments=segments,
+            document_class="partnership_register",
+            decision_trace=["partnership register markers detected"],
+        )
+        result, sufficient, _notes = main.build_deterministic_document_facts(plan)
+        self.assertTrue(sufficient)
+        self.assertIsNotNone(result)
+        relationship_types = {(rel.from_entity_name, rel.relationship_type) for rel in result.relationships}
+        self.assertIn(("Three Rocks GmbH", "general_partner_of"), relationship_types)
+        self.assertIn(("Benedikt-Alexander Kragora", "limited_partner_of"), relationship_types)
+
     def test_route_uploaded_file_limits_visual_pdf_pages_to_max(self):
         inspection = main.PdfInspectionResult(
             text_segments=[],
@@ -2861,6 +2971,65 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         single_mock.assert_awaited_once()
         chunked_mock.assert_not_awaited()
+
+    def test_extract_skips_llm_when_parser_sufficiency_passes_for_structured_register(self):
+        single_mock = AsyncMock(return_value=ChunkExtractionResult.model_validate(fake_chunk_payload()))
+        chunked_mock = AsyncMock(return_value=ChunkExtractionResult.model_validate(fake_chunk_payload()))
+        register_text = (
+            "FIRMA\nFind My Werkstatt GmbH\nRECHTSFORM\nGesellschaft mit beschraenkter Haftung\n"
+            "GESCHAEFTSANSCHRIFT\nPromenadegasse 53/1, 1170 Wien\nGESCHAEFTSFUEHRER/IN\nMatthaeus Offner\n\n"
+            "GESELLSCHAFTER/IN STAMMEINLAGE HIERAUF GELEISTET\n"
+            "A W1 Omnichannel Marketing GmbH EUR 12.000\n"
+            "B pubbles FilmgesmbH EUR 12.000\n"
+            "C Matthaeus Offner EUR 12.000\nKAPITAL EUR 36.000"
+        )
+        for patcher in reversed(self.default_patches):
+            patcher.stop()
+        with patch.object(main, "extract_text_from_generic_bytes", lambda *_: register_text):
+            with patch.object(main, "process_single_document_call", single_mock):
+                with patch.object(main, "process_chunked_document_call", chunked_mock):
+                    response = self.upload()
+        for patcher in self.default_patches:
+            patcher.start()
+
+        self.assertEqual(response.status_code, 200)
+        single_mock.assert_not_awaited()
+        chunked_mock.assert_not_awaited()
+        payload = response.json()
+        self.assertIn("Find My Werkstatt GmbH", {entity["name"] for entity in payload["entities"]})
+
+    def test_extract_merges_parser_facts_with_llm_when_parser_is_insufficient(self):
+        parser_result = ChunkExtractionResult(
+            entities=[
+                sample_entity(
+                    entity_id="parser-entity-1",
+                    name="Structured Target GmbH",
+                    canonical_name="structured target gmbh",
+                    evidence_text="FIRMA Structured Target GmbH",
+                )
+            ],
+            relationships=[],
+            ambiguities=["parser_register: subject entity found but no high-confidence structured relationships extracted"],
+        )
+        single_mock = AsyncMock(return_value=ChunkExtractionResult.model_validate(fake_chunk_payload()))
+        for patcher in reversed(self.default_patches):
+            patcher.stop()
+        with patch.object(
+            main,
+            "build_deterministic_document_facts",
+            return_value=(parser_result, False, parser_result.ambiguities),
+        ):
+            with patch.object(main, "process_single_document_call", single_mock):
+                with patch.object(main, "extract_text_from_generic_bytes", lambda *_: "unstructured but short document"):
+                    response = self.upload()
+        for patcher in self.default_patches:
+            patcher.start()
+
+        self.assertEqual(response.status_code, 200)
+        single_mock.assert_awaited_once()
+        entity_names = {entity["name"] for entity in response.json()["entities"]}
+        self.assertIn("Structured Target GmbH", entity_names)
+        self.assertIn("Acme GmbH", entity_names)
 
     def test_extract_routes_png_to_vision_single_call(self):
         single_mock = AsyncMock(return_value=ChunkExtractionResult.model_validate(fake_chunk_payload()))

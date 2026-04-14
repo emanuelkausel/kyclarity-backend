@@ -25,7 +25,7 @@ import unicodedata
 import uuid
 import zipfile
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 from xml.etree import ElementTree as ET
@@ -485,6 +485,8 @@ class FileIngestionPlan:
     visual_pages: list[VisualDocumentPage]
     relevant_segments: list[DocumentSegment]
     strategy_hint: str | None = None
+    document_class: str = "generic_unstructured_document"
+    decision_trace: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -1186,8 +1188,8 @@ PARTNERSHIP_LEGAL_FORM_PATTERN = re.compile(
     r"gmbh\s*&\s*co\s*kg|"
     r"kommanditgesellschaft|"
     r"kommanditist(?:/in)?|"
-    r"komplement[aä]r(?:in)?|"
-    r"unbeschr[aä]nkt\s+haftende(?:/r)?\s+gesellschafter(?:/in)?|"
+    r"komplement(?:aer|[aä])r?(?:in)?|"
+    r"unbeschr(?:aenkt|[aä]nkt)\s+haftende(?:/r)?\s+gesellschafter(?:/in)?|"
     r"offene\s+gesellschaft|"
     r"offene\s+handelsgesellschaft|"
     r"\bkg\b|"
@@ -1206,7 +1208,7 @@ PARTNERSHIP_LIMITED_PARTNER_PATTERN = re.compile(
 )
 
 PARTNERSHIP_GENERAL_PARTNER_PATTERN = re.compile(
-    r"\b(komplement[aä]r(?:in)?|general\s+partner|unbeschr[aä]nkt\s+haftende(?:/r)?\s+gesellschafter(?:/in)?)\b",
+    r"\b(komplement(?:aer|[aä])r?(?:in)?|general\s+partner|unbeschr(?:aenkt|[aä]nkt)\s+haftende(?:/r)?\s+gesellschafter(?:/in)?)\b",
     re.I,
 )
 
@@ -1442,6 +1444,317 @@ def extract_share_capital(segments: list[DocumentSegment]) -> tuple[float | None
 
 def extract_shareholder_contributions(segments: list[DocumentSegment]) -> list[dict[str, Any]]:
     return [share_capital_parser.contribution_to_public_dict(entry) for entry in share_capital_parser.extract_shareholder_contributions_details(segments)]
+
+
+def infer_entity_type_from_name(name: str) -> str:
+    normalized = normalize_whitespace(name)
+    legal_form = detect_legal_form(normalized)
+    if legal_form:
+        return "company"
+    return "person"
+
+
+def build_parser_entity(
+    *,
+    name: str,
+    evidence_text: str,
+    source_file: str | None,
+    page: int | None,
+    entity_type: str | None = None,
+    registration_number: str | None = None,
+    address: str | None = None,
+    jurisdiction: str | None = None,
+) -> Entity:
+    resolved_type = entity_type or infer_entity_type_from_name(name)
+    canonical_name = canonicalize_name(strip_person_birth_details(strip_person_titles(name)))
+    registration = registration_number or extract_registration_number(evidence_text)
+    legal_form = detect_legal_form(name) if resolved_type == "company" else None
+    if jurisdiction is None:
+        jurisdiction = infer_jurisdiction(registration, name, evidence_text) or ("AT" if legal_form else None)
+    return Entity.model_validate(
+        {
+            "entity_id": f"parser-{uuid.uuid4()}",
+            "entity_type": resolved_type,
+            "name": normalize_whitespace(name),
+            "canonical_name": canonical_name,
+            "jurisdiction": jurisdiction,
+            "registration_number": registration,
+            "address": normalize_whitespace(address) if address else None,
+            "source_file": source_file,
+            "page": page,
+            "evidence_text": evidence_text,
+            "confidence": "high",
+        }
+    )
+
+
+def build_parser_relationship(
+    *,
+    from_name: str,
+    to_name: str,
+    relationship_type: str,
+    evidence_text: str,
+    source_file: str | None,
+    page: int | None,
+    ownership_percent: float | None = None,
+    confidence: str = "high",
+) -> Relationship:
+    return Relationship.model_validate(
+        {
+            "relationship_id": f"parser-rel-{uuid.uuid4()}",
+            "from_entity_name": normalize_whitespace(from_name),
+            "to_entity_name": normalize_whitespace(to_name),
+            "relationship_type": relationship_type,
+            "ownership_percent": ownership_percent,
+            "ownership_basis": "direct" if ownership_percent is not None else "unknown",
+            "source_file": source_file,
+            "page": page,
+            "evidence_text": evidence_text,
+            "confidence": confidence,
+        }
+    )
+
+
+def parse_register_subject_entity(segments: list[DocumentSegment]) -> Entity | None:
+    for segment in segments:
+        lines = [normalize_whitespace(line) for line in segment.text.splitlines() if normalize_whitespace(line)]
+        for index, line in enumerate(lines):
+            if re.match(r"^(?:\d+\s+)?firma\b", line, re.I):
+                for candidate in lines[index + 1 : index + 4]:
+                    if not candidate or re.match(r"^(?:\d+\s+)?(rechtsform|sitz|gesch[aä]ftsanschrift|kapital|gesellschafter)", candidate, re.I):
+                        break
+                    if detect_legal_form(candidate) or len(candidate.split()) >= 2:
+                        return build_parser_entity(
+                            name=candidate,
+                            evidence_text=f"{line}\n{candidate}",
+                            source_file=segment.source_file,
+                            page=segment.page,
+                            entity_type="company",
+                        )
+        for line in lines[:5]:
+            if detect_legal_form(line):
+                return build_parser_entity(
+                    name=line,
+                    evidence_text=line,
+                    source_file=segment.source_file,
+                    page=segment.page,
+                    entity_type="company",
+                )
+    return None
+
+
+def parse_register_address(segments: list[DocumentSegment]) -> tuple[str | None, str | None, int | None]:
+    for segment in segments:
+        lines = [normalize_whitespace(line) for line in segment.text.splitlines() if normalize_whitespace(line)]
+        for index, line in enumerate(lines):
+            normalized_line = transliterate_text(line)
+            if re.match(r"^(?:\d+\s+)?geschaeftsanschrift\b", normalized_line, re.I) or re.match(r"^(?:\d+\s+)?gesch[aä]ftsanschrift\b", line, re.I):
+                address_lines: list[str] = []
+                for candidate in lines[index + 1 : index + 4]:
+                    normalized_candidate = transliterate_text(candidate)
+                    if re.match(r"^(?:\d+\s+)?(gesellschafter|kapital|vertretungsbefugnis|geschaeftsfuehrer|rechtsform|sitz)\b", normalized_candidate, re.I):
+                        break
+                    address_lines.append(candidate)
+                if address_lines:
+                    address = normalize_whitespace(", ".join(address_lines))
+                    return address, "\n".join([line, *address_lines]), segment.page
+    return None, None, None
+
+
+def parse_management_names(segments: list[DocumentSegment]) -> list[tuple[str, str, int | None]]:
+    recovered: list[tuple[str, str, int | None]] = []
+    seen: set[str] = set()
+    for segment in segments:
+        lines = [normalize_whitespace(line) for line in segment.text.splitlines() if normalize_whitespace(line)]
+        in_management_block = False
+        for line in lines:
+            normalized_line = transliterate_text(line)
+            if re.match(r"^(?:\d+\s+)?(geschaeftsfuehrer|gesch[aä]ftsf[üu]hrer|director|vorstand|board member)\b", normalized_line, re.I):
+                in_management_block = True
+                continue
+            if in_management_block and re.match(r"^(?:\d+\s+)?(gesellschafter|kapital|rechtsform|sitz|geschaeftsanschrift|gesch[aä]ftsanschrift)\b", normalized_line, re.I):
+                in_management_block = False
+                continue
+            if not in_management_block:
+                continue
+            if not looks_like_shareholder_name_line(line):
+                continue
+            normalized = canonicalize_name(strip_person_birth_details(strip_person_titles(line)))
+            if normalized in seen:
+                continue
+            recovered.append((line, line, segment.page))
+            seen.add(normalized)
+    return recovered
+
+
+def parse_register_legend_relationships(segments: list[DocumentSegment], subject_entity: Entity | None) -> list[Relationship]:
+    if subject_entity is None:
+        return []
+    relationships: list[Relationship] = []
+    label_map = {
+        "general partner": "general_partner_of",
+        "komplementär": "general_partner_of",
+        "komplementaer": "general_partner_of",
+        "limited partner": "limited_partner_of",
+        "kommanditist": "limited_partner_of",
+        "managing director": "managing_director_of",
+        "geschäftsführer": "managing_director_of",
+    }
+    for segment in segments:
+        compact = normalize_whitespace(segment.text).lower()
+        for label, relationship_type in label_map.items():
+            if label in compact:
+                relationships.append(
+                    build_parser_relationship(
+                        from_name=label,
+                        to_name=subject_entity.name,
+                        relationship_type=relationship_type,
+                        evidence_text=segment.text,
+                        source_file=segment.source_file,
+                        page=segment.page,
+                        confidence="low",
+                    )
+                )
+    return relationships
+
+
+def build_deterministic_document_facts(
+    plan: FileIngestionPlan,
+) -> tuple[ChunkExtractionResult | None, bool, list[str]]:
+    """Extract parser-first facts for structured register-style documents.
+
+    The parser layer only handles document classes where the layout is stable
+    enough to be trustworthy. Everything else still flows into the LLM path.
+    """
+
+    if not plan.segments:
+        return None, False, []
+
+    parser_first_classes = {
+        "corporate_register_excerpt",
+        "shareholder_list",
+        "share_capital_table",
+        "partnership_register",
+    }
+    if plan.document_class not in parser_first_classes:
+        return None, False, []
+
+    entities: list[Entity] = []
+    relationships: list[Relationship] = []
+    ambiguities: list[str] = []
+    subject_entity = parse_register_subject_entity(plan.segments)
+    if subject_entity is not None:
+        entities.append(subject_entity)
+    else:
+        ambiguities.append("parser_register: subject entity could not be resolved deterministically")
+
+    if subject_entity is not None:
+        address, address_evidence, address_page = parse_register_address(plan.segments)
+        if address and address_evidence:
+            subject_payload = subject_entity.model_dump()
+            subject_payload["address"] = address
+            subject_payload["evidence_text"] = choose_preferred_value(subject_payload.get("evidence_text"), address_evidence)
+            subject_entity = Entity.model_validate(subject_payload)
+            entities[0] = subject_entity
+            address_entity = build_parser_entity(
+                name=address,
+                evidence_text=address_evidence,
+                source_file=subject_entity.source_file,
+                page=address_page,
+                entity_type="address",
+                address=address,
+                jurisdiction=subject_entity.jurisdiction,
+            )
+            entities.append(address_entity)
+            relationships.append(
+                build_parser_relationship(
+                    from_name=subject_entity.name,
+                    to_name=address_entity.name,
+                    relationship_type="registered_at",
+                    evidence_text=address_evidence,
+                    source_file=subject_entity.source_file,
+                    page=address_page,
+                )
+            )
+
+        for manager_name, evidence_text, page in parse_management_names(plan.segments):
+            manager_entity = build_parser_entity(
+                name=manager_name,
+                evidence_text=evidence_text,
+                source_file=subject_entity.source_file,
+                page=page,
+                entity_type="person",
+                jurisdiction=subject_entity.jurisdiction,
+            )
+            entities.append(manager_entity)
+            relationships.append(
+                build_parser_relationship(
+                    from_name=manager_entity.name,
+                    to_name=subject_entity.name,
+                    relationship_type="managing_director_of",
+                    evidence_text=evidence_text,
+                    source_file=subject_entity.source_file,
+                    page=page,
+                )
+            )
+
+    contributions = extract_shareholder_contributions(plan.segments)
+    if subject_entity is not None and contributions:
+        for contribution in contributions:
+            owner_name = normalize_whitespace(contribution.get("name") or "")
+            if not owner_name:
+                continue
+            owner_entity = build_parser_entity(
+                name=owner_name,
+                evidence_text=contribution.get("evidence_text") or owner_name,
+                source_file=subject_entity.source_file,
+                page=contribution.get("page"),
+                entity_type=infer_entity_type_from_name(owner_name),
+                jurisdiction=subject_entity.jurisdiction,
+            )
+            entities.append(owner_entity)
+            relationships.append(
+                build_parser_relationship(
+                    from_name=owner_entity.name,
+                    to_name=subject_entity.name,
+                    relationship_type="shareholder_of",
+                    evidence_text=contribution.get("evidence_text") or owner_name,
+                    source_file=subject_entity.source_file,
+                    page=contribution.get("page"),
+                    ownership_percent=normalize_ownership_percent(contribution.get("ownership_percent")),
+                )
+            )
+
+    if plan.document_class == "partnership_register" and subject_entity is not None:
+        partnership_relationships, partnership_notes = extract_partnership_role_relationships(plan.segments, entities, relationships)
+        relationships.extend(partnership_relationships)
+        ambiguities.extend(f"parser_partnership: {note}" for note in partnership_notes)
+
+    if plan.document_class == "organigram_or_structure_chart" and subject_entity is not None:
+        relationships.extend(parse_register_legend_relationships(plan.segments, subject_entity))
+
+    has_subject = subject_entity is not None
+    has_structured_relationships = any(
+        relationship.relationship_type in {"shareholder_of", "managing_director_of", "general_partner_of", "limited_partner_of", "registered_at"}
+        for relationship in relationships
+    )
+    sufficient = has_subject and has_structured_relationships
+    if has_subject and not has_structured_relationships:
+        ambiguities.append("parser_register: subject entity found but no high-confidence structured relationships extracted")
+
+    deduped_entities = merge_entities(deduplicate_entities(entities)) if entities else []
+    deduped_relationships = merge_relationships(deduplicate_relationships(relationships)) if relationships else []
+    return (
+        ChunkExtractionResult.model_validate(
+            {
+                "entities": [entity.model_dump(mode="json") for entity in deduped_entities],
+                "relationships": [relationship.model_dump(mode="json") for relationship in deduped_relationships],
+                "ambiguities": sorted(set(ambiguities)),
+            }
+        ),
+        sufficient,
+        sorted(set(ambiguities)),
+    )
 
 
 def split_parser_fallback_snippets(text: str) -> list[str]:
@@ -2111,12 +2424,88 @@ def inspect_pdf_character(raw: bytes, filename: str) -> PdfInspectionResult:
     )
 
 
+def collect_document_text(segments: list[DocumentSegment]) -> str:
+    return "\n".join(segment.text for segment in segments if segment.text).strip()
+
+
+def classify_document_structure(
+    *,
+    filename: str,
+    pipeline: str,
+    segments: list[DocumentSegment],
+    visual_pages: list[VisualDocumentPage],
+) -> tuple[str, list[str]]:
+    """Classify the document into a deterministic extraction class.
+
+    The routing decision is intentionally explainable. Standard register and
+    cap-table style documents should take the parser-first path, while vision-
+    heavy or semantically ambiguous material can still use the LLM-led flow.
+    """
+
+    full_text = collect_document_text(segments)
+    normalized = normalize_whitespace(full_text).lower()
+    reasons: list[str] = []
+
+    if not normalized and visual_pages:
+        reasons.append("no reliable text extracted; multimodal interpretation remains necessary")
+        return "generic_unstructured_document", reasons
+
+    if re.search(r"\b(privatstiftung|stiftung|foundation|trust|treuhand|beneficiary|settlor|trustee)\b", normalized):
+        reasons.append("foundation/trust terminology detected")
+        return "foundation_or_trust_document", reasons
+
+    if re.search(r"\b(organigramm|organigram|structure chart|ownership chart|legend|diagramm|ubo)\b", normalized):
+        reasons.append("organigram or legend terminology detected")
+        return "organigram_or_structure_chart", reasons
+
+    if re.search(r"\b(kommanditgesellschaft|gmbh & co kg|kg\b|og\b|ohg\b|kommanditist|komplement[äa]r|unbeschr[aä]nkt haftende)\b", normalized):
+        reasons.append("partnership register markers detected")
+        return "partnership_register", reasons
+
+    contribution_markers = (
+        has_register_ownership_markers(full_text)
+        or bool(re.search(r"\b(stammeinlage|hierauf geleistet|kapitalanteil|share capital|capital contribution)\b", normalized))
+    )
+    contribution_lines = len(extract_ownership_row_hints(full_text))
+    if contribution_markers and contribution_lines >= 2:
+        reasons.append("shareholder contribution markers and repeated ownership rows detected")
+        return "share_capital_table", reasons
+
+    if re.search(r"\b(shareholder list|gesellschafterliste|gesellschafter/in|shareholder|owner list)\b", normalized):
+        reasons.append("shareholder list markers detected")
+        return "shareholder_list", reasons
+
+    register_markers = sum(
+        1
+        for pattern in (
+            r"\bfirma\b",
+            r"\brechtsform\b",
+            r"\bgesch[aä]ftsanschrift\b",
+            r"\bsitz\b",
+            r"\b(registration|firmenbuch|handelsregister)\b",
+        )
+        if re.search(pattern, normalized)
+    )
+    if register_markers >= 2:
+        reasons.append("commercial register headings detected")
+        return "corporate_register_excerpt", reasons
+
+    reasons.append(f"no strong structured-class heuristic matched for pipeline={pipeline}")
+    return "generic_unstructured_document", reasons
+
+
 def route_uploaded_file(raw: bytes, filename: str, content_type: str) -> FileIngestionPlan:
     """Normalize one upload into a routing plan for the downstream pipeline."""
 
     input_kind = detect_input_kind(filename, content_type)
     if input_kind == "image":
         visual_page = build_visual_page_from_image(raw, filename)
+        document_class, decision_trace = classify_document_structure(
+            filename=filename,
+            pipeline="vision",
+            segments=[],
+            visual_pages=[visual_page],
+        )
         log_event(logging.INFO, "Pipeline selected=vision for uploaded image", step="ingestion_route", status="ok")
         return FileIngestionPlan(
             pipeline="vision",
@@ -2124,6 +2513,8 @@ def route_uploaded_file(raw: bytes, filename: str, content_type: str) -> FileIng
             visual_pages=[visual_page],
             relevant_segments=[],
             strategy_hint="single_call",
+            document_class=document_class,
+            decision_trace=decision_trace,
         )
 
     if input_kind == "pdf":
@@ -2168,22 +2559,38 @@ def route_uploaded_file(raw: bytes, filename: str, content_type: str) -> FileIng
             step="ingestion_route",
             status="ok",
         )
+        document_class, decision_trace = classify_document_structure(
+            filename=filename,
+            pipeline=inspection.pipeline,
+            segments=inspection.text_segments,
+            visual_pages=visual_pages,
+        )
         return FileIngestionPlan(
             pipeline=inspection.pipeline,
             segments=inspection.text_segments,
             visual_pages=visual_pages,
             relevant_segments=relevant_segments,
             strategy_hint="single_call" if inspection.pipeline != "text" else None,
+            document_class=document_class,
+            decision_trace=decision_trace,
         )
 
     segments = extract_text_from_text_file(raw, filename, content_type)
     relevant_segments = filter_relevant_segments(segments) if segments else []
+    document_class, decision_trace = classify_document_structure(
+        filename=filename,
+        pipeline="text",
+        segments=segments,
+        visual_pages=[],
+    )
     log_event(logging.INFO, "Pipeline selected=text for uploaded document", step="ingestion_route", status="ok")
     return FileIngestionPlan(
         pipeline="text",
         segments=segments,
         visual_pages=[],
         relevant_segments=relevant_segments,
+        document_class=document_class,
+        decision_trace=decision_trace,
     )
 
 def score_segment_relevance(segment: DocumentSegment) -> int:
@@ -3521,9 +3928,8 @@ def _extract_registry_role_name(line: str) -> str | None:
     if not compact:
         return None
     match = re.match(r"^(?:\d+\s+)?([A-Z])\s+(.+)$", compact)
-    if not match:
-        return None
-    candidate = normalize_whitespace(match.group(2))
+    candidate = normalize_whitespace(match.group(2)) if match else compact
+    candidate = re.sub(r"\b(?:EUR|USD|CHF|GBP)\s*[\d.,' ]+\b.*$", "", candidate, flags=re.I).strip(" ,;:-")
     if not candidate or re.match(r"^(vertritt|eingetragen|antrag|seite)\b", candidate, re.I):
         return None
     return candidate
@@ -3598,17 +4004,18 @@ def extract_partnership_role_relationships(
         pending_lines = []
         for raw_line in segment.text.splitlines():
             compact = normalize_whitespace(raw_line)
+            transliterated = transliterate_text(compact)
             if not compact:
                 continue
             if re.search(r"vollzugsübersicht|vollzugsuebersicht|personen|information der|business register", compact, re.I):
                 flush_role_block()
                 header_role = None
                 continue
-            if PARTNERSHIP_GENERAL_PARTNER_PATTERN.search(compact):
+            if PARTNERSHIP_GENERAL_PARTNER_PATTERN.search(compact) or PARTNERSHIP_GENERAL_PARTNER_PATTERN.search(transliterated):
                 flush_role_block()
                 header_role = "general_partner_of"
                 continue
-            if PARTNERSHIP_LIMITED_PARTNER_PATTERN.search(compact):
+            if PARTNERSHIP_LIMITED_PARTNER_PATTERN.search(compact) or PARTNERSHIP_LIMITED_PARTNER_PATTERN.search(transliterated):
                 flush_role_block()
                 header_role = "limited_partner_of"
                 continue
@@ -5470,6 +5877,36 @@ async def extract_payload_from_uploads(file_payloads: list[UploadedFilePayload])
             found_extractable_segments = True
             all_segments.extend(plan.segments)
             filtered_segments = plan.relevant_segments or plan.segments
+            deterministic_result, parser_sufficient, parser_notes = build_deterministic_document_facts(plan)
+            if plan.decision_trace:
+                log_event(
+                    logging.INFO,
+                    (
+                        f"Document class selected={plan.document_class}; "
+                        f"reasons={'; '.join(plan.decision_trace[:4])}"
+                    ),
+                    step="document_class",
+                    status="ok",
+                )
+            if parser_notes:
+                log_event(
+                    logging.INFO,
+                    f"Parser extracted structured facts with {len(parser_notes)} parser notes",
+                    step="parser_first",
+                    status="ok" if parser_sufficient else "partial",
+                )
+
+            # Standard register-style documents should prefer deterministic
+            # parsing when it already recovered the subject and key edges.
+            if parser_sufficient and deterministic_result is not None and plan.pipeline == "text":
+                extracted_results.append(deterministic_result)
+                log_event(
+                    logging.INFO,
+                    f"Skipping LLM extraction because parser sufficiency passed for class={plan.document_class}",
+                    step="parser_sufficiency",
+                    status="ok",
+                )
+                continue
 
             if plan.pipeline in {"vision", "hybrid"}:
                 try:
@@ -5581,6 +6018,20 @@ async def extract_payload_from_uploads(file_payloads: list[UploadedFilePayload])
                             continue
                         raise
 
+            if deterministic_result is not None:
+                result = ChunkExtractionResult.model_validate(
+                    {
+                        "entities": [
+                            *[entity.model_dump(mode="json") for entity in deterministic_result.entities],
+                            *[entity.model_dump(mode="json") for entity in result.entities],
+                        ],
+                        "relationships": [
+                            *[relationship.model_dump(mode="json") for relationship in deterministic_result.relationships],
+                            *[relationship.model_dump(mode="json") for relationship in result.relationships],
+                        ],
+                        "ambiguities": [*deterministic_result.ambiguities, *result.ambiguities],
+                    }
+                )
             extracted_results.append(result)
     finally:
         clear_uploaded_file_payloads(file_payloads)
