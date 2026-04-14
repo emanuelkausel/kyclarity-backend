@@ -1,11 +1,29 @@
-"""Compatibility facade for deterministic entity and relationship cleanup.
+"""Deterministic entity and relationship normalization and deduplication.
 
-The core implementations still live in the backend facade while extraction of
-the remaining pure helpers continues incrementally. New code should import from
-this module so future moves do not affect call sites.
+These helpers keep merge and dedupe rules close to the graph layer instead of
+the HTTP orchestration module. The logic remains conservative so conflicting
+facts are not silently fused.
 """
 
 from __future__ import annotations
+
+import difflib
+import logging
+import re
+from typing import Any
+
+from config.jurisdictions import strip_person_titles
+from config.runtime import PERSON_SUFFIX_TOKENS
+from domain.normalization import (
+    canonicalize_name,
+    company_core_name,
+    confidence_rank,
+    normalize_relationship_endpoint_name,
+    normalize_whitespace,
+    person_core_name,
+    person_name_tokens,
+)
+from schemas import Entity, Relationship
 
 
 def _core():
@@ -14,25 +32,364 @@ def _core():
     return core
 
 
-def normalize_entity(entity):
-    return _core().normalize_entity(entity)
+def normalize_entity(entity: Entity) -> Entity:
+    core = _core()
+
+    payload = entity.model_dump()
+    normalized_name = re.sub(r"\s+", " ", entity.name).strip()
+    if entity.entity_type == "person":
+        normalized_name = core.strip_person_birth_details(strip_person_titles(normalized_name)) or normalized_name
+    payload["name"] = normalized_name
+    payload["canonical_name"] = canonicalize_name(
+        core.strip_person_birth_details(strip_person_titles(entity.canonical_name or normalized_name))
+    )
+    payload["registration_number"] = payload.get("registration_number") or core.extract_registration_number(entity.evidence_text)
+    payload["jurisdiction"] = core.detect_entity_jurisdiction(entity)
+    return Entity.model_validate(payload)
 
 
-def normalize_relationship(relationship):
-    return _core().normalize_relationship(relationship)
+def normalize_relationship(relationship: Relationship) -> Relationship:
+    """Normalize relationship payloads without inventing unsupported ownership facts."""
+
+    core = _core()
+
+    payload = relationship.model_dump()
+    payload["from_entity_name"] = normalize_whitespace(relationship.from_entity_name)
+    payload["to_entity_name"] = normalize_whitespace(relationship.to_entity_name)
+    payload["ownership_percent"] = core.normalize_ownership_percent(relationship.ownership_percent)
+    evidence_lower = (payload.get("evidence_text") or "").lower()
+    partnership_role = core.partnership_role_from_evidence(payload.get("evidence_text"))
+    if partnership_role and relationship.relationship_type in {"owns", "shareholder_of", "director_of", "other_role", "controls"}:
+        payload["relationship_type"] = partnership_role
+    if relationship.relationship_type == "director_of" and re.search(
+        r"geschäftsführer|geschaeftsfuehrer|\bgf\b|managing director|g[ée]rant",
+        evidence_lower,
+        re.I,
+    ):
+        payload["relationship_type"] = "managing_director_of"
+    if relationship.relationship_type in {"other_role", "director_of"} and re.search(r"kommanditist|limited partner", evidence_lower, re.I):
+        payload["relationship_type"] = "limited_partner_of"
+    if relationship.relationship_type in {"other_role", "director_of", "controls"} and re.search(r"komplement[aä]r|general partner", evidence_lower, re.I):
+        payload["relationship_type"] = "general_partner_of"
+    if relationship.relationship_type == "beneficiary_of" and re.search(r"stiftung|foundation", evidence_lower, re.I):
+        payload["relationship_type"] = "beneficiary_of_foundation"
+    if relationship.relationship_type == "trustee_of" and re.search(r"stiftungsvorstand|foundation board|stiftungsrat|trustee", evidence_lower, re.I):
+        payload["relationship_type"] = "foundation_board_member_of"
+    if relationship.relationship_type == "settlor_of" and re.search(r"stifter|founder", evidence_lower, re.I):
+        payload["relationship_type"] = "founder_of_foundation"
+    if payload["ownership_percent"] is not None and payload["relationship_type"] != "owns":
+        if payload["relationship_type"] == "shareholder_of":
+            payload["relationship_type"] = "owns"
+        else:
+            payload["ownership_percent"] = None
+    if payload["ownership_percent"] is not None and payload["relationship_type"] == "owns":
+        evidence = payload.get("evidence_text") or ""
+        if "%" not in evidence and "percent" not in evidence.lower():
+            hints = core.extract_ownership_row_hints(evidence)
+            if hints:
+                payload["evidence_text"] = max(hints, key=len)
+    return Relationship.model_validate(payload)
 
 
-def deduplicate_entities(entities):
-    return _core().deduplicate_entities(entities)
+def choose_preferred_value(current: Any, candidate: Any) -> Any:
+    if current in (None, "", []):
+        return candidate
+    if candidate in (None, "", []):
+        return current
+    if isinstance(current, str) and isinstance(candidate, str):
+        return candidate if len(candidate) > len(current) else current
+    if isinstance(current, list) and isinstance(candidate, list):
+        return candidate if len(candidate) > len(current) else current
+    return current
 
 
-def deduplicate_relationships(relationships):
-    return _core().deduplicate_relationships(relationships)
+def entity_similarity(a: Entity, b: Entity) -> float:
+    if a.entity_type != b.entity_type:
+        return 0.0
+    if a.entity_type == "person":
+        return difflib.SequenceMatcher(None, person_core_name(a.name), person_core_name(b.name)).ratio()
+    return difflib.SequenceMatcher(None, company_core_name(a.name), company_core_name(b.name)).ratio()
 
 
-def merge_entities(entities):
-    return _core().merge_entities(entities)
+def person_names_conflict(a: Entity, b: Entity) -> bool:
+    core = _core()
+
+    a_tokens = person_name_tokens(a.name)
+    b_tokens = person_name_tokens(b.name)
+    if not a_tokens or not b_tokens:
+        return True
+    if core.is_likely_ocr_person_name_variant(a, b):
+        return False
+    if (a_tokens[-1] in PERSON_SUFFIX_TOKENS) != (b_tokens[-1] in PERSON_SUFFIX_TOKENS):
+        return True
+    if a_tokens[-1] != b_tokens[-1] and a_tokens[-1] not in PERSON_SUFFIX_TOKENS and b_tokens[-1] not in PERSON_SUFFIX_TOKENS:
+        return True
+    a_base = [token for token in a_tokens if token not in PERSON_SUFFIX_TOKENS]
+    b_base = [token for token in b_tokens if token not in PERSON_SUFFIX_TOKENS]
+    if not a_base or not b_base:
+        return True
+    return a_base[0] != b_base[0] or a_base[-1] != b_base[-1]
 
 
-def merge_relationships(relationships):
-    return _core().merge_relationships(relationships)
+def company_names_conflict(a: Entity, b: Entity) -> bool:
+    a_core = company_core_name(a.name)
+    b_core = company_core_name(b.name)
+    if not a_core or not b_core:
+        return True
+    return not bool(set(a_core.split()) & set(b_core.split()))
+
+
+def metadata_blocks_entity_dedupe(a: Entity, b: Entity) -> bool:
+    if a.registration_number and b.registration_number and a.registration_number != b.registration_number:
+        return True
+    if a.entity_type == "person":
+        if a.jurisdiction and b.jurisdiction and a.jurisdiction != b.jurisdiction:
+            return True
+        if a.address and b.address and normalize_whitespace(a.address).lower() != normalize_whitespace(b.address).lower():
+            return True
+    if a.jurisdiction and b.jurisdiction and a.jurisdiction != b.jurisdiction and entity_similarity(a, b) < 0.98:
+        return True
+    if a.address and b.address and normalize_whitespace(a.address).lower() != normalize_whitespace(b.address).lower():
+        return entity_similarity(a, b) < 0.98
+    return False
+
+
+def should_deduplicate_entity_pair(a: Entity, b: Entity) -> bool:
+    core = _core()
+
+    if a.entity_type != b.entity_type or metadata_blocks_entity_dedupe(a, b):
+        return False
+    if a.canonical_name == b.canonical_name:
+        return True
+    if a.entity_type == "person":
+        if person_names_conflict(a, b):
+            return False
+        return (
+            person_core_name(a.name) == person_core_name(b.name)
+            or core.is_likely_ocr_person_name_variant(a, b)
+            or entity_similarity(a, b) >= 0.95
+            or (
+                a.address
+                and b.address
+                and normalize_whitespace(a.address).lower() == normalize_whitespace(b.address).lower()
+                and entity_similarity(a, b) >= 0.93
+            )
+        )
+    if company_names_conflict(a, b):
+        return False
+    return (
+        company_core_name(a.name) == company_core_name(b.name)
+        or entity_similarity(a, b) >= 0.93
+        or (a.registration_number and b.registration_number and a.registration_number == b.registration_number)
+    )
+
+
+def merge_semantic_entity_pair(current: Entity, candidate: Entity) -> Entity:
+    core = _core()
+
+    chosen = candidate if core.entity_merge_priority(candidate) > core.entity_merge_priority(current) else current
+    fallback = current if chosen is candidate else candidate
+    if not chosen.registration_number and fallback.registration_number:
+        chosen, fallback = fallback, chosen
+    payload = chosen.model_dump()
+    for field in ("registration_number", "jurisdiction", "address", "source_file", "page"):
+        payload[field] = choose_preferred_value(payload.get(field), getattr(fallback, field))
+    payload["evidence_text"] = choose_preferred_value(payload.get("evidence_text"), fallback.evidence_text)
+    payload["name"] = choose_preferred_value(payload.get("name"), fallback.name)
+    payload["entity_id"] = choose_preferred_value(payload.get("entity_id"), fallback.entity_id)
+    payload["canonical_name"] = choose_preferred_value(payload.get("canonical_name"), fallback.canonical_name)
+    return Entity.model_validate(payload)
+
+
+def base_entity_key(entity: Entity) -> tuple[str, str]:
+    core = _core()
+
+    if entity.entity_type == "person":
+        tokens = [token for token in person_name_tokens(entity.name) if token not in PERSON_SUFFIX_TOKENS]
+        birth_token = core.person_birth_token(entity)
+        key = f"{tokens[0]} {birth_token}" if tokens and birth_token else person_core_name(entity.name)
+    else:
+        key = company_core_name(entity.name)
+    return entity.entity_type, key[:12]
+
+
+def deduplicate_entities(entities: list[Entity]) -> list[Entity]:
+    """Apply conservative semantic deduplication before exact merging."""
+
+    core = _core()
+
+    buckets: dict[tuple[str, str], list[Entity]] = {}
+    for entity in entities:
+        normalized = normalize_entity(entity)
+        buckets.setdefault(base_entity_key(normalized), []).append(normalized)
+
+    deduped: list[Entity] = []
+    for bucket in buckets.values():
+        bucket_deduped: list[Entity] = []
+        for entity in bucket:
+            for index, current in enumerate(bucket_deduped):
+                if should_deduplicate_entity_pair(current, entity):
+                    bucket_deduped[index] = merge_semantic_entity_pair(current, entity)
+                    break
+            else:
+                bucket_deduped.append(entity)
+        deduped.extend(bucket_deduped)
+
+    core.log_event(
+        logging.INFO,
+        f"Entity semantic dedupe reduced {len(entities)} to {len(deduped)}",
+        step="entity_dedupe",
+        status="ok",
+    )
+    return deduped
+
+
+def should_deduplicate_relationship_pair(a: Relationship, b: Relationship) -> bool:
+    if a.relationship_type != b.relationship_type:
+        return False
+    if a.ownership_percent != b.ownership_percent:
+        return False
+    if a.ownership_basis != b.ownership_basis and "unknown" not in {a.ownership_basis, b.ownership_basis}:
+        return False
+    from_similarity = difflib.SequenceMatcher(
+        None, normalize_relationship_endpoint_name(a.from_entity_name), normalize_relationship_endpoint_name(b.from_entity_name)
+    ).ratio()
+    to_similarity = difflib.SequenceMatcher(
+        None, normalize_relationship_endpoint_name(a.to_entity_name), normalize_relationship_endpoint_name(b.to_entity_name)
+    ).ratio()
+    return from_similarity >= 0.95 and to_similarity >= 0.95
+
+
+def merge_semantic_relationship_pair(current: Relationship, candidate: Relationship) -> Relationship:
+    if candidate.ownership_percent is not None and current.ownership_percent is None:
+        chosen, fallback = candidate, current
+    elif current.ownership_percent is not None and candidate.ownership_percent is None:
+        chosen, fallback = current, candidate
+    else:
+        chosen = candidate if confidence_rank(candidate.confidence) > confidence_rank(current.confidence) else current
+        fallback = current if chosen is candidate else candidate
+    payload = chosen.model_dump()
+    for field in ("ownership_percent", "source_file", "page"):
+        payload[field] = choose_preferred_value(payload.get(field), getattr(fallback, field))
+    payload["ownership_basis"] = choose_preferred_value(payload.get("ownership_basis"), fallback.ownership_basis)
+    if payload.get("ownership_percent") is not None:
+        candidate_evidence = [e for e in [payload.get("evidence_text"), fallback.evidence_text] if e]
+        evidence_with_percent = [e for e in candidate_evidence if re.search(r"\d{1,3}(?:[.,]\d+)?\s*(%|percent)", e, re.I)]
+        if evidence_with_percent:
+            payload["evidence_text"] = max(evidence_with_percent, key=len)
+        else:
+            payload["evidence_text"] = choose_preferred_value(payload.get("evidence_text"), fallback.evidence_text)
+    else:
+        payload["evidence_text"] = choose_preferred_value(payload.get("evidence_text"), fallback.evidence_text)
+    payload["relationship_id"] = choose_preferred_value(payload.get("relationship_id"), fallback.relationship_id)
+    payload["from_entity_name"] = choose_preferred_value(payload.get("from_entity_name"), fallback.from_entity_name)
+    payload["to_entity_name"] = choose_preferred_value(payload.get("to_entity_name"), fallback.to_entity_name)
+    return Relationship.model_validate(payload)
+
+
+def relationship_similarity_key(relationship: Relationship) -> tuple[str, str, str, float | None]:
+    return (
+        normalize_relationship_endpoint_name(relationship.from_entity_name)[:14],
+        normalize_relationship_endpoint_name(relationship.to_entity_name)[:14],
+        relationship.relationship_type,
+        relationship.ownership_percent,
+    )
+
+
+def deduplicate_relationships(relationships: list[Relationship]) -> list[Relationship]:
+    """Collapse semantically duplicate edges while preserving the best evidence."""
+
+    core = _core()
+
+    buckets: dict[tuple[str, str, str, float | None], list[Relationship]] = {}
+    for relationship in relationships:
+        normalized = normalize_relationship(relationship)
+        buckets.setdefault(relationship_similarity_key(normalized), []).append(normalized)
+
+    deduped: list[Relationship] = []
+    for bucket in buckets.values():
+        bucket_deduped: list[Relationship] = []
+        for relationship in bucket:
+            for index, current in enumerate(bucket_deduped):
+                if should_deduplicate_relationship_pair(current, relationship):
+                    bucket_deduped[index] = merge_semantic_relationship_pair(current, relationship)
+                    break
+            else:
+                bucket_deduped.append(relationship)
+        deduped.extend(bucket_deduped)
+
+    core.log_event(
+        logging.INFO,
+        f"Relationship semantic dedupe reduced {len(relationships)} to {len(deduped)}",
+        step="relationship_dedupe",
+        status="ok",
+    )
+    return deduped
+
+
+def merge_entity_pair(current: Entity, candidate: Entity) -> Entity:
+    core = _core()
+
+    chosen = candidate if core.entity_merge_priority(candidate) > core.entity_merge_priority(current) else current
+    fallback = current if chosen is candidate else candidate
+    payload = chosen.model_dump()
+    for field in ("jurisdiction", "registration_number", "address", "source_file", "page"):
+        payload[field] = choose_preferred_value(payload.get(field), getattr(fallback, field))
+    payload["evidence_text"] = choose_preferred_value(payload.get("evidence_text"), fallback.evidence_text)
+    payload["name"] = choose_preferred_value(payload.get("name"), fallback.name)
+    payload["entity_id"] = choose_preferred_value(payload.get("entity_id"), fallback.entity_id)
+    return Entity.model_validate(payload)
+
+
+def merge_relationship_pair(current: Relationship, candidate: Relationship) -> Relationship:
+    if candidate.ownership_percent is not None and current.ownership_percent is None:
+        chosen, fallback = candidate, current
+    elif current.ownership_percent is not None and candidate.ownership_percent is None:
+        chosen, fallback = current, candidate
+    else:
+        chosen = candidate if confidence_rank(candidate.confidence) > confidence_rank(current.confidence) else current
+        fallback = current if chosen is candidate else candidate
+    payload = chosen.model_dump()
+    for field in ("ownership_percent", "source_file", "page"):
+        payload[field] = choose_preferred_value(payload.get(field), getattr(fallback, field))
+    if payload.get("ownership_percent") is not None:
+        candidate_evidence = [e for e in [payload.get("evidence_text"), fallback.evidence_text] if e]
+        evidence_with_percent = [e for e in candidate_evidence if re.search(r"\d{1,3}(?:[.,]\d+)?\s*(%|percent)", e, re.I)]
+        payload["evidence_text"] = (
+            max(evidence_with_percent, key=len)
+            if evidence_with_percent
+            else choose_preferred_value(payload.get("evidence_text"), fallback.evidence_text)
+        )
+    else:
+        payload["evidence_text"] = choose_preferred_value(payload.get("evidence_text"), fallback.evidence_text)
+    payload["relationship_id"] = choose_preferred_value(payload.get("relationship_id"), fallback.relationship_id)
+    return Relationship.model_validate(payload)
+
+
+def merge_entities(entities: list[Entity]) -> list[Entity]:
+    core = _core()
+
+    merged: dict[tuple[str, str], Entity] = {}
+    for entity in entities:
+        normalized = normalize_entity(entity)
+        key = (normalized.canonical_name, normalized.entity_type)
+        merged[key] = merge_entity_pair(merged[key], normalized) if key in merged else normalized
+    core.log_event(logging.INFO, f"Merged {len(merged)} entities", step="merge_entities", status="ok")
+    return list(merged.values())
+
+
+def merge_relationships(relationships: list[Relationship]) -> list[Relationship]:
+    core = _core()
+
+    merged: dict[tuple[str, str, str, float | None], Relationship] = {}
+    for relationship in relationships:
+        normalized = normalize_relationship(relationship)
+        key = (
+            canonicalize_name(normalized.from_entity_name),
+            canonicalize_name(normalized.to_entity_name),
+            normalized.relationship_type,
+            normalized.ownership_percent,
+        )
+        merged[key] = merge_relationship_pair(merged[key], normalized) if key in merged else normalized
+    core.log_event(logging.INFO, f"Merged {len(merged)} relationships", step="merge_relationships", status="ok")
+    return list(merged.values())

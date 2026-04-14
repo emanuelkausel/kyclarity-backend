@@ -1,52 +1,15 @@
-"""Compatibility facade for ownership and relationship repair logic."""
+"""Ownership and relationship repair helpers.
+
+This module now imports the extracted graph-normalization helpers directly so
+callers do not need to route through the backend orchestration facade.
+"""
 
 from __future__ import annotations
 
-
-def _core():
-    from services import backend_service as core
-
-    return core
-
-
-def filter_irrelevant_relationships(relationships, entities):
-    return _core().filter_irrelevant_relationships(relationships, entities)
-
-
-def repair_relationship_targets(entities, relationships, *, share_capital, contributions):
-    return _core().repair_relationship_targets(
-        entities,
-        relationships,
-        share_capital=share_capital,
-        contributions=contributions,
-    )
-
-
-def normalize_ownership_graph(
-    entities,
-    relationships,
-    *,
-    share_capital,
-    contributions,
-    repaired_relationship_keys=None,
-):
-    return _core().normalize_ownership_graph(
-        entities,
-        relationships,
-        share_capital=share_capital,
-        contributions=contributions,
-        repaired_relationship_keys=repaired_relationship_keys,
-    )
-
-
-def validate_relationship_graph(entities, relationships):
-    return _core().validate_relationship_graph(entities, relationships)
-
-
-def build_ownership_consistency_notes(entities, relationships, *, share_capital, contributions):
-    return _core().build_ownership_consistency_notes(
-        entities,
-        relationships,
-        share_capital=share_capital,
-        contributions=contributions,
-    )
+from services.relationship_service import (
+    build_ownership_consistency_notes,
+    filter_irrelevant_relationships,
+    normalize_ownership_graph,
+    repair_relationship_targets,
+    validate_relationship_graph,
+)
