@@ -23,10 +23,12 @@ import secrets
 import time
 import unicodedata
 import uuid
+import zipfile
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
+from xml.etree import ElementTree as ET
 
 import pdfplumber
 import pytesseract
@@ -1894,13 +1896,35 @@ def extract_text_from_generic_bytes(raw: bytes, filename: str, content_type: str
             return "\n".join(p.text for p in doc.paragraphs if p.text.strip())
         except Exception:
             log_event(
-                logging.ERROR,
-                "DOCX extraction failed",
+                logging.WARNING,
+                "DOCX library extraction failed; attempting XML fallback",
                 step="extract_docx",
-                status="failed",
+                status="fallback",
                 error_type="DocumentExtractionError",
                 exc_info=True,
             )
+            try:
+                with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+                    xml_bytes = archive.read("word/document.xml")
+                root = ET.fromstring(xml_bytes)
+                text_nodes = []
+                for node in root.iter():
+                    if not node.tag.endswith("}t") or not node.text:
+                        continue
+                    normalized = normalize_whitespace(node.text)
+                    if normalized:
+                        text_nodes.append(normalized)
+                if text_nodes:
+                    return "\n".join(text_nodes)
+            except Exception:
+                log_event(
+                    logging.ERROR,
+                    "DOCX XML fallback extraction failed",
+                    step="extract_docx",
+                    status="failed",
+                    error_type="DocumentExtractionError",
+                    exc_info=True,
+                )
 
     if ext == ".pptx" or content_type == "application/vnd.openxmlformats-officedocument.presentationml.presentation":
         try:
@@ -4727,9 +4751,12 @@ def post_process_final_output(
 async def llm_process_chunk(chunk: DocumentChunk) -> ChunkExtractionResult:
     """Run one text chunk through the extraction prompt and normalize the result."""
 
+    source_file_line = ""
+    if OPENAI_INCLUDE_SOURCE_METADATA:
+        source_file_line = f"- source_file: {chunk.source_file or 'null'}\n"
     user_content = (
         "Document chunk metadata:\n"
-        f"{f'- source_file: {chunk.source_file or 'null'}\\n' if OPENAI_INCLUDE_SOURCE_METADATA else ''}"
+        f"{source_file_line}"
         f"- primary_page: {chunk.page if chunk.page is not None else 'null'}\n\n"
         "Document chunk:\n"
         f"{chunk.text}"
