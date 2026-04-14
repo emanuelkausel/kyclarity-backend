@@ -43,6 +43,8 @@ from PIL import Image
 from pydantic import BaseModel, ValidationError
 from starlette.middleware.base import BaseHTTPMiddleware
 
+# Shared domain heuristics live outside this file so the entrypoint can focus
+# on orchestration instead of hard-coded legal-form tables.
 from config.jurisdictions import (
     CAPITAL_LABEL_PATTERNS as CONFIG_CAPITAL_LABEL_PATTERNS,
     JURISDICTIONS_CONFIG,
@@ -55,6 +57,14 @@ from config.jurisdictions import (
 from parsers import share_capital as share_capital_parser
 from schemas import ChunkExtractionResult, Entity, FinalUBOResult, Relationship
 
+# ---------------------------------------------------------------------------
+# Runtime configuration
+# ---------------------------------------------------------------------------
+#
+# This section is the operational control panel for the whole backend. These
+# settings influence routing, latency, privacy, retention, and output detail.
+# A new engineer should start here before tracing the deeper pipeline.
+#
 # These runtime knobs are intentionally centralized because they affect cost,
 # latency, timeout behavior, and extraction quality across multiple stages.
 
@@ -123,6 +133,10 @@ JOB_RETENTION_TIMED_OUT_SECONDS = float(os.getenv("JOB_RETENTION_TIMED_OUT_SECON
 RETENTION_INCLUDE_EVIDENCE_TEXT = env_flag("RETENTION_INCLUDE_EVIDENCE_TEXT", False)
 RETENTION_INCLUDE_SOURCE_FILE = env_flag("RETENTION_INCLUDE_SOURCE_FILE", False)
 RETENTION_INCLUDE_LEGACY_IDS = env_flag("RETENTION_INCLUDE_LEGACY_IDS", False)
+# Privacy-first LLM caps keep parser-assisted fallbacks focused on the smallest
+# reasonable subset of document text instead of forwarding whole records.
+STRICT_LLM_MAX_SEGMENTS = int(os.getenv("STRICT_LLM_MAX_SEGMENTS", "4"))
+STRICT_LLM_MAX_CHARS = int(os.getenv("STRICT_LLM_MAX_CHARS", "6000"))
 LOG_STACKTRACES = env_flag("LOG_STACKTRACES", not IS_PRODUCTION_DEFAULT)
 CORS_ALLOW_ALL = env_flag("CORS_ALLOW_ALL", not IS_PRODUCTION_DEFAULT)
 ALLOWED_CORS_ORIGINS = [origin.strip() for origin in os.getenv("ALLOWED_CORS_ORIGINS", "").split(",") if origin.strip()]
@@ -553,6 +567,20 @@ def clear_uploaded_file_payloads(file_payloads: list["UploadedFilePayload"]) -> 
         payload.raw = b""
 
 
+def clear_document_segments(segments: list["DocumentSegment"]) -> None:
+    """Wipe request-local extracted text once downstream processing is finished."""
+
+    for segment in segments:
+        segment.text = ""
+
+
+def clear_visual_pages(visual_pages: list["VisualDocumentPage"]) -> None:
+    """Wipe in-memory image payloads after multimodal processing finishes."""
+
+    for visual_page in visual_pages:
+        visual_page.data_url = ""
+
+
 def sanitize_text_for_logs(text: Any, *, max_length: int = 240) -> str:
     """Redact common personal and secret-bearing patterns from log strings.
 
@@ -573,6 +601,12 @@ def sanitize_text_for_logs(text: Any, *, max_length: int = 240) -> str:
     sanitized = re.sub(r"\b(?:EUR|USD|CHF|GBP)\s*\d[\d\s.,']*\b|[€$£]\s*\d[\d\s.,']*", "[redacted_amount]", sanitized)
     sanitized = re.sub(r"\b\d{1,3}(?:[.,]\d+)?\s*%\b", "[redacted_percent]", sanitized)
     sanitized = re.sub(r"\bFN\s*\d+[A-Za-z]?\b", "[redacted_registration]", sanitized, flags=re.I)
+    sanitized = re.sub(
+        r"\b[A-ZÄÖÜ][A-Za-zÄÖÜäöüß.-]+(?:straße|strasse|gasse|weg|platz|allee|asse|road|street|lane)\s+\d[\w/-]*",
+        "[redacted_address]",
+        sanitized,
+        flags=re.I,
+    )
     sanitized = re.sub(r"\b(?:[A-ZÄÖÜ][a-zäöüß]+(?:\s+[A-ZÄÖÜ][a-zäöüß]+){1,3})\b", "[redacted_name]", sanitized)
     sanitized = re.sub(r"\s+", " ", sanitized).strip()
     return sanitized[:max_length]
@@ -655,6 +689,14 @@ def configure_logging() -> logging.Logger:
 
 logger = configure_logging()
 client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
+# ---------------------------------------------------------------------------
+# Process-local runtime state
+# ---------------------------------------------------------------------------
+#
+# The backend intentionally keeps only short-lived in-memory state here:
+# - an upstream circuit-breaker snapshot
+# - async job state for polling clients
+# Neither structure is durable storage.
 # In-memory circuit-breaker state is intentionally process-local. It is good
 # enough to avoid hammering a degraded upstream from one worker without adding
 # external coordination complexity to the request path.
@@ -1123,6 +1165,15 @@ def is_production_environment() -> bool:
     return IS_PRODUCTION_DEFAULT
 
 
+# ---------------------------------------------------------------------------
+# Normalization helpers
+# ---------------------------------------------------------------------------
+#
+# These helpers deliberately separate matching keys from display values. The
+# UI should keep human-readable names, while graph repair, dedupe, and target
+# resolution work off canonicalized forms to stay deterministic across OCR
+# noise and legal-form variation.
+#
 def canonicalize_name(name: str) -> str:
     """Build a stable comparison key while preserving display names elsewhere."""
 
@@ -1148,10 +1199,16 @@ def privacy_transform_text_for_upstream(text: str) -> str:
     """
 
     transformed = text or ""
+    # Filenames are rarely required for extraction quality, but they can be
+    # customer-identifying metadata. Strip them before every upstream call.
+    transformed = re.sub(r"(?im)^\s*-\s*source_files?:\s*.*$", "", transformed)
+    transformed = re.sub(r"(?im)^\s*-\s*source_file:\s*.*$", "", transformed)
+    transformed = re.sub(r"\[source_file=[^\]]+\s+", "[", transformed)
     if PRIVACY_ENABLE_PSEUDONYMIZATION:
         transformed = re.sub(r"\b\d{1,2}[./-]\d{1,2}[./-]\d{2,4}\b", "[DATE]", transformed)
         transformed = re.sub(r"\bFN\s*\d+[A-Za-z]?\b", "[REGISTRATION]", transformed, flags=re.I)
         transformed = re.sub(r"\b[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}\b", "[EMAIL]", transformed)
+    transformed = re.sub(r"\n{3,}", "\n\n", transformed)
     return transformed
 
 
@@ -1454,6 +1511,14 @@ def infer_entity_type_from_name(name: str) -> str:
     return "person"
 
 
+# ---------------------------------------------------------------------------
+# Parser-first extraction layer
+# ---------------------------------------------------------------------------
+#
+# The functions below exist to keep standard register-style documents out of
+# the expensive and less deterministic LLM path whenever the layout is clear
+# enough for local parsing.
+#
 def build_parser_entity(
     *,
     name: str,
@@ -2428,6 +2493,16 @@ def collect_document_text(segments: list[DocumentSegment]) -> str:
     return "\n".join(segment.text for segment in segments if segment.text).strip()
 
 
+# ---------------------------------------------------------------------------
+# Ingestion and extraction strategy selection
+# ---------------------------------------------------------------------------
+#
+# This layer decides two things before any heavy extraction happens:
+# 1. which technical pipeline to use (`text`, `hybrid`, `vision`)
+# 2. which semantic document class the file most likely belongs to
+# The rest of the backend uses those decisions to choose parser-first or
+# LLM-assisted processing with clear precedence rules.
+#
 def classify_document_structure(
     *,
     filename: str,
@@ -2826,6 +2901,61 @@ def build_single_call_input(segments: list[DocumentSegment]) -> str:
     )
 
 
+def prepare_segments_for_llm(
+    segments: list[DocumentSegment],
+    *,
+    document_class: str,
+) -> list[DocumentSegment]:
+    """Define the privacy boundary for text forwarded to the LLM.
+
+    Data inside this function is considered "allowed for LLM" and should be a
+    strict subset of the locally available document text. When minimization is
+    enabled, standard register-style documents are reduced to the highest-signal
+    segments only. If that leaves nothing trustworthy to send, callers should
+    prefer local deterministic output over forcing a broad upstream prompt.
+    """
+
+    if not segments:
+        return []
+
+    if not PRIVACY_STRICT_MINIMIZATION:
+        return segments
+
+    structured_classes = {
+        "corporate_register_excerpt",
+        "shareholder_list",
+        "share_capital_table",
+        "partnership_register",
+        "foundation_or_trust_document",
+    }
+    ranked = sorted(
+        segments,
+        key=lambda segment: (
+            score_segment_relevance(segment),
+            has_register_ownership_markers(segment.text),
+            bool(extract_ownership_row_hints(segment.text)),
+            -(segment.page or 0),
+        ),
+        reverse=True,
+    )
+    max_segments = STRICT_LLM_MAX_SEGMENTS if document_class in structured_classes else max(STRICT_LLM_MAX_SEGMENTS, 6)
+    max_chars = STRICT_LLM_MAX_CHARS if document_class in structured_classes else max(STRICT_LLM_MAX_CHARS, 9000)
+
+    selected: list[DocumentSegment] = []
+    total_chars = 0
+    for segment in ranked:
+        segment_score = score_segment_relevance(segment)
+        if document_class in structured_classes and segment_score <= 0:
+            continue
+        segment_chars = len(segment.text or "")
+        if selected and (len(selected) >= max_segments or total_chars + segment_chars > max_chars):
+            continue
+        selected.append(segment)
+        total_chars += segment_chars
+
+    return selected or segments[:1]
+
+
 def single_call_payload_too_large(input_text: str) -> bool:
     return len(input_text) > min(CHUNK_CHAR_LIMIT, SINGLE_CALL_MAX_RELEVANT_CHARS + 1500)
 
@@ -3024,6 +3154,15 @@ def build_json_schema(schema_model: type[BaseModel], schema_name: str) -> dict[s
     }
 
 
+# ---------------------------------------------------------------------------
+# OpenAI integration
+# ---------------------------------------------------------------------------
+#
+# All structured upstream calls are centralized below. This is deliberate:
+# retries, rate-limit handling, privacy controls, payload guardrails, and
+# response validation must stay consistent regardless of which extraction path
+# triggered the call.
+#
 def call_openai_structured(
     *,
     instructions: str,
@@ -3356,6 +3495,14 @@ async def retry_openai_call(
     ) from last_exc
 
 
+# ---------------------------------------------------------------------------
+# Deterministic graph normalization
+# ---------------------------------------------------------------------------
+#
+# Everything below takes raw extraction candidates and turns them into one
+# coherent ownership graph. This is where the backend enforces stable IDs,
+# dedupe, endpoint repair, percentage precedence, and final graph consistency.
+#
 def normalize_entity(entity: Entity) -> Entity:
     payload = entity.model_dump()
     normalized_name = re.sub(r"\s+", " ", entity.name).strip()
@@ -4412,6 +4559,7 @@ def normalize_ownership_graph(
     ownership_by_pair: dict[tuple[str, str], Relationship] = {}
     ownership_pair_repaired: dict[tuple[str, str], bool] = {}
 
+    # Pass 1: canonicalize and validate raw ownership candidates.
     for relationship in relationships:
         normalized = normalize_relationship(relationship)
         if normalized.relationship_type != "owns":
@@ -4474,10 +4622,14 @@ def normalize_ownership_graph(
             ownership_by_pair[pair_key] = candidate
             ownership_pair_repaired[pair_key] = candidate_repaired
 
+    # Pass 2: reason per target company so totals and conflicts are evaluated
+    # within the correct ownership scope.
     grouped_by_target: dict[str, list[Relationship]] = defaultdict(list)
     for relationship in ownership_by_pair.values():
         grouped_by_target[normalize_relationship_endpoint_name(relationship.to_entity_name)].append(relationship)
 
+    # Pass 3: choose the strongest set per target and then reweight
+    # confidence according to explicit-vs-derived evidence and repair history.
     normalized_ownership: list[Relationship] = []
     for target_key, edges in grouped_by_target.items():
         explicit_edges = [edge for edge in edges if has_explicit_percent_evidence(edge)]
@@ -4976,6 +5128,14 @@ def build_ubo_analysis(
     )
 
 
+# ---------------------------------------------------------------------------
+# Final output assembly
+# ---------------------------------------------------------------------------
+#
+# This stage is the deterministic "truth maintainer" of the backend. Any noisy
+# parser or LLM candidates must pass through here before the API response is
+# considered stable enough for the frontend.
+#
 def post_process_final_output(
     result: FinalUBOResult,
     segments: list[DocumentSegment],
@@ -5328,7 +5488,12 @@ async def process_single_document_call(
     segments: list[DocumentSegment],
     visual_pages: list[VisualDocumentPage] | None = None,
 ) -> ChunkExtractionResult:
-    """Process one document in as few model calls as safely possible."""
+    """Process one document in as few model calls as safely possible.
+
+    This path is preferred when the evidence can stay coherent in one request,
+    which is especially important for shareholder tables and short register
+    excerpts where splitting often hurts ownership accuracy.
+    """
 
     visual_pages = visual_pages or []
     input_text = build_single_call_input(segments) if segments else None
@@ -5441,7 +5606,11 @@ async def process_single_document_call(
 
 
 async def process_chunked_document_call(segments: list[DocumentSegment]) -> ChunkExtractionResult:
-    """Run the chunked text pipeline with bounded parallelism."""
+    """Run the chunked text pipeline with bounded parallelism.
+
+    Chunking is the fallback for large or noisy text corpora that would become
+    unreliable or too large as one prompt.
+    """
 
     chunks = adaptive_chunk_segments(
         segments,
@@ -5849,7 +6018,16 @@ async def read_upload_bytes(file: UploadFile) -> bytes:
 
 
 async def extract_payload_from_uploads(file_payloads: list[UploadedFilePayload]) -> dict[str, Any]:
-    """Run the full extraction pipeline on already materialized uploads."""
+    """Run the full extraction pipeline on already materialized uploads.
+
+    High-level execution order:
+    1. Inspect each upload and create a routing plan.
+    2. Run parser-first extraction when the document class is structured enough.
+    3. Send only the minimum necessary text/images to the LLM if still needed.
+    4. Merge all intermediate results across files.
+    5. Normalize the ownership graph and UBO output deterministically.
+    6. Wipe request-local sensitive buffers before returning.
+    """
 
     if not file_payloads:
         raise HTTPException(status_code=400, detail="No files uploaded.")
@@ -5858,6 +6036,7 @@ async def extract_payload_from_uploads(file_payloads: list[UploadedFilePayload])
     processing_errors: list[dict[str, Any]] = []
     found_extractable_segments = False
     all_segments: list[DocumentSegment] = []
+    processed_visual_pages: list[VisualDocumentPage] = []
     try:
         for uploaded_file in file_payloads:
             raw = uploaded_file.raw
@@ -5876,8 +6055,13 @@ async def extract_payload_from_uploads(file_payloads: list[UploadedFilePayload])
 
             found_extractable_segments = True
             all_segments.extend(plan.segments)
+            processed_visual_pages.extend(plan.visual_pages)
             filtered_segments = plan.relevant_segments or plan.segments
             deterministic_result, parser_sufficient, parser_notes = build_deterministic_document_facts(plan)
+            llm_segments = prepare_segments_for_llm(
+                filtered_segments,
+                document_class=plan.document_class,
+            )
             if plan.decision_trace:
                 log_event(
                     logging.INFO,
@@ -5896,9 +6080,9 @@ async def extract_payload_from_uploads(file_payloads: list[UploadedFilePayload])
                     status="ok" if parser_sufficient else "partial",
                 )
 
-            # Standard register-style documents should prefer deterministic
-            # parsing when it already recovered the subject and key edges.
-            if parser_sufficient and deterministic_result is not None and plan.pipeline == "text":
+            # Privacy boundary: when parser-first extraction is already strong
+            # enough, do not escalate the same document into an upstream prompt.
+            if parser_sufficient and deterministic_result is not None:
                 extracted_results.append(deterministic_result)
                 log_event(
                     logging.INFO,
@@ -5907,12 +6091,21 @@ async def extract_payload_from_uploads(file_payloads: list[UploadedFilePayload])
                     status="ok",
                 )
                 continue
+            if deterministic_result is not None and not llm_segments and not plan.visual_pages:
+                extracted_results.append(deterministic_result)
+                log_event(
+                    logging.INFO,
+                    "Skipping LLM extraction because minimization left no safe high-signal text segments",
+                    step="privacy_minimization",
+                    status="fallback",
+                )
+                continue
 
             if plan.pipeline in {"vision", "hybrid"}:
                 try:
-                    result = await process_single_document_call(filtered_segments, plan.visual_pages)
+                    result = await process_single_document_call(llm_segments, plan.visual_pages)
                 except HTTPException as exc:
-                    if exc.status_code == 502 and exc.detail == "Invalid upstream response." and filtered_segments:
+                    if exc.status_code == 502 and exc.detail == "Invalid upstream response." and llm_segments:
                         log_event(
                             logging.INFO,
                             f"{plan.pipeline.capitalize()} extraction failed validation; falling back to chunked text analysis",
@@ -5920,7 +6113,7 @@ async def extract_payload_from_uploads(file_payloads: list[UploadedFilePayload])
                             status="fallback",
                         )
                         try:
-                            result = await process_chunked_document_call(filtered_segments)
+                            result = await process_chunked_document_call(llm_segments)
                         except HTTPException as fallback_exc:
                             if fallback_exc.status_code in {429, 502, 503, 504}:
                                 processing_errors.append(serialize_processing_error(fallback_exc, default_stage="entity_extraction"))
@@ -5948,8 +6141,8 @@ async def extract_payload_from_uploads(file_payloads: list[UploadedFilePayload])
                     else:
                         raise
             else:
-                strategy, metrics = choose_processing_strategy(filtered_segments)
-                single_call_input = build_single_call_input(filtered_segments)
+                strategy, metrics = choose_processing_strategy(llm_segments)
+                single_call_input = build_single_call_input(llm_segments)
                 if strategy == "single_call" and single_call_payload_too_large(single_call_input):
                     log_event(
                         logging.INFO,
@@ -5964,7 +6157,7 @@ async def extract_payload_from_uploads(file_payloads: list[UploadedFilePayload])
 
                 if strategy == "single_call":
                     try:
-                        result = await process_single_document_call(filtered_segments)
+                        result = await process_single_document_call(llm_segments)
                     except HTTPException as exc:
                         if exc.status_code == 502 and exc.detail == "Invalid upstream response.":
                             log_event(
@@ -5974,7 +6167,7 @@ async def extract_payload_from_uploads(file_payloads: list[UploadedFilePayload])
                                 status="fallback",
                             )
                             try:
-                                result = await process_chunked_document_call(filtered_segments)
+                                result = await process_chunked_document_call(llm_segments)
                             except HTTPException as fallback_exc:
                                 if fallback_exc.status_code in {429, 502, 503, 504}:
                                     processing_errors.append(serialize_processing_error(fallback_exc, default_stage="entity_extraction"))
@@ -6003,7 +6196,7 @@ async def extract_payload_from_uploads(file_payloads: list[UploadedFilePayload])
                             raise
                 else:
                     try:
-                        result = await process_chunked_document_call(filtered_segments)
+                        result = await process_chunked_document_call(llm_segments)
                     except HTTPException as exc:
                         if exc.status_code in {429, 502, 503, 504}:
                             processing_errors.append(serialize_processing_error(exc, default_stage="entity_extraction"))
@@ -6035,6 +6228,7 @@ async def extract_payload_from_uploads(file_payloads: list[UploadedFilePayload])
             extracted_results.append(result)
     finally:
         clear_uploaded_file_payloads(file_payloads)
+        clear_visual_pages(processed_visual_pages)
 
     if not found_extractable_segments:
         raise HTTPException(status_code=400, detail="No extractable content found in uploaded files.")
@@ -6072,6 +6266,7 @@ async def extract_payload_from_uploads(file_payloads: list[UploadedFilePayload])
         ambiguities,
     )
     payload = build_response_payload(final_output)
+    clear_document_segments(all_segments)
     if processing_errors:
         payload["partial"] = True
         payload["processing_errors"] = processing_errors
@@ -6100,6 +6295,14 @@ async def extract(files: list[UploadFile] = File(...)):
         clear_uploaded_file_payloads(file_payloads)
 
 
+# ---------------------------------------------------------------------------
+# Async job endpoints
+# ---------------------------------------------------------------------------
+#
+# These endpoints exist to avoid platform/gateway timeouts on long-running
+# document processing. The jobs stay in memory only briefly and are minimized
+# before retention.
+#
 async def process_extraction_job(job_id: str, file_payloads: list[UploadedFilePayload], request_id: str) -> None:
     """Run one asynchronous extraction job to completion and persist a terminal state."""
 

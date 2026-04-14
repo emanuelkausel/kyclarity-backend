@@ -2022,6 +2022,22 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertEqual(document_class, "partnership_register")
         self.assertTrue(reasons)
 
+    def test_prepare_segments_for_llm_minimizes_structured_document_under_privacy_mode(self):
+        original_value = main.PRIVACY_STRICT_MINIMIZATION
+        main.PRIVACY_STRICT_MINIMIZATION = True
+        try:
+            segments = [
+                main.DocumentSegment(source_file="register.pdf", page=1, text="FIRMA\nTarget GmbH\nRECHTSFORM\nGesellschaft mit beschraenkter Haftung"),
+                main.DocumentSegment(source_file="register.pdf", page=2, text="GESELLSCHAFTER/IN STAMMEINLAGE HIERAUF GELEISTET\nAlice Example EUR 12.000"),
+                main.DocumentSegment(source_file="register.pdf", page=3, text="Meldebestaetigung\nWohnadresse Musterstrasse 1"),
+            ]
+            minimized = main.prepare_segments_for_llm(segments, document_class="share_capital_table")
+        finally:
+            main.PRIVACY_STRICT_MINIMIZATION = original_value
+
+        self.assertLessEqual(len(minimized), len(segments))
+        self.assertTrue(any("GESELLSCHAFTER" in segment.text for segment in minimized))
+
     def test_build_deterministic_document_facts_extracts_register_subject_and_shareholders(self):
         segments = [
             main.DocumentSegment(
@@ -2997,6 +3013,33 @@ class ExtractHardeningTests(unittest.TestCase):
         chunked_mock.assert_not_awaited()
         payload = response.json()
         self.assertIn("Find My Werkstatt GmbH", {entity["name"] for entity in payload["entities"]})
+
+    def test_extract_skips_llm_for_hybrid_when_parser_sufficiency_passes(self):
+        single_mock = AsyncMock(return_value=ChunkExtractionResult.model_validate(fake_chunk_payload()))
+        plan = main.FileIngestionPlan(
+            pipeline="hybrid",
+            segments=[main.DocumentSegment(source_file="doc.pdf", page=1, text="structured text")],
+            visual_pages=[sample_visual_page(source_file="doc.pdf", page=1)],
+            relevant_segments=[main.DocumentSegment(source_file="doc.pdf", page=1, text="structured text")],
+            document_class="corporate_register_excerpt",
+            decision_trace=["commercial register headings detected"],
+        )
+        parser_result = ChunkExtractionResult(
+            entities=[sample_entity(entity_id="parser-1", name="Structured Target GmbH", canonical_name="structured target gmbh")],
+            relationships=[sample_relationship(relationship_id="parser-rel-1", from_entity_name="Alice Example", to_entity_name="Structured Target GmbH", relationship_type="shareholder_of", ownership_percent=None)],
+            ambiguities=[],
+        )
+        for patcher in reversed(self.default_patches):
+            patcher.stop()
+        with patch.object(main, "route_uploaded_file", return_value=plan):
+            with patch.object(main, "build_deterministic_document_facts", return_value=(parser_result, True, [])):
+                with patch.object(main, "process_single_document_call", single_mock):
+                    response = self.upload()
+        for patcher in self.default_patches:
+            patcher.start()
+
+        self.assertEqual(response.status_code, 200)
+        single_mock.assert_not_awaited()
 
     def test_extract_merges_parser_facts_with_llm_when_parser_is_insufficient(self):
         parser_result = ChunkExtractionResult(
