@@ -27,6 +27,7 @@ import main
 from config.jurisdictions import JURISDICTIONS_CONFIG
 from parsers import share_capital as share_capital_parser
 from schemas import ChunkExtractionResult, Entity, FinalUBOResult, Relationship, UBOAnalysis
+from services.postprocess_service import _condense_organigram_graph, _is_organigram_like_document
 
 
 def make_openai_response(content: str):
@@ -1633,6 +1634,35 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertIn(("Anna Beispiel, geb. 01.01.1990", "limited_partner_of", "Beispiel GmbH & Co KG"), relationship_pairs)
         self.assertNotIn(("Anna Beispiel, geb. 01.01.1990", "shareholder_of", "Beispiel GmbH & Co KG"), relationship_pairs)
 
+    def test_filter_irrelevant_relationships_drops_partnership_noise_for_non_partnership_target(self):
+        entities = [
+            sample_entity(
+                entity_id="c1",
+                name="Development Partner Co-Investment S.a r.l.",
+                canonical_name="development partner co investment sarl",
+                registration_number="RCS B249059",
+                evidence_text="Development Partner Co-Investment S.a r.l.",
+            ),
+        ]
+        relationships = [
+            sample_relationship(
+                relationship_id="r1",
+                from_entity_name="Projekt: Palais Parkring 6 (verkauft) Projekt: nicht zu verwenden 74,5% GF Nazli Farrokhnia",
+                to_entity_name="Development Partner Co-Investment S.a r.l.",
+                relationship_type="general_partner_of",
+                evidence_text="Kommanditist Gesellschafter Projekt: Palais Parkring 6 (verkauft) 74,5% GF Nazli Farrokhnia",
+            ),
+            sample_relationship(
+                relationship_id="r2",
+                from_entity_name="ACF Privatstiftung",
+                to_entity_name="Development Partner Co-Investment S.a r.l.",
+                relationship_type="limited_partner_of",
+                evidence_text="Kommanditist ACF Privatstiftung",
+            ),
+        ]
+        filtered = main.filter_irrelevant_relationships(relationships, entities)
+        self.assertEqual(filtered, [])
+
     def test_post_process_materializes_address_entities_for_registered_at_edges(self):
         segments = [
             main.DocumentSegment(
@@ -1757,6 +1787,44 @@ class ExtractHardeningTests(unittest.TestCase):
             sample_relationship(relationship_id="r4", from_entity_name="ACF Privatstiftung", to_entity_name="IMFARR HDG Beteiligungs GmbH", relationship_type="owns", ownership_percent=100.0),
             sample_relationship(relationship_id="r5", from_entity_name="IMFARR HDG Beteiligungs GmbH", to_entity_name="IMFARR Beteiligungs GmbH", relationship_type="owns", ownership_percent=93.93),
             sample_relationship(relationship_id="r6", from_entity_name="IMFARR Beteiligungs GmbH", to_entity_name="Rathausstr. 20/1, 1010 Wien", relationship_type="registered_at"),
+        ]
+        target = main.resolve_target_entity(entities, relationships)
+        self.assertIsNotNone(target)
+        self.assertEqual(target.name, "IMFARR Beteiligungs GmbH")
+
+    def test_resolve_target_entity_ignores_partnership_role_noise_for_non_partnership_company(self):
+        entities = [
+            sample_entity(entity_id="c1", name="Development Partner Co-Investment S.a r.l.", canonical_name="development partner co investment sarl", registration_number="RCS B249059"),
+            sample_entity(entity_id="c2", name="IMFARR Beteiligungs GmbH", canonical_name="imfarr beteiligungs gmbh", registration_number="FN 301503m"),
+            sample_entity(entity_id="p1", entity_type="person", name="Christian Strauss", canonical_name="christian strauss"),
+            sample_entity(entity_id="p2", entity_type="person", name="Ernst Gassner", canonical_name="ernst gassner"),
+        ]
+        relationships = [
+            sample_relationship(
+                relationship_id="r1",
+                from_entity_name="Projekt: Parkring 6 verkauft",
+                to_entity_name="Development Partner Co-Investment S.a r.l.",
+                relationship_type="general_partner_of",
+                evidence_text="Kommanditist Gesellschafter Projekt: Parkring 6 verkauft",
+            ),
+            sample_relationship(
+                relationship_id="r2",
+                from_entity_name="Christian Strauss",
+                to_entity_name="Development Partner Co-Investment S.a r.l.",
+                relationship_type="managing_director_of",
+            ),
+            sample_relationship(
+                relationship_id="r3",
+                from_entity_name="Ernst Gassner",
+                to_entity_name="IMFARR Beteiligungs GmbH",
+                relationship_type="managing_director_of",
+            ),
+            sample_relationship(
+                relationship_id="r4",
+                from_entity_name="IMFARR Beteiligungs GmbH",
+                to_entity_name="Rathausstr. 20/1, 1010 Wien",
+                relationship_type="registered_at",
+            ),
         ]
         target = main.resolve_target_entity(entities, relationships)
         self.assertIsNotNone(target)
@@ -2347,6 +2415,176 @@ class ExtractHardeningTests(unittest.TestCase):
         )
         self.assertEqual(document_class, "identity_document")
         self.assertTrue(reasons)
+
+    def test_classify_document_structure_identifies_organigram_from_filename_without_text(self):
+        document_class, reasons = main.classify_document_structure(
+            filename="organigramm (2).pdf",
+            pipeline="vision",
+            segments=[],
+            visual_pages=[sample_visual_page(source_file="organigramm (2).pdf", page=1)],
+        )
+        self.assertEqual(document_class, "organigram_or_structure_chart")
+        self.assertTrue(reasons)
+
+    def test_is_organigram_like_document_uses_relationship_shape_without_chart_text(self):
+        relationships = [
+            sample_relationship(
+                relationship_id="rel-1",
+                from_entity_name="ACF Privatstiftung",
+                to_entity_name="IMFARR HDG Beteiligungs GmbH",
+                relationship_type="owns",
+                ownership_percent=100.0,
+                evidence_text="",
+            ),
+            sample_relationship(
+                relationship_id="rel-2",
+                from_entity_name="IMFARR HDG Beteiligungs GmbH",
+                to_entity_name="IMFARR Beteiligungs GmbH",
+                relationship_type="owns",
+                ownership_percent=93.93,
+                evidence_text="",
+            ),
+            sample_relationship(
+                relationship_id="rel-3",
+                from_entity_name="4Pro Projektmanagement- und KommunikationsgmbH",
+                to_entity_name="IMFARR Beteiligungs GmbH",
+                relationship_type="owns",
+                ownership_percent=6.07,
+                evidence_text="",
+            ),
+            sample_relationship(
+                relationship_id="rel-4",
+                from_entity_name="Nemat David Farrokhnia",
+                to_entity_name="ACF Privatstiftung",
+                relationship_type="foundation_board_member_of",
+                ownership_percent=None,
+                evidence_text="",
+            ),
+            sample_relationship(
+                relationship_id="rel-5",
+                from_entity_name="Werner Faymann",
+                to_entity_name="4Pro Projektmanagement- und KommunikationsgmbH",
+                relationship_type="managing_director_of",
+                ownership_percent=None,
+                evidence_text="",
+            ),
+            sample_relationship(
+                relationship_id="rel-6",
+                from_entity_name="Matthias Euler-Rolle",
+                to_entity_name="4Pro Projektmanagement- und KommunikationsgmbH",
+                relationship_type="director_of",
+                ownership_percent=None,
+                evidence_text="",
+            ),
+        ]
+
+        self.assertTrue(_is_organigram_like_document([], relationships))
+
+    def test_condense_organigram_graph_keeps_primary_ownership_component(self):
+        entities = [
+            sample_entity(entity_id="foundation-1", entity_type="foundation", name="ACF Privatstiftung", canonical_name="acf privatstiftung"),
+            sample_entity(entity_id="company-1", name="IMFARR HDG Beteiligungs GmbH", canonical_name="imfarr hdg beteiligungs gmbh", registration_number="FN 521915y"),
+            sample_entity(entity_id="company-2", name="IMFARR Beteiligungs GmbH", canonical_name="imfarr beteiligungs gmbh", registration_number="FN 301503m"),
+            sample_entity(entity_id="company-3", name="4Pro Projektmanagement- und KommunikationsgmbH", canonical_name="4pro projektmanagement und kommunikationsgmbh", registration_number="FN 457156p"),
+            sample_entity(entity_id="company-4", name="Development Partner Co-Investment S.a r.l.", canonical_name="development partner co investment s a r l"),
+            sample_entity(entity_id="company-5", name="Virtus Beteiligungs GmbH", canonical_name="virtus beteiligungs gmbh"),
+            sample_entity(entity_id="person-1", entity_type="person", name="Nemat David Farrokhnia", canonical_name="nemat david farrokhnia", jurisdiction=None),
+            sample_entity(entity_id="person-2", entity_type="person", name="Werner Faymann", canonical_name="werner faymann", jurisdiction=None),
+        ]
+        relationships = [
+            sample_relationship(
+                relationship_id="rel-1",
+                from_entity_name="ACF Privatstiftung",
+                to_entity_name="IMFARR HDG Beteiligungs GmbH",
+                relationship_type="owns",
+                ownership_percent=100.0,
+                evidence_text="",
+            ),
+            sample_relationship(
+                relationship_id="rel-2",
+                from_entity_name="IMFARR HDG Beteiligungs GmbH",
+                to_entity_name="IMFARR Beteiligungs GmbH",
+                relationship_type="owns",
+                ownership_percent=93.93,
+                evidence_text="",
+            ),
+            sample_relationship(
+                relationship_id="rel-3",
+                from_entity_name="4Pro Projektmanagement- und KommunikationsgmbH",
+                to_entity_name="IMFARR Beteiligungs GmbH",
+                relationship_type="owns",
+                ownership_percent=6.07,
+                evidence_text="",
+            ),
+            sample_relationship(
+                relationship_id="rel-4",
+                from_entity_name="Virtus Beteiligungs GmbH",
+                to_entity_name="Development Partner Co-Investment S.a r.l.",
+                relationship_type="owns",
+                ownership_percent=100.0,
+                evidence_text="",
+            ),
+            sample_relationship(
+                relationship_id="rel-5",
+                from_entity_name="Nemat David Farrokhnia",
+                to_entity_name="ACF Privatstiftung",
+                relationship_type="foundation_board_member_of",
+                ownership_percent=None,
+                evidence_text="",
+            ),
+            sample_relationship(
+                relationship_id="rel-6",
+                from_entity_name="Werner Faymann",
+                to_entity_name="4Pro Projektmanagement- und KommunikationsgmbH",
+                relationship_type="managing_director_of",
+                ownership_percent=None,
+                evidence_text="",
+            ),
+        ]
+
+        condensed_entities, condensed_relationships, target_name = _condense_organigram_graph(entities, relationships, [])
+
+        self.assertEqual(target_name, "IMFARR Beteiligungs GmbH")
+        self.assertIn(
+            ("ACF Privatstiftung", "IMFARR HDG Beteiligungs GmbH", "owns"),
+            {(rel.from_entity_name, rel.to_entity_name, rel.relationship_type) for rel in condensed_relationships},
+        )
+        self.assertNotIn(
+            "Development Partner Co-Investment S.a r.l.",
+            {entity.name for entity in condensed_entities},
+        )
+
+    def test_condense_organigram_graph_uses_filename_hint_for_group_target(self):
+        entities = [
+            sample_entity(entity_id="company-1", name="IMFARR Beteiligungs GmbH", canonical_name="imfarr beteiligungs gmbh", registration_number="FN 301503m"),
+            sample_entity(entity_id="company-2", name="Development Partner Co-Investment S.a r.l.", canonical_name="development partner co investment s a r l"),
+            sample_entity(entity_id="person-1", entity_type="person", name="Nemat David Farrokhnia", canonical_name="nemat david farrokhnia", jurisdiction=None),
+            sample_entity(entity_id="person-2", entity_type="person", name="Markus Example", canonical_name="markus example", jurisdiction=None),
+        ]
+        relationships = [
+            sample_relationship(
+                relationship_id="rel-1",
+                from_entity_name="Nemat David Farrokhnia",
+                to_entity_name="IMFARR Beteiligungs GmbH",
+                relationship_type="managing_director_of",
+                ownership_percent=None,
+                evidence_text="",
+            ),
+            sample_relationship(
+                relationship_id="rel-2",
+                from_entity_name="Markus Example",
+                to_entity_name="Development Partner Co-Investment S.a r.l.",
+                relationship_type="managing_director_of",
+                ownership_percent=None,
+                evidence_text="",
+            ),
+        ]
+        segments = [main.DocumentSegment(source_file="Struktur IMFARR Group.pdf", page=1, text="")]
+
+        condensed_entities, _condensed_relationships, target_name = _condense_organigram_graph(entities, relationships, segments)
+
+        self.assertEqual(target_name, "IMFARR Beteiligungs GmbH")
+        self.assertIn("IMFARR Beteiligungs GmbH", {entity.name for entity in condensed_entities})
 
     def test_build_deterministic_document_facts_extracts_passport_holder_and_document(self):
         segments = [

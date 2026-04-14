@@ -43,6 +43,30 @@ from services.parser_service import (
 )
 
 
+def _supports_partnership_roles(target_entity: Entity | None, target_name: str, evidence_text: str | None) -> bool:
+    if target_entity and target_entity.entity_type == "company":
+        target_context = " ".join(
+            part for part in [target_entity.name, target_entity.canonical_name, target_entity.evidence_text or ""] if part
+        )
+    else:
+        target_context = target_name
+    combined = normalize_whitespace(target_context)
+    return bool(PARTNERSHIP_LEGAL_FORM_PATTERN.search(transliterate_text(combined)))
+
+
+def _is_plausible_partnership_role_source(source_entity: Entity | None, source_name: str, evidence_text: str | None) -> bool:
+    if source_entity is not None and source_entity.entity_type in {"person", "company"}:
+        return True
+    if not share_capital_parser.is_valid_shareholder_candidate(source_name, evidence_text):
+        return False
+    compact = normalize_whitespace(source_name)
+    if len(compact) > 120:
+        return False
+    if re.search(r"\b\d{2,}[%/|]\b", compact):
+        return False
+    return True
+
+
 def filter_irrelevant_relationships(relationships: list[Relationship], entities: list[Entity]) -> list[Relationship]:
     """Remove noisy or low-value edges before percentage derivation and UBO reasoning."""
 
@@ -86,6 +110,12 @@ def filter_irrelevant_relationships(relationships: list[Relationship], entities:
             payload["relationship_type"] = "merged_with"
         if re.search(r"\buebertragende gesellschaft\b|\bübertragende gesellschaft\b", evidence, re.I):
             payload["relationship_type"] = "absorbed_entity_of"
+        normalized_type = payload["relationship_type"]
+        if normalized_type in {"general_partner_of", "limited_partner_of"}:
+            if not _supports_partnership_roles(target_entity, relationship.to_entity_name, relationship.evidence_text):
+                continue
+            if not _is_plausible_partnership_role_source(source_entity, relationship.from_entity_name, relationship.evidence_text):
+                continue
         filtered.append(Relationship.model_validate(payload))
     return filtered
 

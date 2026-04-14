@@ -486,6 +486,7 @@ def classify_document_structure(
 
     full_text = collect_document_text(segments)
     normalized = normalize_whitespace(full_text).lower()
+    normalized_filename = normalize_whitespace(filename).lower()
     reasons: list[str] = []
     register_markers = sum(
         1
@@ -511,6 +512,10 @@ def classify_document_structure(
             and re.search(r"\b(handelsregister|firmenbuch|rechtsnatur|stammkapital|gesellschafter)\b", normalized)
         )
     )
+
+    if re.search(r"\b(organigramm|organigram|structure chart|ownership chart|ownership structure|group structure|ubo)\b", normalized_filename):
+        reasons.append("organigram terminology detected in filename")
+        return "organigram_or_structure_chart", reasons
 
     if not normalized and visual_pages:
         reasons.append("no reliable text extracted; multimodal interpretation remains necessary")

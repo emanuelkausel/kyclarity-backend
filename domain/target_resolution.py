@@ -10,6 +10,7 @@ from collections import defaultdict
 
 from domain.deduplication import normalize_relationship
 from domain.normalization import canonicalize_name, confidence_rank, normalize_relationship_endpoint_name
+from domain.relationship_patterns import PARTNERSHIP_LEGAL_FORM_PATTERN
 from schemas import Entity, Relationship
 from services.parser_service import normalize_ownership_percent
 
@@ -99,6 +100,23 @@ def resolve_target_entity(entities: list[Entity], relationships: list[Relationsh
         weight = relationship_weights.get(normalized.relationship_type)
         if weight is None:
             continue
+        if normalized.relationship_type in {"general_partner_of", "limited_partner_of"}:
+            partnership_target = entity_by_name.get(canonicalize_name(normalized.to_entity_name))
+            partnership_context = (
+                " ".join(
+                    part
+                    for part in [
+                        partnership_target.name,
+                        partnership_target.canonical_name,
+                        partnership_target.evidence_text or "",
+                    ]
+                    if part
+                )
+                if partnership_target is not None
+                else normalized.to_entity_name
+            )
+            if not PARTNERSHIP_LEGAL_FORM_PATTERN.search(partnership_context):
+                continue
         candidate_keys = [
             canonicalize_name(normalized.from_entity_name)
             if normalized.relationship_type == "registered_at"

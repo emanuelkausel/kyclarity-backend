@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import re
 from collections import defaultdict
+from pathlib import Path
 from typing import Any
 
 from config.jurisdictions import strip_person_titles
@@ -155,6 +157,312 @@ def maybe_public_field(key: str, value: Any) -> Any:
     if key == "source_file" and not RESPONSE_INCLUDE_SOURCE_FILE:
         return None
     return value
+
+
+def _is_organigram_like_document(segments: list[Any], relationships: list[Relationship]) -> bool:
+    """Detect chart-style outputs conservatively before graph condensation.
+
+    The chart PDFs that regress most often flatten many box labels and arrow
+    captions into free text. That noise later explodes into role edges unless we
+    treat the result as a focused ownership diagram rather than a generic
+    register extract.
+    """
+
+    text = normalize_whitespace(" ".join(segment.text for segment in segments if getattr(segment, "text", "")))
+    lowered = text.lower()
+    if any(
+        marker in lowered
+        for marker in (
+            "organigram",
+            "ownership structure",
+            "group structure",
+            "struktur",
+            "owners / partners",
+            "unterbeteiligungen",
+        )
+    ):
+        return True
+
+    relationship_types = {relationship.relationship_type for relationship in relationships}
+    ownership_edge_count = sum(1 for relationship in relationships if relationship.relationship_type == "owns")
+    managerial_edge_count = sum(
+        1
+        for relationship in relationships
+        if relationship.relationship_type in {"managing_director_of", "director_of", "foundation_board_member_of"}
+    )
+    return ownership_edge_count >= 3 and managerial_edge_count >= 3 and "owns" in relationship_types
+
+
+def _organigram_filename_tokens(segments: list[Any]) -> set[str]:
+    """Extract meaningful filename tokens for chart target bias.
+
+    Chart PDFs often carry the group name in the filename even when the diagram
+    text is noisy or the extracted ownership edges are incomplete.
+    """
+
+    tokens: set[str] = set()
+    stopwords = {
+        "organigram",
+        "organigramm",
+        "structure",
+        "chart",
+        "ownership",
+        "owners",
+        "partners",
+        "group",
+        "struktur",
+        "holding",
+        "overview",
+        "diagram",
+        "pdf",
+    }
+    for segment in segments:
+        source_file = getattr(segment, "source_file", "") or ""
+        stem = Path(source_file).stem.lower()
+        for token in re.findall(r"[a-z0-9]{4,}", stem):
+            if token not in stopwords:
+                tokens.add(token)
+    return tokens
+
+
+def _resolve_organigram_focus_target(
+    entities: list[Entity],
+    relationships: list[Relationship],
+    segments: list[Any],
+) -> Entity | None:
+    """Prefer the terminal operating company inside a chart ownership chain.
+
+    Generic target resolution is intentionally broad, but organigrams need a
+    narrower bias toward the economically relevant sink in the ownership graph.
+    Without this step, a side branch or governance-heavy vehicle can dominate
+    the score even when the chart clearly centers a downstream operating group.
+    """
+
+    company_entities = {
+        canonicalize_name(entity.name): entity
+        for entity in entities
+        if entity.entity_type == "company"
+    }
+    if not company_entities:
+        return None
+
+    incoming: defaultdict[str, list[Relationship]] = defaultdict(list)
+    outgoing: defaultdict[str, list[Relationship]] = defaultdict(list)
+    incident_relationships: defaultdict[str, int] = defaultdict(int)
+    for relationship in relationships:
+        if relationship.relationship_type != "owns":
+            source_key = canonicalize_name(relationship.from_entity_name)
+            target_key = canonicalize_name(relationship.to_entity_name)
+            if source_key in company_entities:
+                incident_relationships[source_key] += 1
+            if target_key in company_entities:
+                incident_relationships[target_key] += 1
+            continue
+        source_key = canonicalize_name(relationship.from_entity_name)
+        target_key = canonicalize_name(relationship.to_entity_name)
+        if source_key in company_entities:
+            outgoing[source_key].append(relationship)
+            incident_relationships[source_key] += 1
+        if target_key in company_entities:
+            incoming[target_key].append(relationship)
+            incident_relationships[target_key] += 1
+
+    depth_cache: dict[str, int] = {}
+
+    def longest_upstream_depth(candidate_key: str, seen: set[str]) -> int:
+        if candidate_key in depth_cache:
+            return depth_cache[candidate_key]
+        if candidate_key in seen:
+            return 0
+        parents = [canonicalize_name(relationship.from_entity_name) for relationship in incoming.get(candidate_key, [])]
+        if not parents:
+            depth_cache[candidate_key] = 0
+            return 0
+        company_parents = [parent for parent in parents if parent in company_entities]
+        if not company_parents:
+            depth_cache[candidate_key] = 0
+            return 0
+        depth = 1 + max(longest_upstream_depth(parent, {candidate_key, *seen}) for parent in company_parents)
+        depth_cache[candidate_key] = depth
+        return depth
+
+    filename_tokens = _organigram_filename_tokens(segments)
+    candidates = [key for key in company_entities if incoming.get(key) or incident_relationships.get(key)]
+    if not candidates:
+        return None
+
+    ranked_candidates = sorted(
+        candidates,
+        key=lambda key: (
+            sum(1 for token in filename_tokens if token in (company_entities[key].name or "").lower()),
+            longest_upstream_depth(key, set()),
+            not outgoing.get(key),
+            sum(
+                normalize_ownership_percent(relationship.ownership_percent) or 0.0
+                for relationship in incoming.get(key, [])
+            ),
+            incident_relationships.get(key, 0),
+            len(incoming.get(key, [])),
+            company_entities[key].registration_number is not None,
+            len(company_entities[key].evidence_text or ""),
+        ),
+        reverse=True,
+    )
+    return company_entities[ranked_candidates[0]]
+
+
+def _condense_organigram_graph(
+    entities: list[Entity],
+    relationships: list[Relationship],
+    segments: list[Any],
+) -> tuple[list[Entity], list[Relationship], str | None]:
+    """Keep the primary ownership component for chart-like documents.
+
+    Organigrams often contain several side branches and many management labels.
+    The frontend becomes unreadable if we return every disconnected branch. For
+    chart documents we therefore keep the ownership component around the chosen
+    focus target and only retain role/address edges that directly support that
+    component.
+    """
+
+    focus_target = _resolve_organigram_focus_target(entities, relationships, segments) or resolve_target_entity(entities, relationships)
+    if focus_target is None:
+        return entities, relationships, None
+
+    entity_lookup = {
+        canonicalize_name(entity.name): entity
+        for entity in entities
+    }
+    focus_core_keys: set[str] = {canonicalize_name(focus_target.name)}
+    queue = [canonicalize_name(focus_target.name)]
+    ownership_types = {"owns", "controls", "shareholder_of"}
+    role_types = {
+        "managing_director_of",
+        "director_of",
+        "foundation_board_member_of",
+        "founder_of_foundation",
+        "beneficiary_of_foundation",
+        "supervisory_board_member_of",
+        "general_partner_of",
+        "limited_partner_of",
+        "registered_at",
+    }
+
+    while queue:
+        current_key = queue.pop()
+        for relationship in relationships:
+            if relationship.relationship_type not in ownership_types:
+                continue
+            source_key = canonicalize_name(relationship.from_entity_name)
+            target_key = canonicalize_name(relationship.to_entity_name)
+            if current_key not in {source_key, target_key}:
+                continue
+            for neighbor_key in (source_key, target_key):
+                neighbor = entity_lookup.get(neighbor_key)
+                if neighbor is None or neighbor.entity_type not in {"company", "foundation", "trust"}:
+                    continue
+                if neighbor_key not in focus_core_keys:
+                    focus_core_keys.add(neighbor_key)
+                    queue.append(neighbor_key)
+
+    all_ownership_core_keys: set[str] = set()
+    for relationship in relationships:
+        if relationship.relationship_type not in ownership_types:
+            continue
+        source_key = canonicalize_name(relationship.from_entity_name)
+        target_key = canonicalize_name(relationship.to_entity_name)
+        if source_key in entity_lookup and entity_lookup[source_key].entity_type in {"company", "foundation", "trust"}:
+            all_ownership_core_keys.add(source_key)
+        if target_key in entity_lookup and entity_lookup[target_key].entity_type in {"company", "foundation", "trust"}:
+            all_ownership_core_keys.add(target_key)
+
+    focused_ownership_count = sum(
+        1
+        for relationship in relationships
+        if relationship.relationship_type in ownership_types
+        and canonicalize_name(relationship.from_entity_name) in focus_core_keys
+        and canonicalize_name(relationship.to_entity_name) in focus_core_keys
+    )
+    use_focus_component = focused_ownership_count >= 2 and len(focus_core_keys) >= 4
+    core_keys = focus_core_keys if use_focus_component else (all_ownership_core_keys or focus_core_keys)
+    ownership_target_keys = {
+        canonicalize_name(relationship.to_entity_name)
+        for relationship in relationships
+        if relationship.relationship_type in ownership_types
+        and canonicalize_name(relationship.to_entity_name) in core_keys
+    }
+
+    retained_relationships: list[Relationship] = []
+    retained_keys: set[str] = set(core_keys)
+    focus_key = canonicalize_name(focus_target.name)
+    for relationship in relationships:
+        source_key = canonicalize_name(relationship.from_entity_name)
+        target_key = canonicalize_name(relationship.to_entity_name)
+        if relationship.relationship_type in ownership_types:
+            if source_key in core_keys and target_key in core_keys:
+                retained_relationships.append(relationship)
+                retained_keys.update([source_key, target_key])
+            continue
+        if relationship.relationship_type in {
+            "foundation_board_member_of",
+            "founder_of_foundation",
+            "beneficiary_of_foundation",
+            "supervisory_board_member_of",
+        } and target_key in core_keys:
+            retained_relationships.append(relationship)
+            retained_keys.update([source_key, target_key])
+            continue
+        if relationship.relationship_type in {"managing_director_of", "director_of", "general_partner_of", "limited_partner_of"} and target_key in ownership_target_keys:
+            retained_relationships.append(relationship)
+            retained_keys.update([source_key, target_key])
+            continue
+        if relationship.relationship_type in {"managing_director_of", "director_of", "registered_at"} and (
+            source_key == focus_key or target_key == focus_key
+        ):
+            retained_relationships.append(relationship)
+            retained_keys.update([source_key, target_key])
+            continue
+        if relationship.relationship_type == "registered_at" and source_key in ownership_target_keys:
+            retained_relationships.append(relationship)
+            retained_keys.update([source_key, target_key])
+
+    trimmed_relationships: list[Relationship] = []
+    role_limits = {
+        "managing_director_of": 2,
+        "director_of": 2,
+        "foundation_board_member_of": 3,
+        "registered_at": 1,
+    }
+    seen_role_slots: defaultdict[tuple[str, str], int] = defaultdict(int)
+    for relationship in retained_relationships:
+        limit = role_limits.get(relationship.relationship_type)
+        if limit is None:
+            trimmed_relationships.append(relationship)
+            continue
+        slot_key = (
+            relationship.relationship_type,
+            canonicalize_name(relationship.to_entity_name),
+        )
+        if seen_role_slots[slot_key] >= limit:
+            continue
+        seen_role_slots[slot_key] += 1
+        trimmed_relationships.append(relationship)
+    retained_relationships = trimmed_relationships
+
+    retained_keys = {
+        canonicalize_name(name)
+        for relationship in retained_relationships
+        for name in (relationship.from_entity_name, relationship.to_entity_name)
+    }
+    retained_entities = [
+        entity
+        for entity in entities
+        if canonicalize_name(entity.name) in retained_keys
+    ]
+    filename_hinted_target = any(token in (focus_target.name or "").lower() for token in _organigram_filename_tokens(segments))
+    if not retained_relationships:
+        return entities, relationships, focus_target.name
+    return retained_entities, retained_relationships, focus_target.name if (use_focus_component or filename_hinted_target) else None
 
 
 def build_response_payload(result: FinalUBOResult) -> dict[str, Any]:
@@ -421,6 +729,13 @@ def post_process_final_output(
             relationship.ownership_percent if relationship.ownership_percent is not None else -1.0,
         )
     )
+    chart_target_name: str | None = None
+    if _is_organigram_like_document(segments, merged_relationships):
+        merged_entities, merged_relationships, chart_target_name = _condense_organigram_graph(
+            merged_entities,
+            merged_relationships,
+            segments,
+        )
     ubo_analysis = build_ubo_analysis(
         merged_entities,
         merged_relationships,
@@ -443,6 +758,8 @@ def post_process_final_output(
         ubo_analysis = ubo_analysis.model_copy(
             update={"notes": sorted(set(note for note in ubo_notes if note))}
         )
+    if chart_target_name and ubo_analysis.target_entity != chart_target_name:
+        ubo_analysis = ubo_analysis.model_copy(update={"target_entity": chart_target_name})
     return FinalUBOResult(
         entities=merged_entities,
         relationships=merged_relationships,
