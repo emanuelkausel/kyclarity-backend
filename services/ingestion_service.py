@@ -520,7 +520,12 @@ def classify_document_structure(
         reasons.append("organigram or legend terminology detected")
         return "organigram_or_structure_chart", reasons
 
-    if re.search(r"\b(kommanditgesellschaft|gmbh & co kg|kg\b|og\b|ohg\b|kommanditist|komplement[äa]r|unbeschr[aä]nkt haftende)\b", normalized):
+    if re.search(
+        r"\b(kommanditgesellschaft|gmbh & co kg|kg\b|ohg\b|offene gesellschaft|"
+        r"og\b(?=\s*(?:,|;|$|\(|mit\b|gesellschaft\b|gesellschafter\b|firma\b|sitz\b))|"
+        r"kommanditist|komplement[äa]r|unbeschr[aä]nkt haftende)\b",
+        normalized,
+    ):
         reasons.append("partnership register markers detected")
         return "partnership_register", reasons
 

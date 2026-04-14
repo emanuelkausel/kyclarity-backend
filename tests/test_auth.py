@@ -2081,6 +2081,52 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertEqual(document_class, "partnership_register")
         self.assertTrue(reasons)
 
+    def test_classify_document_structure_does_not_treat_floor_og_as_partnership_marker(self):
+        segments = [
+            main.DocumentSegment(
+                source_file="deed.pdf",
+                page=1,
+                text=(
+                    "NOTARIATSAKT\n"
+                    "Muthgasse 26 6. OG Top 1, 1190 Wien\n"
+                    "Erklärung über die Errichtung einer Gesellschaft mit beschränkter Haftung\n"
+                    "Die Firma der Gesellschaft lautet: JW Consulting GmbH"
+                ),
+            )
+        ]
+        document_class, _ = main.classify_document_structure(
+            filename="Errichtungserklaerung.pdf",
+            pipeline="vision",
+            segments=segments,
+            visual_pages=[],
+        )
+        self.assertNotEqual(document_class, "partnership_register")
+
+    def test_parse_register_subject_entity_prefers_company_clause_over_notarial_intro(self):
+        segments = [
+            main.DocumentSegment(
+                source_file="deed.pdf",
+                page=1,
+                text=(
+                    "NOTARIATSAKT\n"
+                    "in den Räumlichkeiten der IMFARR Beteiligungs GmbH, 1010 Wien, Rathausstraße 20/1\n"
+                    "Anwesend ist Herr Magister (Fachhochschule) Jürgen WÖSS\n"
+                ),
+            ),
+            main.DocumentSegment(
+                source_file="deed.pdf",
+                page=3,
+                text=(
+                    "ERKLÄRUNG ÜBER DIE ERRICHTUNG EINER GESELLSCHAFT MIT BESCHRÄNKTER HAFTUNG\n"
+                    "Die Firma der Gesellschaft lautet: JW Consulting GmbH\n"
+                    "Der Sitz der Gesellschaft ist Mödling."
+                ),
+            ),
+        ]
+        entity = main.parse_register_subject_entity(segments)
+        self.assertIsNotNone(entity)
+        self.assertEqual(entity.name, "JW Consulting GmbH")
+
     def test_classify_document_structure_prefers_corporate_register_over_trust_name_fragment(self):
         segments = [
             main.DocumentSegment(

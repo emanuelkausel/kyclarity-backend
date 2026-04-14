@@ -285,9 +285,74 @@ def strip_registry_enumerator(text: str, *, allow_alpha_marker: bool = False) ->
     return normalize_whitespace(compact)
 
 
+NOTARIAL_INTRO_PATTERNS = (
+    r"\bnotariatsakt\b",
+    r"\böffentlicher notar\b",
+    r"\bsubstitut des öffentlichen notars\b",
+    r"\bidentit[aä]t des erschienenen\b",
+    r"\blichtbildausweis\b",
+    r"\bamtskanzlei\b",
+    r"\br[aä]umlichkeiten der\b",
+)
+
+
+def _looks_like_notarial_intro_line(text: str) -> bool:
+    compact = normalize_whitespace(text)
+    if not compact:
+        return False
+    return any(re.search(pattern, compact, re.I) for pattern in NOTARIAL_INTRO_PATTERNS)
+
+
+def _looks_like_company_name_candidate(text: str) -> bool:
+    cleaned = strip_registry_enumerator(text)
+    if not cleaned or _looks_like_notarial_intro_line(cleaned):
+        return False
+    if len(cleaned) > 140:
+        return False
+    return bool(detect_legal_form(cleaned))
+
+
 def parse_register_subject_entity(segments: list[DocumentSegment]) -> Entity | None:
+    # Formation deeds and notarised incorporation records often begin with a
+    # long intro naming the notary, venue, and third-party host company before
+    # the actual "Die Firma der Gesellschaft lautet ..." clause appears. Scan
+    # for those explicit company-introducing phrases before falling back to the
+    # generic register heuristics.
     for segment in segments:
         lines = [normalize_whitespace(line) for line in segment.text.splitlines() if normalize_whitespace(line)]
+        for index, line in enumerate(lines):
+            normalized_line = transliterate_text(line)
+            if re.search(
+                r"\b(?:firma der gesellschaft lautet|die firma der gesellschaft lautet|firma lautet|name der gesellschaft lautet)\b",
+                normalized_line,
+                re.I,
+            ):
+                for candidate in lines[index : index + 4]:
+                    candidate_scope = candidate
+                    if ":" in candidate_scope:
+                        candidate_scope = candidate_scope.split(":", 1)[1]
+                    candidate_scope = re.sub(
+                        r"^.*?\b(?:firma der gesellschaft lautet|die firma der gesellschaft lautet|firma lautet|name der gesellschaft lautet)\b",
+                        "",
+                        candidate_scope,
+                        flags=re.I,
+                    )
+                    candidate_scope = normalize_whitespace(candidate_scope)
+                    for match in re.finditer(
+                        r"\b(?:[A-ZÄÖÜ][\w().,&/-]*\s+){0,5}(?:[A-ZÄÖÜ][\w().,&/-]*\s+)?(?:GmbH|GesmbH|AG|KG|OG|OHG|LLC|Ltd|Limited)\b",
+                        candidate_scope,
+                        re.I,
+                    ):
+                        company_name = strip_registry_enumerator(match.group(0))
+                        if not _looks_like_company_name_candidate(company_name):
+                            continue
+                        return build_parser_entity(
+                            name=company_name,
+                            evidence_text=f"{line}\n{candidate}",
+                            source_file=segment.source_file,
+                            page=segment.page,
+                            entity_type="company",
+                        )
         for index, line in enumerate(lines):
             if re.match(r"^(?:\d+\s+)?firma\b", line, re.I):
                 for candidate in lines[index + 1 : index + 4]:
@@ -308,7 +373,7 @@ def parse_register_subject_entity(segments: list[DocumentSegment]) -> Entity | N
                         )
         for line in lines[:5]:
             cleaned_line = strip_registry_enumerator(line)
-            if detect_legal_form(cleaned_line):
+            if _looks_like_company_name_candidate(cleaned_line):
                 return build_parser_entity(
                     name=cleaned_line,
                     evidence_text=line,
