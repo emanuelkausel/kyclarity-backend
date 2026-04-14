@@ -487,14 +487,34 @@ def classify_document_structure(
     full_text = collect_document_text(segments)
     normalized = normalize_whitespace(full_text).lower()
     reasons: list[str] = []
+    register_markers = sum(
+        1
+        for pattern in (
+            r"\bfirma\b",
+            r"\brechtsform\b",
+            r"\brechtsnatur\b",
+            r"\bgesch[aä]ftsanschrift\b",
+            r"\bsitz\b",
+            r"\bstammkapital\b",
+            r"\b(registration|firmenbuch|handelsregister)\b",
+        )
+        if re.search(pattern, normalized)
+    )
+    corporate_register_context = (
+        register_markers >= 2
+        or bool(
+            re.search(
+                r"\b(gmbh|gesmbh|ag|limited liability company|gesellschaft mit beschr[aä]nkter haftung|"
+                r"stammkapital|gesellschafter|handelsregister-auszug|handelsregister auszug)\b",
+                normalized,
+            )
+            and re.search(r"\b(handelsregister|firmenbuch|rechtsnatur|stammkapital|gesellschafter)\b", normalized)
+        )
+    )
 
     if not normalized and visual_pages:
         reasons.append("no reliable text extracted; multimodal interpretation remains necessary")
         return "generic_unstructured_document", reasons
-
-    if re.search(r"\b(privatstiftung|stiftung|foundation|trust|treuhand|beneficiary|settlor|trustee)\b", normalized):
-        reasons.append("foundation/trust terminology detected")
-        return "foundation_or_trust_document", reasons
 
     if re.search(r"\b(organigramm|organigram|structure chart|ownership chart|legend|diagramm|ubo)\b", normalized):
         reasons.append("organigram or legend terminology detected")
@@ -516,20 +536,13 @@ def classify_document_structure(
         reasons.append("shareholder list markers detected")
         return "shareholder_list", reasons
 
-    register_markers = sum(
-        1
-        for pattern in (
-            r"\bfirma\b",
-            r"\brechtsform\b",
-            r"\bgesch[aä]ftsanschrift\b",
-            r"\bsitz\b",
-            r"\b(registration|firmenbuch|handelsregister)\b",
-        )
-        if re.search(pattern, normalized)
-    )
-    if register_markers >= 2:
+    if corporate_register_context:
         reasons.append("commercial register headings detected")
         return "corporate_register_excerpt", reasons
+
+    if re.search(r"\b(privatstiftung|stiftung|foundation|trust|treuhand|beneficiary|settlor|trustee)\b", normalized):
+        reasons.append("foundation/trust terminology detected")
+        return "foundation_or_trust_document", reasons
 
     reasons.append(f"no strong structured-class heuristic matched for pipeline={pipeline}")
     return "generic_unstructured_document", reasons

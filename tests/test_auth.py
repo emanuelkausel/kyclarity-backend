@@ -2081,6 +2081,30 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertEqual(document_class, "partnership_register")
         self.assertTrue(reasons)
 
+    def test_classify_document_structure_prefers_corporate_register_over_trust_name_fragment(self):
+        segments = [
+            main.DocumentSegment(
+                source_file="register.pdf",
+                page=1,
+                text=(
+                    "Handelsregister-Auszug\n"
+                    "TB Energie Beteiligungs GmbH\n"
+                    "Rechtsnatur Gesellschaft mit beschränkter Haftung\n"
+                    "Stammkapital CHF 10000.00\n"
+                    "Gesellschafter Triple-In Tax and Trust Solutions Establishment\n"
+                    "Sitz Vaduz"
+                ),
+            )
+        ]
+        document_class, reasons = main.classify_document_structure(
+            filename="Handelsregisterauszug.pdf",
+            pipeline="vision",
+            segments=segments,
+            visual_pages=[],
+        )
+        self.assertEqual(document_class, "corporate_register_excerpt")
+        self.assertIn("commercial register headings detected", reasons)
+
     def test_prepare_segments_for_llm_minimizes_structured_document_under_privacy_mode(self):
         original_value = main.PRIVACY_STRICT_MINIMIZATION
         main.PRIVACY_STRICT_MINIMIZATION = True
