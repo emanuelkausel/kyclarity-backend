@@ -1516,6 +1516,46 @@ class ExtractHardeningTests(unittest.TestCase):
             any("Liability amounts were not converted into ownership percentages" in note for note in processed.ubo_analysis.unresolved_ambiguities)
         )
 
+    def test_post_process_materializes_address_entities_for_registered_at_edges(self):
+        segments = [
+            main.DocumentSegment(
+                source_file="test.pdf",
+                page=1,
+                text="FIRMA\n1 Beispiel GmbH\nGESCHÄFTSANSCHRIFT\n1 Hauptstraße 1, 1010 Wien",
+            )
+        ]
+        result = main.FinalUBOResult(
+            entities=[
+                sample_entity(
+                    entity_id="c1",
+                    name="Beispiel GmbH",
+                    canonical_name="beispiel gmbh",
+                    registration_number="FN 12345 a",
+                    address="Hauptstraße 1, 1010 Wien",
+                    evidence_text="Beispiel GmbH Hauptstraße 1, 1010 Wien",
+                )
+            ],
+            relationships=[
+                sample_relationship(
+                    relationship_id="r1",
+                    from_entity_name="Beispiel GmbH",
+                    to_entity_name="Beispiel GmbH",
+                    relationship_type="registered_at",
+                    ownership_percent=None,
+                    evidence_text="Geschäftsanschrift Hauptstraße 1, 1010 Wien",
+                )
+            ],
+            ubo_analysis=UBOAnalysis(target_entity="Beispiel GmbH"),
+        )
+
+        processed = main.post_process_final_output(result, segments, [])
+        address_entities = [entity for entity in processed.entities if entity.entity_type == "address"]
+        self.assertEqual(len(address_entities), 1)
+        self.assertEqual(address_entities[0].name, "Hauptstraße 1, 1010 Wien")
+        registered_edge = next(rel for rel in processed.relationships if rel.relationship_type == "registered_at")
+        self.assertEqual(registered_edge.from_entity_name, "Beispiel GmbH")
+        self.assertEqual(registered_edge.to_entity_name, "Hauptstraße 1, 1010 Wien")
+
     def test_resolve_target_entity_prefers_document_subject_over_shareholder(self):
         entities = [
             sample_entity(entity_id="c1", name="Find My Werkstatt GmbH", canonical_name="find my werkstatt gmbh", registration_number="FN 619122 z"),

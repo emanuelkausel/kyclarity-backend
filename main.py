@@ -3341,6 +3341,49 @@ def resolve_company_entity(entities: list[Entity]) -> Entity | None:
     return companies[0]
 
 
+def ensure_address_entities(entities: list[Entity]) -> list[Entity]:
+    """Materialize address entities for structured `registered_at` edges.
+
+    Many extractors capture addresses as scalar fields on people/companies but
+    do not emit a separate address node. The graph layer, however, expects
+    `registered_at` to point to an address entity rather than back to the
+    source entity itself. Creating deterministic address entities here prevents
+    self-referential `registered_at` loops in the final JSON.
+    """
+
+    expanded = list(entities)
+    existing_addresses = {
+        canonicalize_name(entity.name): entity
+        for entity in entities
+        if entity.entity_type == "address"
+    }
+    for entity in entities:
+        normalized_address = normalize_whitespace(entity.address or "")
+        if not normalized_address:
+            continue
+        address_key = canonicalize_name(normalized_address)
+        if not address_key or address_key in existing_addresses:
+            continue
+        address_entity = Entity.model_validate(
+            {
+                "entity_id": f"address-{uuid.uuid4()}",
+                "entity_type": "address",
+                "name": normalized_address,
+                "canonical_name": canonicalize_name(normalized_address),
+                "jurisdiction": entity.jurisdiction,
+                "registration_number": None,
+                "address": normalized_address,
+                "source_file": entity.source_file,
+                "page": entity.page,
+                "evidence_text": normalized_address,
+                "confidence": entity.confidence,
+            }
+        )
+        expanded.append(address_entity)
+        existing_addresses[address_key] = address_entity
+    return expanded
+
+
 def resolve_shareholder_target_entity(
     entities: list[Entity],
     relationships: list[Relationship],
@@ -3706,8 +3749,7 @@ def repair_relationship_targets(
                         alias_index=alias_index,
                         preferred_types=("address",),
                     )
-                    if address_entity is not None:
-                        payload["to_entity_name"] = address_entity.name
+                    payload["to_entity_name"] = address_entity.name if address_entity is not None else source_entity.address
 
         if (
             normalized.relationship_type in {"owns", "shareholder_of"}
@@ -4510,7 +4552,9 @@ def post_process_final_output(
 ) -> FinalUBOResult:
     """Finalize raw extraction output into the stable API response model."""
 
-    normalized_entities = [normalize_person_entity(normalize_entity(entity)) for entity in result.entities]
+    normalized_entities = ensure_address_entities(
+        [normalize_person_entity(normalize_entity(entity)) for entity in result.entities]
+    )
     structure_kind = target_structure_kind(normalized_entities, result.relationships, segments)
     partnership_relationships, partnership_notes = extract_partnership_role_relationships(
         segments,
