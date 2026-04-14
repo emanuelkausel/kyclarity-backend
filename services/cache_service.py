@@ -1,4 +1,9 @@
-"""Short-lived in-memory caching for successful structured extraction calls."""
+"""Short-lived in-memory caching for successful structured extraction calls.
+
+The cache intentionally stays process-local and TTL-bounded. It exists to avoid
+duplicate upstream calls during bursts of identical retries, not to create any
+durable store of document-derived KYC data.
+"""
 
 from __future__ import annotations
 
@@ -42,11 +47,18 @@ def purge_expired_extraction_cache() -> None:
 
 
 def normalize_cache_payload(value: Any) -> Any:
+    """Normalize prompt inputs before hashing while avoiding raw binary reuse.
+
+    We hash cache keys from stable prompt material, but large image payloads are
+    reduced to digests first so the in-memory fingerprinting step does not keep
+    copying bulky base64 data around.
+    """
+
     if isinstance(value, dict):
         normalized: dict[str, Any] = {}
         for key in sorted(value):
             nested = value[key]
-            if key == "image_url" and isinstance(nested, str):
+            if key in {"image_url", "data_url"} and isinstance(nested, str):
                 normalized[key] = hashlib.sha256(nested.encode("utf-8")).hexdigest()
             else:
                 normalized[key] = normalize_cache_payload(nested)
@@ -79,6 +91,8 @@ def get_cached_extraction_result(cache_key: str, schema: type[BaseModel]) -> Bas
 
 
 def store_cached_extraction_result(cache_key: str, payload: BaseModel) -> None:
+    """Store one validated extraction result for brief retry/locality reuse."""
+
     purge_expired_extraction_cache()
     extraction_result_cache[cache_key] = {
         "created_at": time.time(),

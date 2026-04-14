@@ -3388,6 +3388,28 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertNotIn("FN 619122 z", sanitized)
         self.assertNotIn("mail@test.com", sanitized)
 
+    def test_sanitize_value_for_logging_truncates_large_dicts(self):
+        payload = {f"key_{index}": f"value_{index}" for index in range(25)}
+
+        sanitized = main.sanitize_value_for_logging(payload)
+
+        self.assertEqual(sanitized["_truncated_keys"], 5)
+        self.assertEqual(len([key for key in sanitized if key.startswith("key_")]), 20)
+
+    def test_normalize_cache_payload_hashes_data_urls(self):
+        normalized = main.normalize_cache_payload(
+            {
+                "type": "input_image",
+                "image_url": "data:image/png;base64,ZmFrZQ==",
+                "data_url": "data:image/png;base64,QUJDRA==",
+            }
+        )
+
+        self.assertNotEqual(normalized["image_url"], "data:image/png;base64,ZmFrZQ==")
+        self.assertNotEqual(normalized["data_url"], "data:image/png;base64,QUJDRA==")
+        self.assertEqual(len(normalized["image_url"]), 64)
+        self.assertEqual(len(normalized["data_url"]), 64)
+
     def test_extract_falls_back_to_chunked_when_single_call_validation_fails(self):
         metrics = main.ProcessingStrategyMetrics(
             relevant_char_count=200,

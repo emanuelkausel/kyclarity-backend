@@ -66,11 +66,14 @@ def sanitize_value_for_logging(value: Any) -> Any:
         return None
     if isinstance(value, dict):
         sanitized: dict[str, Any] = {}
-        for key, nested in value.items():
+        items = list(value.items())
+        for key, nested in items[:20]:
             if str(key).lower() in SENSITIVE_LOG_FIELD_NAMES:
                 sanitized[key] = "[redacted]"
             else:
                 sanitized[key] = sanitize_value_for_logging(nested)
+        if len(items) > 20:
+            sanitized["_truncated_keys"] = len(items) - 20
         return sanitized
     if isinstance(value, list):
         return [sanitize_value_for_logging(item) for item in value[:20]]

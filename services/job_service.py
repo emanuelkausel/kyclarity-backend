@@ -71,6 +71,9 @@ def minimize_payload_for_retention(payload: dict[str, Any] | None) -> dict[str, 
     if not payload:
         return payload
 
+    # Job state is a convenience surface for asynchronous polling, not a second
+    # document store. Keep only the public response shape and drop optional
+    # provenance fields unless operators explicitly opt in.
     def minimize(value: Any) -> Any:
         if isinstance(value, dict):
             minimized: dict[str, Any] = {}
