@@ -1,0 +1,20 @@
+.git
+.gitignore
+.pytest_cache
+.vscode
+__pycache__
+*.py[cod]
+.DS_Store
+
+.venv
+venv
+
+input files
+tests
+
+api/__pycache__
+config/__pycache__
+domain/__pycache__
+parsers/__pycache__
+scripts/__pycache__
+services/__pycache__
