@@ -14,6 +14,8 @@ services:
     envVars:
       - key: PYTHONUNBUFFERED
         value: "1"
+      - key: JOB_PROCESSING_TIMEOUT_SECONDS
+        value: "900"
       - key: OPENAI_API_KEY
         sync: false
       - key: KYCLARITY_API_KEY

@@ -162,7 +162,15 @@ def merge_pdf_text_segments(
             continue
         if ocr_text in current_text:
             continue
-        if current_text in ocr_text or len(ocr_text) > len(current_text) * 1.25:
+        ocr_has_ownership_signal = has_register_ownership_markers(ocr_text) or bool(extract_ownership_row_hints(ocr_text))
+        current_has_ownership_signal = has_register_ownership_markers(current_text) or bool(
+            extract_ownership_row_hints(current_text)
+        )
+        if (
+            current_text in ocr_text
+            or len(ocr_text) > len(current_text) * 1.25
+            or (ocr_has_ownership_signal and not current_has_ownership_signal)
+        ):
             merged_by_page[ocr_segment.page] = DocumentSegment(
                 source_file=current.source_file,
                 page=current.page,
