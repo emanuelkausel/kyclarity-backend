@@ -1,9 +1,7 @@
 """Upload ingestion and document inspection helpers.
 
 This module keeps file-type detection, PDF inspection, visual rendering, and
-document-class routing outside the main orchestration module. The
-implementation still resolves most dependencies through the backend-service
-facade so test monkeypatching and existing behavior remain unchanged.
+document-class routing outside the main orchestration module.
 """
 
 from __future__ import annotations
@@ -13,16 +11,37 @@ import io
 import logging
 import os
 import re
+import zipfile
+from typing import Any
+from xml.etree import ElementTree as ET
 
+import pdfplumber
+import pytesseract
 from fastapi import HTTPException
 from pdf2image import convert_from_bytes
-from PIL import Image
+from PIL import Image, ImageOps
 
-
-def _core():
-    from services import backend_service as core
-
-    return core
+from config.runtime import (
+    MAX_VISUAL_PAGES,
+    MAX_VISUAL_PAGES_HYBRID,
+    MAX_VISUAL_PAGES_VISION,
+    MULTIMODAL_IMAGE_MAX_DIMENSION,
+    MULTIMODAL_IMAGE_MIN_DIMENSION,
+    MULTIMODAL_IMAGE_MIN_JPEG_QUALITY,
+    MULTIMODAL_IMAGE_TARGET_BYTES,
+    OPENAI_MAX_BASE64_BYTES,
+    PDF_LOW_TEXT_PAGE_CHARS,
+    PDF_MIN_TEXT_CHARS_TOTAL,
+    PDF_RENDER_DPI,
+    PDF_SUBSTANTIAL_TEXT_PAGE_CHARS,
+    DocumentSegment,
+    FileIngestionPlan,
+    PdfInspectionResult,
+    VisualDocumentPage,
+)
+from domain.logging_utils import log_event
+from domain.normalization import normalize_whitespace
+from services.parser_service import extract_ownership_row_hints, has_register_ownership_markers
 
 
 def detect_input_kind(filename: str, content_type: str) -> str:
@@ -37,30 +56,194 @@ def detect_input_kind(filename: str, content_type: str) -> str:
     return "text"
 
 
-def extract_text_from_text_file(raw: bytes, filename: str, content_type: str):
+def extract_text_with_pdfplumber(pdf_bytes: bytes) -> list[str]:
+    pages_text: list[str] = []
+    with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
+        for page in pdf.pages:
+            try:
+                pages_text.append(page.extract_text() or "")
+            except Exception:
+                pages_text.append("")
+    return pages_text
+
+
+def extract_text_from_generic_bytes(raw: bytes, filename: str, content_type: str) -> str:
+    ext = os.path.splitext((filename or "").lower())[1]
+    content_type = (content_type or "").lower()
+
+    if ext in {".txt", ".csv", ".json", ".md"} or content_type.startswith("text/"):
+        try:
+            return raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return raw.decode("utf-8", errors="ignore")
+
+    if ext == ".docx" or content_type == "application/vnd.openxmlformats-officedocument.wordprocessingml.document":
+        try:
+            from docx import Document
+
+            document = Document(io.BytesIO(raw))
+            paragraphs = [normalize_whitespace(paragraph.text) for paragraph in document.paragraphs if normalize_whitespace(paragraph.text)]
+            if paragraphs:
+                return "\n".join(paragraphs)
+        except Exception:
+            log_event(
+                logging.WARNING,
+                "DOCX library extraction failed; attempting XML fallback",
+                step="extract_docx",
+                status="fallback",
+                error_type="DocumentExtractionError",
+                exc_info=True,
+            )
+            try:
+                with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+                    xml_bytes = archive.read("word/document.xml")
+                root = ET.fromstring(xml_bytes)
+                text_nodes = []
+                for node in root.iter():
+                    if not node.tag.endswith("}t") or not node.text:
+                        continue
+                    normalized = normalize_whitespace(node.text)
+                    if normalized:
+                        text_nodes.append(normalized)
+                if text_nodes:
+                    return "\n".join(text_nodes)
+            except Exception:
+                log_event(
+                    logging.ERROR,
+                    "DOCX XML fallback extraction failed",
+                    step="extract_docx",
+                    status="failed",
+                    error_type="DocumentExtractionError",
+                    exc_info=True,
+                )
+
+    if ext == ".pptx" or content_type == "application/vnd.openxmlformats-officedocument.presentationml.presentation":
+        try:
+            from pptx import Presentation
+
+            presentation = Presentation(io.BytesIO(raw))
+            texts: list[str] = []
+            for slide in presentation.slides:
+                for shape in slide.shapes:
+                    if hasattr(shape, "text") and shape.text:
+                        texts.append(shape.text)
+            return "\n".join(texts)
+        except Exception:
+            log_event(
+                logging.ERROR,
+                "PPTX extraction failed",
+                step="extract_pptx",
+                status="failed",
+                error_type="PresentationExtractionError",
+                exc_info=True,
+            )
+
+    if content_type.startswith("image/") or ext in {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".bmp"}:
+        try:
+            with Image.open(io.BytesIO(raw)) as image:
+                return pytesseract.image_to_string(image.convert("RGB"), lang="deu+eng")
+        except Exception:
+            log_event(
+                logging.ERROR,
+                "Image OCR failed",
+                step="extract_image",
+                status="failed",
+                error_type="ImageExtractionError",
+                exc_info=True,
+            )
+
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw.decode("utf-8", errors="ignore")
+
+
+def extract_text_from_text_file(raw: bytes, filename: str, content_type: str) -> list[DocumentSegment]:
     """Wrap plain-text extraction in the same segment structure used for PDFs."""
 
-    core = _core()
-    text = core.extract_text_from_generic_bytes(raw, filename, content_type).strip()
+    text = extract_text_from_generic_bytes(raw, filename, content_type).strip()
     if not text:
         return []
-    return [core.DocumentSegment(source_file=filename or None, page=None, text=text)]
+    return [DocumentSegment(source_file=filename or None, page=None, text=text)]
 
 
-def image_to_png_data_url(image: Image.Image) -> str:
+def _image_resampling_filter() -> int:
+    resampling = getattr(Image, "Resampling", None)
+    if resampling is not None:
+        return resampling.LANCZOS
+    return Image.LANCZOS
+
+
+def _flatten_image_to_rgb(image: Image.Image) -> Image.Image:
+    if image.mode in {"RGBA", "LA"} or (image.mode == "P" and "transparency" in image.info):
+        rgba = image.convert("RGBA")
+        background = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+        return Image.alpha_composite(background, rgba).convert("RGB")
+    return image.convert("RGB")
+
+
+def _resize_image_to_max_dimension(image: Image.Image, max_dimension: int) -> Image.Image:
+    if max(image.size) <= max_dimension:
+        return image
+    scale = max_dimension / max(image.size)
+    resized = (
+        max(1, int(round(image.width * scale))),
+        max(1, int(round(image.height * scale))),
+    )
+    return image.resize(resized, _image_resampling_filter())
+
+
+def _encode_image_bytes(image: Image.Image, *, format_name: str, quality: int | None = None) -> bytes:
     buffer = io.BytesIO()
-    image.save(buffer, format="PNG")
-    encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
-    return f"data:image/png;base64,{encoded}"
+    save_kwargs: dict[str, Any] = {"format": format_name}
+    if format_name == "JPEG":
+        save_kwargs.update({"quality": quality or 85, "optimize": True, "progressive": True})
+    image.save(buffer, **save_kwargs)
+    return buffer.getvalue()
 
 
-def build_visual_page_from_image(raw: bytes, filename: str):
-    core = _core()
+def image_to_multimodal_data_url(image: Image.Image) -> tuple[str, str]:
+    """Serialize document images conservatively so multimodal requests stay under guardrails."""
+
+    normalized = _resize_image_to_max_dimension(
+        _flatten_image_to_rgb(ImageOps.exif_transpose(image)),
+        MULTIMODAL_IMAGE_MAX_DIMENSION,
+    )
+    target_bytes = min(OPENAI_MAX_BASE64_BYTES, MULTIMODAL_IMAGE_TARGET_BYTES)
+
+    png_bytes = _encode_image_bytes(normalized, format_name="PNG")
+    if len(png_bytes) <= target_bytes:
+        encoded = base64.b64encode(png_bytes).decode("ascii")
+        return "image/png", f"data:image/png;base64,{encoded}"
+
+    jpeg_candidate = normalized
+    last_jpeg_bytes = b""
+    quality_steps = (85, 75, 65, 55, MULTIMODAL_IMAGE_MIN_JPEG_QUALITY)
+    while True:
+        for quality in quality_steps:
+            jpeg_bytes = _encode_image_bytes(jpeg_candidate, format_name="JPEG", quality=quality)
+            last_jpeg_bytes = jpeg_bytes
+            if len(jpeg_bytes) <= target_bytes:
+                encoded = base64.b64encode(jpeg_bytes).decode("ascii")
+                return "image/jpeg", f"data:image/jpeg;base64,{encoded}"
+        if max(jpeg_candidate.size) <= MULTIMODAL_IMAGE_MIN_DIMENSION:
+            break
+        next_dimension = max(MULTIMODAL_IMAGE_MIN_DIMENSION, int(max(jpeg_candidate.size) * 0.82))
+        if next_dimension >= max(jpeg_candidate.size):
+            break
+        jpeg_candidate = _resize_image_to_max_dimension(jpeg_candidate, next_dimension)
+
+    encoded = base64.b64encode(last_jpeg_bytes or png_bytes).decode("ascii")
+    mime_type = "image/jpeg" if last_jpeg_bytes else "image/png"
+    return mime_type, f"data:{mime_type};base64,{encoded}"
+
+
+def build_visual_page_from_image(raw: bytes, filename: str) -> VisualDocumentPage:
     try:
         with Image.open(io.BytesIO(raw)) as image:
-            data_url = image_to_png_data_url(image.convert("RGB"))
+            mime_type, data_url = image_to_multimodal_data_url(image)
     except Exception as exc:
-        core.log_event(
+        log_event(
             logging.ERROR,
             "Image validation failed",
             step="image_validate",
@@ -69,16 +252,15 @@ def build_visual_page_from_image(raw: bytes, filename: str):
             exc_info=True,
         )
         raise HTTPException(status_code=400, detail="Uploaded image is invalid or corrupted.") from exc
-    return core.VisualDocumentPage(source_file=filename or None, page=1, mime_type="image/png", data_url=data_url)
+    return VisualDocumentPage(source_file=filename or None, page=1, mime_type=mime_type, data_url=data_url)
 
 
-def extract_text_from_pdf(raw: bytes, filename: str):
+def extract_text_from_pdf(raw: bytes, filename: str) -> list[DocumentSegment]:
     """Extract machine-readable PDF text without invoking OCR or vision."""
 
-    core = _core()
-    pages = core.extract_text_with_pdfplumber(raw)
+    pages = extract_text_with_pdfplumber(raw)
     return [
-        core.DocumentSegment(source_file=filename or None, page=index + 1, text=page_text.strip())
+        DocumentSegment(source_file=filename or None, page=index + 1, text=page_text.strip())
         for index, page_text in enumerate(pages)
         if page_text.strip()
     ]
@@ -91,18 +273,17 @@ def render_pdf_pages_to_images(
     *,
     dpi: int | None = None,
     max_pages: int | None = None,
-):
+) -> list[VisualDocumentPage]:
     """Render selected PDF pages to images while enforcing hard safety limits."""
 
-    core = _core()
-    dpi = dpi or core.PDF_RENDER_DPI
-    max_pages = max_pages or core.MAX_VISUAL_PAGES
-    rendered_pages: list = []
+    dpi = dpi or PDF_RENDER_DPI
+    max_pages = max_pages or MAX_VISUAL_PAGES
+    rendered_pages: list[VisualDocumentPage] = []
     selected_pages = list(pages)
     total_pages = len(selected_pages)
     if total_pages > max_pages:
         selected_pages = selected_pages[:max_pages]
-        core.log_event(
+        log_event(
             logging.INFO,
             (
                 f"Truncated rendered visual pages from {total_pages} to {len(selected_pages)} "
@@ -116,7 +297,7 @@ def render_pdf_pages_to_images(
         try:
             images = convert_from_bytes(raw, dpi=dpi, first_page=page_number, last_page=page_number)
         except Exception as exc:
-            core.log_event(
+            log_event(
                 logging.ERROR,
                 f"Failed to render PDF page {page_number}",
                 step="pdf_render",
@@ -127,45 +308,45 @@ def render_pdf_pages_to_images(
             raise HTTPException(status_code=400, detail="Uploaded PDF is invalid or could not be rendered.") from exc
         if not images:
             continue
+        mime_type, data_url = image_to_multimodal_data_url(images[0])
         rendered_pages.append(
-            core.VisualDocumentPage(
+            VisualDocumentPage(
                 source_file=filename or None,
                 page=page_number,
-                mime_type="image/png",
-                data_url=image_to_png_data_url(images[0].convert("RGB")),
+                mime_type=mime_type,
+                data_url=data_url,
             )
         )
     return rendered_pages
 
 
-def inspect_pdf_character(raw: bytes, filename: str):
+def inspect_pdf_character(raw: bytes, filename: str) -> PdfInspectionResult:
     """Classify a PDF as text, vision, or hybrid using cheap deterministic signals."""
 
-    core = _core()
-    pages = core.extract_text_with_pdfplumber(raw)
+    pages = extract_text_with_pdfplumber(raw)
     page_count = len(pages)
     text_segments = [
-        core.DocumentSegment(source_file=filename or None, page=index + 1, text=page_text.strip())
+        DocumentSegment(source_file=filename or None, page=index + 1, text=page_text.strip())
         for index, page_text in enumerate(pages)
         if page_text.strip()
     ]
-    page_lengths = [len(core.normalize_whitespace(page_text)) for page_text in pages]
+    page_lengths = [len(normalize_whitespace(page_text)) for page_text in pages]
     total_text_chars = sum(page_lengths)
-    low_text_pages = [index + 1 for index, length in enumerate(page_lengths) if length <= core.PDF_LOW_TEXT_PAGE_CHARS]
+    low_text_pages = [index + 1 for index, length in enumerate(page_lengths) if length <= PDF_LOW_TEXT_PAGE_CHARS]
     substantial_text_pages = [
-        index + 1 for index, length in enumerate(page_lengths) if length >= core.PDF_SUBSTANTIAL_TEXT_PAGE_CHARS
+        index + 1 for index, length in enumerate(page_lengths) if length >= PDF_SUBSTANTIAL_TEXT_PAGE_CHARS
     ]
     low_ratio = len(low_text_pages) / max(page_count, 1)
     substantial_ratio = len(substantial_text_pages) / max(page_count, 1)
 
-    if total_text_chars < core.PDF_MIN_TEXT_CHARS_TOTAL or low_ratio >= 0.8:
+    if total_text_chars < PDF_MIN_TEXT_CHARS_TOTAL or low_ratio >= 0.8:
         pipeline = "vision"
     elif substantial_ratio >= 0.7 and low_ratio <= 0.2:
         pipeline = "text"
     else:
         pipeline = "hybrid"
 
-    return core.PdfInspectionResult(
+    return PdfInspectionResult(
         text_segments=text_segments,
         total_text_chars=total_text_chars,
         page_count=page_count,
@@ -175,7 +356,7 @@ def inspect_pdf_character(raw: bytes, filename: str):
     )
 
 
-def collect_document_text(segments: list) -> str:
+def collect_document_text(segments: list[DocumentSegment]) -> str:
     return "\n".join(segment.text for segment in segments if segment.text).strip()
 
 
@@ -183,14 +364,13 @@ def classify_document_structure(
     *,
     filename: str,
     pipeline: str,
-    segments: list,
-    visual_pages: list,
+    segments: list[DocumentSegment],
+    visual_pages: list[VisualDocumentPage],
 ) -> tuple[str, list[str]]:
     """Classify the document into a deterministic extraction class."""
 
-    core = _core()
     full_text = collect_document_text(segments)
-    normalized = core.normalize_whitespace(full_text).lower()
+    normalized = normalize_whitespace(full_text).lower()
     reasons: list[str] = []
 
     if not normalized and visual_pages:
@@ -209,11 +389,10 @@ def classify_document_structure(
         reasons.append("partnership register markers detected")
         return "partnership_register", reasons
 
-    contribution_markers = (
-        core.has_register_ownership_markers(full_text)
-        or bool(re.search(r"\b(stammeinlage|hierauf geleistet|kapitalanteil|share capital|capital contribution)\b", normalized))
+    contribution_markers = has_register_ownership_markers(full_text) or bool(
+        re.search(r"\b(stammeinlage|hierauf geleistet|kapitalanteil|share capital|capital contribution)\b", normalized)
     )
-    contribution_lines = len(core.extract_ownership_row_hints(full_text))
+    contribution_lines = len(extract_ownership_row_hints(full_text))
     if contribution_markers and contribution_lines >= 2:
         reasons.append("shareholder contribution markers and repeated ownership rows detected")
         return "share_capital_table", reasons
@@ -241,21 +420,22 @@ def classify_document_structure(
     return "generic_unstructured_document", reasons
 
 
-def route_uploaded_file(raw: bytes, filename: str, content_type: str):
+def route_uploaded_file(raw: bytes, filename: str, content_type: str) -> FileIngestionPlan:
     """Normalize one upload into a routing plan for the downstream pipeline."""
 
-    core = _core()
-    input_kind = core.detect_input_kind(filename, content_type)
+    from services.routing_service import filter_relevant_segments
+
+    input_kind = detect_input_kind(filename, content_type)
     if input_kind == "image":
-        visual_page = core.build_visual_page_from_image(raw, filename)
-        document_class, decision_trace = core.classify_document_structure(
+        visual_page = build_visual_page_from_image(raw, filename)
+        document_class, decision_trace = classify_document_structure(
             filename=filename,
             pipeline="vision",
             segments=[],
             visual_pages=[visual_page],
         )
-        core.log_event(logging.INFO, "Pipeline selected=vision for uploaded image", step="ingestion_route", status="ok")
-        return core.FileIngestionPlan(
+        log_event(logging.INFO, "Pipeline selected=vision for uploaded image", step="ingestion_route", status="ok")
+        return FileIngestionPlan(
             pipeline="vision",
             segments=[],
             visual_pages=[visual_page],
@@ -266,19 +446,19 @@ def route_uploaded_file(raw: bytes, filename: str, content_type: str):
         )
 
     if input_kind == "pdf":
-        inspection = core.inspect_pdf_character(raw, filename)
-        relevant_segments = core.filter_relevant_segments(inspection.text_segments) if inspection.text_segments else []
-        pipeline_visual_limit = core.MAX_VISUAL_PAGES_VISION if inspection.pipeline == "vision" else core.MAX_VISUAL_PAGES_HYBRID
+        inspection = inspect_pdf_character(raw, filename)
+        relevant_segments = filter_relevant_segments(inspection.text_segments) if inspection.text_segments else []
+        pipeline_visual_limit = MAX_VISUAL_PAGES_VISION if inspection.pipeline == "vision" else MAX_VISUAL_PAGES_HYBRID
         ownership_pages = [
             segment.page
             for segment in relevant_segments
-            if segment.page is not None and core.has_register_ownership_markers(segment.text)
+            if segment.page is not None and has_register_ownership_markers(segment.text)
         ]
         visual_candidates = list(dict.fromkeys(ownership_pages + inspection.low_text_pages))
         if not visual_candidates:
             visual_candidates = list(range(1, inspection.page_count + 1))
         if len(visual_candidates) > pipeline_visual_limit:
-            core.log_event(
+            log_event(
                 logging.INFO,
                 (
                     f"Truncated visual page candidates from {len(visual_candidates)} to {pipeline_visual_limit} "
@@ -289,11 +469,11 @@ def route_uploaded_file(raw: bytes, filename: str, content_type: str):
             )
             visual_candidates = visual_candidates[:pipeline_visual_limit]
         visual_pages = (
-            core.render_pdf_pages_to_images(raw, filename, visual_candidates, max_pages=pipeline_visual_limit)
+            render_pdf_pages_to_images(raw, filename, visual_candidates, max_pages=pipeline_visual_limit)
             if inspection.pipeline != "text"
             else []
         )
-        core.log_event(
+        log_event(
             logging.INFO,
             (
                 f"Pipeline selected={inspection.pipeline} for uploaded pdf "
@@ -303,13 +483,13 @@ def route_uploaded_file(raw: bytes, filename: str, content_type: str):
             step="ingestion_route",
             status="ok",
         )
-        document_class, decision_trace = core.classify_document_structure(
+        document_class, decision_trace = classify_document_structure(
             filename=filename,
             pipeline=inspection.pipeline,
             segments=inspection.text_segments,
             visual_pages=visual_pages,
         )
-        return core.FileIngestionPlan(
+        return FileIngestionPlan(
             pipeline=inspection.pipeline,
             segments=inspection.text_segments,
             visual_pages=visual_pages,
@@ -319,16 +499,16 @@ def route_uploaded_file(raw: bytes, filename: str, content_type: str):
             decision_trace=decision_trace,
         )
 
-    segments = core.extract_text_from_text_file(raw, filename, content_type)
-    relevant_segments = core.filter_relevant_segments(segments) if segments else []
-    document_class, decision_trace = core.classify_document_structure(
+    segments = extract_text_from_text_file(raw, filename, content_type)
+    relevant_segments = filter_relevant_segments(segments) if segments else []
+    document_class, decision_trace = classify_document_structure(
         filename=filename,
         pipeline="text",
         segments=segments,
         visual_pages=[],
     )
-    core.log_event(logging.INFO, "Pipeline selected=text for uploaded document", step="ingestion_route", status="ok")
-    return core.FileIngestionPlan(
+    log_event(logging.INFO, "Pipeline selected=text for uploaded document", step="ingestion_route", status="ok")
+    return FileIngestionPlan(
         pipeline="text",
         segments=segments,
         visual_pages=[],
