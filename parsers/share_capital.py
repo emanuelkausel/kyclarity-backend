@@ -72,6 +72,16 @@ GENERIC_CURRENCY_PATTERN = re.compile(
     r"\b(EUR|USD|CHF|GBP|PLN|CZK|HUF|AUD|CAD|JPY|SEK|NOK|DKK|RON|BGN|RSD|TRY|CNY|HKD|SGD)\b|[€$£]"
 )
 SUPPORTED_CURRENCY_PATTERN = r"(?:EUR|USD|CHF|GBP|PLN|CZK|HUF|AUD|CAD|JPY|SEK|NOK|DKK|RON|BGN|RSD|TRY|CNY|HKD|SGD|[€$£])"
+CAPITAL_LABEL_REGEX = re.compile(r"(?:" + "|".join(f"(?:{pattern})" for pattern in CAPITAL_LABEL_PATTERNS) + r")", re.I)
+SECTION_BREAK_REGEX = re.compile(
+    r"\b(?:stichtag|geschaeftsfuehrer/?in|geschäftsführer/?in|gesellschafter/?in|personen|vollzugsübersicht|volla?zugsuebersicht|"
+    r"geschaeftsanschrift|geschäftsanschrift|geschaeftszweig|geschäftszweig|rechtsform|firma|information der)\b",
+    re.I,
+)
+LEGAL_FORMISH_TOKEN_REGEX = re.compile(
+    r"\b(?:\w*gmb[a-z]{0,4}|\w*gesmb[a-z]{0,4}|mbh[a-z]{0,3}|ag|kg|og|llc|ltd|limited|inc|corp(?:oration)?|holding|stiftung)\b",
+    re.I,
+)
 
 
 class SegmentLike(Protocol):
@@ -413,6 +423,143 @@ def parse_contribution_line_amount(value: str | None) -> ParsedMoneyAmount | Non
     return None
 
 
+def _capital_scope_candidates(text: str) -> list[str]:
+    """Return short capital-focused snippets instead of whole OCR pages.
+
+    OCR-heavy register pages may flatten an entire page into one long line.
+    Feeding the whole line into generic amount selection causes dates or
+    filing numbers to outrank the actual capital value. We therefore scope the
+    search to a short window after each capital label and stop before the next
+    major section heading.
+    """
+
+    compact = normalize_whitespace(text)
+    if not compact:
+        return []
+    snippets: list[str] = []
+    for match in CAPITAL_LABEL_REGEX.finditer(compact):
+        tail = compact[match.end() : match.end() + 120]
+        stop = SECTION_BREAK_REGEX.search(tail)
+        scoped_tail = tail[: stop.start()] if stop else tail
+        snippet = normalize_whitespace(f"{compact[match.start():match.end()]} {scoped_tail}")
+        if snippet:
+            snippets.append(snippet)
+    return snippets
+
+
+def _extract_first_row_amount(row_text: str) -> ParsedMoneyAmount | None:
+    """Parse the first contribution-like amount inside a single OCR row chunk."""
+
+    compact = normalize_whitespace(row_text)
+    if not compact:
+        return None
+    explicit_window = compact[:80]
+    for match in re.finditer(
+        rf"(?P<currency>{SUPPORTED_CURRENCY_PATTERN}|[A-Z]{{3}})\s*(?P<amount>[0-9]{{1,3}}(?:[.,][0-9]{{3}})+(?:[.,]\d{{2}})?|[1-9][0-9]{{3,}}(?:[.,]\d{{2}})?)",
+        explicit_window,
+        re.I,
+    ):
+        numeric = _parse_localized_decimal(match.group("amount"))
+        if numeric is None:
+            continue
+        currency = detect_currency(match.group("currency"))
+        return ParsedMoneyAmount(
+            amount=numeric,
+            currency=currency,
+            raw_text=normalize_whitespace(match.group(0)),
+            source_kind="document_explicit",
+            decision_trace=("inline_row_first_amount", f"raw:{normalize_whitespace(match.group(0))}"),
+        )
+    for match in re.finditer(r"[1-9][0-9]{0,2}(?:[.,][0-9]{3})+(?:[.,]\d{2})?|[1-9][0-9]{3,}(?:[.,]\d{2})?", compact):
+        raw_amount = match.group(0)
+        digits = re.sub(r"\D", "", raw_amount)
+        if len(digits) < 4:
+            continue
+        numeric = _parse_localized_decimal(raw_amount)
+        if numeric is None or numeric < Decimal("100"):
+            continue
+        return ParsedMoneyAmount(
+            amount=numeric,
+            currency=detect_currency(compact[: match.end() + 8]),
+            raw_text=normalize_whitespace(raw_amount),
+            source_kind="fallback_candidate_selection",
+            decision_trace=("inline_row_bare_amount", f"raw:{normalize_whitespace(raw_amount)}"),
+        )
+    return None
+
+
+def _truncate_inline_name(value: str) -> str:
+    """Trim OCR noise after the actual shareholder name inside one row chunk."""
+
+    compact = normalize_whitespace(value)
+    if not compact:
+        return ""
+    birth_match = re.search(r".*?\bgeb(?:oren)?\.?\s*(?:am\s*)?\d{1,2}[./-]\d{1,2}[./-]\d{2,4}\b", compact, re.I)
+    if birth_match:
+        compact = birth_match.group(0)
+    else:
+        last_legal_form_match = None
+        for match in LEGAL_FORMISH_TOKEN_REGEX.finditer(compact):
+            last_legal_form_match = match
+        if last_legal_form_match is not None:
+            compact = compact[: last_legal_form_match.end()]
+    # OCR often appends tiny garbage tokens between the holder name and the
+    # first amount (for example "u Ben EOR"). Strip only very short tail
+    # tokens so we keep real company stems intact.
+    compact = re.sub(r"(?:\s+[A-Za-z]{1,3}){1,3}\s*$", "", compact)
+    return normalize_shareholder_name_candidate(compact)
+
+
+def _extract_inline_contribution_rows(segment: SegmentLike) -> list[RawShareholderEntry]:
+    """Recover shareholder rows from OCR pages that lost their line breaks."""
+
+    compact = normalize_whitespace(segment.text)
+    if not compact or "\n" in segment.text:
+        return []
+    header_match = None
+    for pattern in CONTRIBUTION_HEADER_PATTERNS:
+        header_match = re.search(pattern, compact, re.I)
+        if header_match:
+            break
+    if header_match is None:
+        return []
+
+    section = compact[header_match.end() :]
+    stop = re.search(r"\b(?:summen?|personen|vollzugsübersicht|vollzugsuebersicht|information der)\b", section, re.I)
+    if stop:
+        section = section[: stop.start()]
+    section = normalize_whitespace(section)
+    if not section:
+        return []
+
+    rows: list[RawShareholderEntry] = []
+    row_pattern = re.compile(r"(?:^|\s)(?P<label>[A-Z©])\s+(?P<body>.+?)(?=(?:\s+[A-Z©]\s+[A-Za-zÀ-ÿ])|\Z)", re.S)
+    for match in row_pattern.finditer(section):
+        body = normalize_whitespace(match.group("body"))
+        if not body:
+            continue
+        amount_match = _extract_first_row_amount(body)
+        if amount_match is None:
+            continue
+        name_candidate = _truncate_inline_name(body[: body.find(amount_match.raw_text)] if amount_match.raw_text in body else body)
+        if not is_valid_shareholder_candidate(name_candidate, body):
+            continue
+        rows.append(
+            RawShareholderEntry(
+                name=name_candidate,
+                amount=amount_match.amount,
+                currency=amount_match.currency,
+                ownership_percent=extract_inline_percentage(body),
+                evidence_text=body,
+                page=segment.page,
+                source_file=segment.source_file,
+                source_kind="document_explicit",
+                decision_trace=("single_line_ocr_contribution_block", *amount_match.decision_trace),
+            )
+        )
+    return rows
+
+
 def extract_share_capital_details(segments: Sequence[SegmentLike]) -> ShareCapitalExtraction:
     """Extract total share capital from document segments with conservative fallbacks."""
 
@@ -421,6 +568,15 @@ def extract_share_capital_details(segments: Sequence[SegmentLike]) -> ShareCapit
     best_trace: tuple[str, ...] = ()
     for segment in segments:
         lines = [normalize_whitespace(line) for line in segment.text.splitlines() if normalize_whitespace(line)]
+        for snippet in _capital_scope_candidates(segment.text):
+            parsed = select_best_money_amount(snippet)
+            if parsed is not None:
+                return ShareCapitalExtraction(
+                    amount=parsed.amount,
+                    evidence_text=snippet,
+                    source_kind="document_explicit",
+                    decision_trace=("capital_label_scoped_window", *parsed.decision_trace),
+                )
         for index, line in enumerate(lines):
             if looks_like_capital_line(line):
                 window = " ".join(lines[index : index + 2])
@@ -537,7 +693,13 @@ def extract_shareholder_contributions_details(segments: Sequence[SegmentLike]) -
                     decision_trace=("inline_name_and_amount", *parsed_amount.decision_trace),
                 )
             )
-    return contributions
+    if contributions:
+        return contributions
+
+    recovered_from_inline_ocr: list[RawShareholderEntry] = []
+    for segment in segments:
+        recovered_from_inline_ocr.extend(_extract_inline_contribution_rows(segment))
+    return recovered_from_inline_ocr
 
 
 def _coerce_decimal(value: Any) -> Decimal | None:

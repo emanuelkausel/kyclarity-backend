@@ -160,6 +160,22 @@ class InputFileRegressionTests(unittest.TestCase):
         self.assertAlmostEqual(percentages["imfarr hdg beteiligungs gmbh"], 93.9286, places=4)
         self.assertAlmostEqual(percentages["jg gamma holding gmbh"], 6.0714, places=4)
 
+    def test_real_fmw_extract_parses_equal_shareholder_contributions_from_ocr_pdf(self):
+        path = INPUT_FILES_DIR / "Firmenbuchauszug FMW.pdf"
+        plan = main.route_uploaded_file(path.read_bytes(), path.name, fixture_content_type(path))
+        segments = plan.segments
+
+        share_capital, evidence = main.extract_share_capital(segments)
+        contributions = main.extract_shareholder_contributions(segments)
+        percentages = main.compute_share_percentages(share_capital, contributions)
+
+        self.assertEqual(plan.pipeline, "vision")
+        self.assertEqual(share_capital, 36000.0)
+        self.assertIn("KAPITAL", (evidence or "").upper())
+        self.assertEqual(len(contributions), 3)
+        self.assertEqual(sorted(item["amount"] for item in contributions), [12000.0, 12000.0, 12000.0])
+        self.assertEqual(sorted(round(value, 4) for value in percentages.values()), [33.3333, 33.3333, 33.3333])
+
     def test_real_firmenbuch_extract_post_processes_hubert_sponring_cap_table(self):
         path = INPUT_FILES_DIR / "Firmenbuchauszug_6c85_154350k_StichTag_.pdf"
         segments = main.extract_text_from_pdf(path.read_bytes(), path.name)

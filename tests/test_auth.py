@@ -1300,6 +1300,48 @@ class ExtractHardeningTests(unittest.TestCase):
         contributions = main.extract_shareholder_contributions(segments)
         self.assertEqual(contributions, [])
 
+    def test_extract_share_capital_scopes_single_line_ocr_page_to_capital_label(self):
+        segments = [
+            main.DocumentSegment(
+                source_file="fb.pdf",
+                page=1,
+                text=(
+                    "JUSTIZ FIRMENBUCH FIRMA Find My Werkstatt GmbH KAPITAL 1 EUR 36.000 "
+                    "STICHTAG für JAHRESABSCHLUSS 31. Dezember Gesellschaftsvertrag vom 20.11.2023 001 "
+                    "GESCHÄFTSFÜHRER/IN Matthäus Offner"
+                ),
+            )
+        ]
+        amount, evidence = main.extract_share_capital(segments)
+        self.assertEqual(amount, 36000.0)
+        self.assertIn("KAPITAL", (evidence or "").upper())
+        self.assertNotIn("20.11.2023 001", evidence or "")
+
+    def test_extract_shareholder_contributions_supports_single_line_ocr_register_block(self):
+        segments = [
+            main.DocumentSegment(
+                source_file="Firmenbuchauszug FMW.pdf",
+                page=1,
+                text=(
+                    "JUSTIZ FIRMENBUCH Find My Werkstatt GmbH KAPITAL 1 EUR 36.000 "
+                    "GESELLSCHAFTER/IN STAMMEINLAGE HIERAUF GELEISTET "
+                    "A WI Omnichannel Marketing Gmbit u Ben EOR 12.000 BUR 12.000 "
+                    "B pubbles FilmgesmbR Kesussssesnsesse EUR 12.000 BUR 12.000 "
+                    "C Matthäus Offnex, geb. 30.06.1997 BUR 12.000 R 12.000 "
+                    "Summen EUR 36.000 BUR 36.000 PERSONEN"
+                ),
+            )
+        ]
+        contributions = main.extract_shareholder_contributions(segments)
+        percentages = main.compute_share_percentages(36000.0, contributions)
+
+        self.assertEqual(len(contributions), 3)
+        self.assertEqual(sorted(item["amount"] for item in contributions), [12000.0, 12000.0, 12000.0])
+        self.assertTrue(any("omnichannel marketing" in item["name"].lower() for item in contributions))
+        self.assertTrue(any("pubbles" in item["name"].lower() for item in contributions))
+        self.assertTrue(any("matthäus" in item["name"].lower() for item in contributions))
+        self.assertEqual(sorted(round(value, 4) for value in percentages.values()), [33.3333, 33.3333, 33.3333])
+
     def test_compute_share_percentages_prefers_plausible_document_percent(self):
         contributions = [
             {"name": "Alice Example", "amount": 21000.0, "ownership_percent": 60.0},
