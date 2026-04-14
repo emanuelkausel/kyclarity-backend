@@ -126,6 +126,7 @@ class ExtractHardeningTests(unittest.TestCase):
         main.upstream_health_state.clear()
         main.extraction_jobs.clear()
         main.request_id_job_index.clear()
+        main.extraction_result_cache.clear()
         self.client = TestClient(main.app, raise_server_exceptions=False)
         self.base_headers = {"X-API-Key": "test-secret"}
         self.default_patches = [
@@ -143,6 +144,7 @@ class ExtractHardeningTests(unittest.TestCase):
         main.upstream_health_state.clear()
         main.extraction_jobs.clear()
         main.request_id_job_index.clear()
+        main.extraction_result_cache.clear()
 
     def upload(self, *, files=None, headers=None):
         return self.client.post(
@@ -2818,6 +2820,88 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertTrue(any(rel.from_entity_name == "C GmbH" for rel in owns_edges))
         self.assertTrue(any("target total > 100" in note for note in notes))
 
+    def test_validate_relationship_graph_removes_invalid_edges(self):
+        entities = [
+            sample_entity(entity_id="c1", name="Target GmbH", canonical_name="target gmbh"),
+            sample_entity(
+                entity_id="a1",
+                entity_type="address",
+                name="Hauptstrasse 1, 1010 Wien",
+                canonical_name="hauptstrasse 1 1010 wien",
+                jurisdiction=None,
+                source_file="test.txt",
+                evidence_text="Hauptstrasse 1, 1010 Wien",
+            ),
+            sample_entity(
+                entity_id="d1",
+                entity_type="document",
+                name="Registerauszug",
+                canonical_name="registerauszug",
+                jurisdiction=None,
+                source_file="test.txt",
+                evidence_text="Registerauszug",
+            ),
+        ]
+        relationships = [
+            sample_relationship(
+                relationship_id="r1",
+                from_entity_name="Target GmbH",
+                to_entity_name="Target GmbH",
+                relationship_type="owns",
+                ownership_percent=100.0,
+            ),
+            sample_relationship(
+                relationship_id="r2",
+                from_entity_name="Alice Example",
+                to_entity_name="Hauptstrasse 1, 1010 Wien",
+                relationship_type="owns",
+                ownership_percent=50.0,
+            ),
+            sample_relationship(
+                relationship_id="r3",
+                from_entity_name="Target GmbH",
+                to_entity_name="Registerauszug",
+                relationship_type="registered_at",
+                ownership_percent=None,
+            ),
+            sample_relationship(
+                relationship_id="r4",
+                from_entity_name="Alice Example",
+                to_entity_name="Target GmbH",
+                relationship_type="owns",
+                ownership_percent=150.0,
+            ),
+        ]
+
+        validated, notes = main.validate_relationship_graph(entities, relationships)
+
+        self.assertEqual(validated, [])
+        self.assertTrue(any("self-referential ownership" in note for note in notes))
+        self.assertTrue(any("non-ownable target" in note for note in notes))
+        self.assertTrue(any("did not resolve to an address" in note for note in notes))
+        self.assertTrue(any("outside 0-100" in note for note in notes))
+
+    def test_validate_relationship_graph_flags_duplicate_totals_and_loops(self):
+        entities = [
+            sample_entity(entity_id="a", name="A GmbH", canonical_name="a gmbh"),
+            sample_entity(entity_id="b", name="B GmbH", canonical_name="b gmbh"),
+            sample_entity(entity_id="c", name="Target GmbH", canonical_name="target gmbh"),
+        ]
+        relationships = [
+            sample_relationship(relationship_id="r1", from_entity_name="A GmbH", to_entity_name="Target GmbH", relationship_type="owns", ownership_percent=60.0),
+            sample_relationship(relationship_id="r2", from_entity_name="A GmbH", to_entity_name="Target GmbH", relationship_type="owns", ownership_percent=40.0),
+            sample_relationship(relationship_id="r3", from_entity_name="B GmbH", to_entity_name="Target GmbH", relationship_type="owns", ownership_percent=70.0),
+            sample_relationship(relationship_id="r4", from_entity_name="A GmbH", to_entity_name="B GmbH", relationship_type="owns", ownership_percent=50.0),
+            sample_relationship(relationship_id="r5", from_entity_name="B GmbH", to_entity_name="A GmbH", relationship_type="owns", ownership_percent=50.0),
+        ]
+
+        validated, notes = main.validate_relationship_graph(entities, relationships)
+
+        self.assertEqual(len(validated), 5)
+        self.assertTrue(any("duplicate owner-target conflict" in note for note in notes))
+        self.assertTrue(any("target total > 100" in note for note in notes))
+        self.assertTrue(any("circular ownership loop detected" in note for note in notes))
+
     def test_recover_contributions_from_multiline_shareholder_row(self):
         final_output = FinalUBOResult(
             entities=[],
@@ -3041,6 +3125,40 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         single_mock.assert_not_awaited()
 
+    def test_extract_deescalates_hybrid_to_text_only_when_text_is_sufficient(self):
+        single_mock = AsyncMock(return_value=ChunkExtractionResult.model_validate(fake_chunk_payload()))
+        plan = main.FileIngestionPlan(
+            pipeline="hybrid",
+            segments=[
+                main.DocumentSegment(
+                    source_file="doc.pdf",
+                    page=1,
+                    text="Gesellschafter/in Stammeinlage hierauf geleistet\nA Alice Example EUR 12.000\nKapital EUR 12.000",
+                )
+            ],
+            visual_pages=[sample_visual_page(source_file="doc.pdf", page=1)],
+            relevant_segments=[
+                main.DocumentSegment(
+                    source_file="doc.pdf",
+                    page=1,
+                    text="Gesellschafter/in Stammeinlage hierauf geleistet\nA Alice Example EUR 12.000\nKapital EUR 12.000",
+                )
+            ],
+            document_class="share_capital_table",
+            decision_trace=["shareholder contribution markers detected"],
+        )
+        for patcher in reversed(self.default_patches):
+            patcher.stop()
+        with patch.object(main, "route_uploaded_file", return_value=plan):
+            with patch.object(main, "build_deterministic_document_facts", return_value=(None, False, [])):
+                with patch.object(main, "process_single_document_call", single_mock):
+                    response = self.upload()
+        for patcher in self.default_patches:
+            patcher.start()
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(single_mock.await_args.args), 1)
+
     def test_extract_merges_parser_facts_with_llm_when_parser_is_insufficient(self):
         parser_result = ChunkExtractionResult(
             entities=[
@@ -3136,6 +3254,71 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         chunked_mock.assert_awaited_once()
         single_mock.assert_not_awaited()
+
+    def test_retry_openai_call_uses_short_ttl_cache_for_identical_inputs(self):
+        call_count = 0
+
+        def fake_call_openai_structured(**_kwargs):
+            nonlocal call_count
+            call_count += 1
+            return json.dumps({"entities": [], "relationships": [], "ambiguities": []})
+
+        with patch.object(main, "call_openai_structured", side_effect=fake_call_openai_structured):
+            first = asyncio.run(
+                main.retry_openai_call(
+                    instructions=main.TEXT_EXTRACTION_PROMPT,
+                    input_payload="Alice owns 50% of Acme GmbH",
+                    schema=ChunkExtractionResult,
+                    schema_name="chunk_extraction_result",
+                    step="llm_chunk",
+                    cache_scope="text_chunk",
+                )
+            )
+            second = asyncio.run(
+                main.retry_openai_call(
+                    instructions=main.TEXT_EXTRACTION_PROMPT,
+                    input_payload="Alice owns 50% of Acme GmbH",
+                    schema=ChunkExtractionResult,
+                    schema_name="chunk_extraction_result",
+                    step="llm_chunk",
+                    cache_scope="text_chunk",
+                )
+            )
+
+        self.assertEqual(call_count, 1)
+        self.assertEqual(first.entities, second.entities)
+        self.assertEqual(len(main.extraction_result_cache), 1)
+
+    def test_adaptive_chunking_keeps_small_ownership_excerpt_in_one_chunk(self):
+        segments = [
+            main.DocumentSegment(
+                source_file="doc.pdf",
+                page=1,
+                text=(
+                    "Gesellschafter/in Stammeinlage hierauf geleistet\n"
+                    "A Alice Example EUR 12.000 33,33%\n"
+                    "B Bob Example EUR 12.000 33,33%\n"
+                    "C Carol Example EUR 12.000 33,33%\n"
+                    "Kapital EUR 36.000"
+                ),
+            )
+        ]
+
+        chunks = main.adaptive_chunk_segments(segments, target_chars=3000, max_chars=4500, overlap_chars=150)
+
+        self.assertEqual(len(chunks), 1)
+        self.assertIn("Alice Example", chunks[0].text)
+
+    def test_sanitize_text_for_logs_redacts_personal_and_sensitive_fields(self):
+        raw = "Matthäus Offner, 30.06.1997, Promenadegasse 53/1, 1170 Wien, 33.33%, FN 619122 z, mail@test.com"
+
+        sanitized = main.sanitize_text_for_logs(raw)
+
+        self.assertNotIn("Offner", sanitized)
+        self.assertNotIn("Promenadegasse", sanitized)
+        self.assertNotIn("33.33%", sanitized)
+        self.assertNotIn("FN 619122 z", sanitized)
+        self.assertNotIn("mail@test.com", sanitized)
 
     def test_extract_falls_back_to_chunked_when_single_call_validation_fails(self):
         metrics = main.ProcessingStrategyMetrics(

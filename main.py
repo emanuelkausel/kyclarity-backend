@@ -95,7 +95,9 @@ PDF_LOW_TEXT_PAGE_CHARS = int(os.getenv("PDF_LOW_TEXT_PAGE_CHARS", "60"))
 # shrinking multimodal payloads enough to reduce latency and timeout risk.
 PDF_RENDER_DPI = int(os.getenv("PDF_RENDER_DPI", "110"))
 MAX_VISUAL_PAGES = int(os.getenv("MAX_VISUAL_PAGES", "8"))
-MAX_VISUAL_PAGES_PER_CALL = int(os.getenv("MAX_VISUAL_PAGES_PER_CALL", "4"))
+# Hybrid image batches stay conservative by default because scanned registry
+# PDFs are one of the most expensive and timeout-prone workloads.
+MAX_VISUAL_PAGES_PER_CALL = int(os.getenv("MAX_VISUAL_PAGES_PER_CALL", "2"))
 MAX_VISUAL_PAGES_PER_CALL_VISION = int(os.getenv("MAX_VISUAL_PAGES_PER_CALL_VISION", "1"))
 MAX_VISUAL_PAGES_VISION = int(os.getenv("MAX_VISUAL_PAGES_VISION", str(MAX_VISUAL_PAGES)))
 MAX_VISUAL_PAGES_HYBRID = int(os.getenv("MAX_VISUAL_PAGES_HYBRID", str(MAX_VISUAL_PAGES_PER_CALL)))
@@ -137,6 +139,8 @@ RETENTION_INCLUDE_LEGACY_IDS = env_flag("RETENTION_INCLUDE_LEGACY_IDS", False)
 # reasonable subset of document text instead of forwarding whole records.
 STRICT_LLM_MAX_SEGMENTS = int(os.getenv("STRICT_LLM_MAX_SEGMENTS", "4"))
 STRICT_LLM_MAX_CHARS = int(os.getenv("STRICT_LLM_MAX_CHARS", "6000"))
+EXTRACTION_CACHE_TTL_SECONDS = float(os.getenv("EXTRACTION_CACHE_TTL_SECONDS", "300"))
+EXTRACTION_CACHE_MAX_ENTRIES = int(os.getenv("EXTRACTION_CACHE_MAX_ENTRIES", "256"))
 LOG_STACKTRACES = env_flag("LOG_STACKTRACES", not IS_PRODUCTION_DEFAULT)
 CORS_ALLOW_ALL = env_flag("CORS_ALLOW_ALL", not IS_PRODUCTION_DEFAULT)
 ALLOWED_CORS_ORIGINS = [origin.strip() for origin in os.getenv("ALLOWED_CORS_ORIGINS", "").split(",") if origin.strip()]
@@ -599,8 +603,8 @@ def sanitize_text_for_logs(text: Any, *, max_length: int = 240) -> str:
     sanitized = re.sub(r"\b[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}\b", "[redacted_email]", sanitized)
     sanitized = re.sub(r"\b\d{1,2}[./-]\d{1,2}[./-]\d{2,4}\b", "[redacted_date]", sanitized)
     sanitized = re.sub(r"\b(?:EUR|USD|CHF|GBP)\s*\d[\d\s.,']*\b|[€$£]\s*\d[\d\s.,']*", "[redacted_amount]", sanitized)
-    sanitized = re.sub(r"\b\d{1,3}(?:[.,]\d+)?\s*%\b", "[redacted_percent]", sanitized)
-    sanitized = re.sub(r"\bFN\s*\d+[A-Za-z]?\b", "[redacted_registration]", sanitized, flags=re.I)
+    sanitized = re.sub(r"\b\d{1,3}(?:[.,]\d+)?\s*%", "[redacted_percent]", sanitized)
+    sanitized = re.sub(r"\bFN\s*\d+\s*[A-Za-z]?\b", "[redacted_registration]", sanitized, flags=re.I)
     sanitized = re.sub(
         r"\b[A-ZÄÖÜ][A-Za-zÄÖÜäöüß.-]+(?:straße|strasse|gasse|weg|platz|allee|asse|road|street|lane)\s+\d[\w/-]*",
         "[redacted_address]",
@@ -712,6 +716,7 @@ upstream_health_state: dict[str, dict[str, Any]] = defaultdict(
 )
 extraction_jobs: dict[str, ExtractionJob] = {}
 request_id_job_index: dict[str, str] = {}
+extraction_result_cache: dict[str, dict[str, Any]] = {}
 
 
 class UpstreamServiceError(HTTPException):
@@ -990,6 +995,72 @@ def estimate_payload_size(input_payload: Any) -> int:
         return len(json.dumps(input_payload, ensure_ascii=True, default=str))
     except Exception:
         return len(str(input_payload))
+
+
+def purge_expired_extraction_cache() -> None:
+    """Keep the extraction cache short-lived and strictly operational."""
+
+    if not extraction_result_cache:
+        return
+    now = time.time()
+    expired_keys = [
+        key
+        for key, entry in extraction_result_cache.items()
+        if (now - entry.get("created_at", now)) >= EXTRACTION_CACHE_TTL_SECONDS
+    ]
+    for key in expired_keys:
+        extraction_result_cache.pop(key, None)
+
+
+def normalize_cache_payload(value: Any) -> Any:
+    """Normalize request payloads into a stable, privacy-safe cache fingerprint."""
+
+    if isinstance(value, str):
+        return normalize_whitespace(value)
+    if isinstance(value, list):
+        return [normalize_cache_payload(item) for item in value]
+    if isinstance(value, dict):
+        normalized: dict[str, Any] = {}
+        for key in sorted(value.keys()):
+            nested = value[key]
+            if key == "image_url" and isinstance(nested, str):
+                normalized[key] = hashlib.sha256(nested.encode("utf-8")).hexdigest()
+            else:
+                normalized[key] = normalize_cache_payload(nested)
+        return normalized
+    return value
+
+
+def build_extraction_cache_key(*, cache_scope: str, schema_name: str, input_payload: Any) -> str:
+    normalized_payload = normalize_cache_payload(input_payload)
+    serialized = json.dumps(normalized_payload, sort_keys=True, ensure_ascii=True, separators=(",", ":"))
+    digest = hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+    return f"{OPENAI_MODEL}:{schema_name}:{cache_scope}:{digest}"
+
+
+def get_cached_extraction_result(cache_key: str, schema: type[BaseModel]) -> BaseModel | None:
+    """Return a cached extraction result when an identical request was seen recently."""
+
+    purge_expired_extraction_cache()
+    cached = extraction_result_cache.get(cache_key)
+    if not cached:
+        log_event(logging.INFO, "Extraction cache miss", step="extraction_cache", status="miss")
+        return None
+    log_event(logging.INFO, "Extraction cache hit", step="extraction_cache", status="hit")
+    return schema.model_validate(cached["payload"])
+
+
+def store_cached_extraction_result(cache_key: str, payload: BaseModel) -> None:
+    """Store successful structured extraction results for a short operational TTL."""
+
+    purge_expired_extraction_cache()
+    if len(extraction_result_cache) >= EXTRACTION_CACHE_MAX_ENTRIES:
+        oldest_key = min(extraction_result_cache.items(), key=lambda item: item[1].get("created_at", 0.0))[0]
+        extraction_result_cache.pop(oldest_key, None)
+    extraction_result_cache[cache_key] = {
+        "created_at": time.time(),
+        "payload": payload.model_dump(mode="json"),
+    }
 
 
 def extract_base64_bytes_from_data_url(data_url: str) -> int:
@@ -2956,6 +3027,31 @@ def prepare_segments_for_llm(
     return selected or segments[:1]
 
 
+def should_deescalate_hybrid_to_text(
+    *,
+    document_class: str,
+    segments: list[DocumentSegment],
+    visual_pages: list[VisualDocumentPage],
+) -> bool:
+    """Prefer text-only extraction when structured text already carries the key evidence."""
+
+    if not segments or not visual_pages:
+        return False
+    if document_class not in {"corporate_register_excerpt", "shareholder_list", "share_capital_table", "partnership_register"}:
+        return False
+    full_text = collect_document_text(segments)
+    ownership_segments = [
+        segment
+        for segment in segments
+        if has_register_ownership_markers(segment.text) or bool(extract_ownership_row_hints(segment.text))
+    ]
+    return (
+        len(ownership_segments) >= 1
+        and len(segments) <= STRICT_LLM_MAX_SEGMENTS
+        and len(full_text) <= STRICT_LLM_MAX_CHARS
+    )
+
+
 def single_call_payload_too_large(input_text: str) -> bool:
     return len(input_text) > min(CHUNK_CHAR_LIMIT, SINGLE_CALL_MAX_RELEVANT_CHARS + 1500)
 
@@ -3043,6 +3139,22 @@ def adaptive_chunk_segments(
     overlap_chars: int,
 ) -> list[DocumentChunk]:
     """Create chunks that balance coherence, provenance, and token efficiency."""
+
+    total_chars = sum(len(segment.text or "") for segment in segments)
+    if (
+        segments
+        and total_chars <= int(target_chars * 1.2)
+        and any(has_register_ownership_markers(segment.text) or extract_ownership_row_hints(segment.text) for segment in segments)
+    ):
+        chunk_text = "\n\n".join(build_segment_block(segment) for segment in segments if segment.text.strip()).strip()
+        if chunk_text:
+            chunk = DocumentChunk(
+                source_file=segments[0].source_file,
+                page=segments[0].page,
+                text=chunk_text,
+            )
+            log_event(logging.INFO, "Created 1 ownership-preserving chunk", step="chunk_text", status="ok")
+            return [chunk]
 
     chunks: list[DocumentChunk] = []
     current_parts: list[str] = []
@@ -3441,7 +3553,12 @@ async def retry_openai_call(
     schema: type[BaseModel],
     schema_name: str,
     step: str,
+    cache_scope: str,
 ) -> BaseModel:
+    cache_key = build_extraction_cache_key(cache_scope=cache_scope, schema_name=schema_name, input_payload=input_payload)
+    cached = get_cached_extraction_result(cache_key, schema)
+    if cached is not None:
+        return cached
     current_input = input_payload
     last_exc: Exception | None = None
 
@@ -3455,7 +3572,9 @@ async def retry_openai_call(
             step=step,
         )
         try:
-            return validate_structured_payload(raw, schema, step=step)
+            validated = validate_structured_payload(raw, schema, step=step)
+            store_cached_extraction_result(cache_key, validated)
+            return validated
         except (ValidationError, ValueError, json.JSONDecodeError) as exc:
             last_exc = exc
             log_event(
@@ -3776,6 +3895,7 @@ def deduplicate_relationships(relationships: list[Relationship]) -> list[Relatio
 
     buckets: dict[tuple[str, str, str, float | None], list[Relationship]] = {}
     for relationship in relationships:
+        raw_percent_input = relationship.ownership_percent
         normalized = normalize_relationship(relationship)
         buckets.setdefault(relationship_similarity_key(normalized), []).append(normalized)
 
@@ -3850,6 +3970,7 @@ def merge_entities(entities: list[Entity]) -> list[Entity]:
 def merge_relationships(relationships: list[Relationship]) -> list[Relationship]:
     merged: dict[tuple[str, str, str, float | None], Relationship] = {}
     for relationship in relationships:
+        raw_percent_input = relationship.ownership_percent
         normalized = normalize_relationship(relationship)
         key = (
             canonicalize_name(normalized.from_entity_name),
@@ -4293,6 +4414,7 @@ def repair_relationship_targets(
     repaired_keys: set[str] = set()
 
     for relationship in relationships:
+        raw_percent_input = relationship.ownership_percent
         normalized = normalize_relationship(relationship)
         payload = normalized.model_dump()
         original_state = (
@@ -4357,6 +4479,94 @@ def repair_relationship_targets(
     return deduplicate_relationships(repaired), repaired_keys
 
 
+def validate_relationship_graph(
+    entities: list[Entity],
+    relationships: list[Relationship],
+) -> tuple[list[Relationship], list[str]]:
+    """Apply strict deterministic graph validation before final response assembly."""
+
+    alias_index = build_entity_alias_index(entities)
+    notes: list[str] = []
+    validated: list[Relationship] = []
+    ownership_totals: defaultdict[str, float] = defaultdict(float)
+    ownership_pairs: defaultdict[tuple[str, str], set[float]] = defaultdict(set)
+    adjacency: defaultdict[str, list[str]] = defaultdict(list)
+
+    for relationship in relationships:
+        raw_percent_input = relationship.ownership_percent
+        normalized = normalize_relationship(relationship)
+        from_name = normalize_relationship_endpoint_name(normalized.from_entity_name)
+        to_name = normalize_relationship_endpoint_name(normalized.to_entity_name)
+        to_entity = resolve_entity_reference(normalized.to_entity_name, alias_index=alias_index)
+        from_entity = resolve_entity_reference(normalized.from_entity_name, alias_index=alias_index)
+
+        if normalized.relationship_type in {"owns", "shareholder_of"}:
+            if from_name == to_name:
+                notes.append(f"Suppressed self-referential ownership edge on {normalized.to_entity_name}.")
+                continue
+            if to_entity is not None and to_entity.entity_type in {"address", "document", "government_body"}:
+                notes.append(
+                    f"Suppressed invalid ownership edge to non-ownable target: {normalized.from_entity_name} -> {normalized.to_entity_name}."
+                )
+                continue
+            percent = normalize_ownership_percent(normalized.ownership_percent)
+            if raw_percent_input is not None and percent is None:
+                notes.append(
+                    f"Suppressed invalid ownership percentage outside 0-100: {normalized.from_entity_name} -> {normalized.to_entity_name} ({raw_percent_input})."
+                )
+                continue
+            if percent is not None and not (0 <= percent <= 100):
+                notes.append(
+                    f"Suppressed invalid ownership percentage outside 0-100: {normalized.from_entity_name} -> {normalized.to_entity_name} ({percent})."
+                )
+                continue
+            if normalized.relationship_type == "owns" and percent is not None:
+                ownership_totals[to_name] += percent
+                ownership_pairs[(from_name, to_name)].add(round(percent, 4))
+                if from_entity is not None and from_entity.entity_type in {"company", "foundation", "trust"}:
+                    adjacency[from_name].append(to_name)
+
+        if normalized.relationship_type == "registered_at":
+            if to_entity is None or to_entity.entity_type != "address":
+                notes.append(
+                    f"Suppressed invalid registered_at edge that did not resolve to an address: {normalized.from_entity_name} -> {normalized.to_entity_name}."
+                )
+                continue
+
+        validated.append(normalized)
+
+    for (from_name, to_name), percentages in ownership_pairs.items():
+        meaningful = {value for value in percentages if value is not None}
+        if len(meaningful) > 1:
+            notes.append(
+                f"duplicate owner-target conflict: {from_name} -> {to_name} has conflicting ownership percentages {sorted(meaningful)}."
+            )
+
+    for target_name, total in ownership_totals.items():
+        if total > 100.5:
+            notes.append(f"target total > 100 on {target_name}: ownership percentages sum to {round(total, 4)}.")
+
+    visited: set[str] = set()
+    active: set[str] = set()
+
+    def walk(node: str, path: list[str]) -> None:
+        visited.add(node)
+        active.add(node)
+        for nxt in adjacency.get(node, []):
+            if nxt in active:
+                notes.append(f"circular ownership loop detected: {' -> '.join(path + [nxt])}.")
+                continue
+            if nxt not in visited:
+                walk(nxt, path + [nxt])
+        active.discard(node)
+
+    for node in list(adjacency.keys()):
+        if node not in visited:
+            walk(node, [node])
+
+    return validated, sorted(set(note for note in notes if note))
+
+
 def build_ownership_consistency_notes(
     entities: list[Entity],
     relationships: list[Relationship],
@@ -4396,8 +4606,24 @@ def has_explicit_percent_evidence(relationship: Relationship) -> bool:
     )
 
 
+def relationship_structural_support_score(relationship: Relationship, *, repaired: bool) -> tuple[int, int, int, int]:
+    """Rank ownership edges by deterministic support strength."""
+
+    evidence = relationship.evidence_text or ""
+    return (
+        1 if has_explicit_percent_evidence(relationship) else 0,
+        1 if has_register_ownership_markers(evidence) or bool(extract_ownership_row_hints(evidence)) else 0,
+        1 if relationship.ownership_percent is not None else 0,
+        0 if repaired else 1,
+    )
+
+
 def relationship_conflict_penalty(notes: list[str]) -> bool:
-    return any("conflict" in note.lower() or "exceed 100%" in note.lower() for note in notes)
+    return any(
+        marker in note.lower()
+        for note in notes
+        for marker in ("target total > 100", "circular ownership loop", "inconsistent direct vs indirect chain")
+    )
 
 
 def relationship_repair_key(relationship: Relationship) -> str:
@@ -4448,6 +4674,13 @@ def merge_ownership_relationship_pair(
     candidate_explicit = has_explicit_percent_evidence(candidate)
     if candidate_explicit != current_explicit:
         chosen, fallback = (candidate, current) if candidate_explicit else (current, candidate)
+    elif relationship_structural_support_score(candidate, repaired=candidate_repaired) != relationship_structural_support_score(current, repaired=current_repaired):
+        chosen, fallback = (
+            (candidate, current)
+            if relationship_structural_support_score(candidate, repaired=candidate_repaired)
+            > relationship_structural_support_score(current, repaired=current_repaired)
+            else (current, candidate)
+        )
     elif (candidate.ownership_percent is not None) != (current.ownership_percent is not None):
         chosen, fallback = (candidate, current) if candidate.ownership_percent is not None else (current, candidate)
     elif confidence_rank(candidate.confidence) != confidence_rank(current.confidence):
@@ -4610,6 +4843,16 @@ def normalize_ownership_graph(
         current = ownership_by_pair.get(pair_key)
         candidate_repaired = relationship_repair_key(candidate) in repaired_relationship_keys
         if current:
+            current_percent = normalize_ownership_percent(current.ownership_percent)
+            candidate_percent = normalize_ownership_percent(candidate.ownership_percent)
+            if (
+                current_percent is not None
+                and candidate_percent is not None
+                and abs(current_percent - candidate_percent) > 0.5
+            ):
+                notes.append(
+                    f"duplicate owner-target conflict on {candidate.to_entity_name}: {candidate.from_entity_name} has conflicting percentages {current_percent} and {candidate_percent}."
+                )
             merged_relationship, merged_repaired = merge_ownership_relationship_pair(
                 current,
                 candidate,
@@ -5275,8 +5518,12 @@ def post_process_final_output(
         contributions=contributions,
         repaired_relationship_keys=repaired_relationship_keys,
     )
+    validated_relationships, validation_notes = validate_relationship_graph(
+        normalized_entities,
+        normalized_relationships,
+    )
     deduped_entities = deduplicate_entities(normalized_entities)
-    deduped_relationships = deduplicate_relationships(normalized_relationships)
+    deduped_relationships = deduplicate_relationships(validated_relationships)
     merged_entities = merge_entities(deduped_entities)
     merged_relationships = merge_relationships(deduped_relationships)
     merged_entities.sort(
@@ -5295,9 +5542,16 @@ def post_process_final_output(
             relationship.ownership_percent if relationship.ownership_percent is not None else -1.0,
         )
     )
-    ubo_analysis = build_ubo_analysis(merged_entities, merged_relationships, share_capital, capital_evidence, ambiguities)
+    ubo_analysis = build_ubo_analysis(
+        merged_entities,
+        merged_relationships,
+        share_capital,
+        capital_evidence,
+        [*ambiguities, *normalization_notes, *validation_notes],
+    )
     ubo_notes = list(ubo_analysis.notes)
     ubo_notes.extend(normalization_notes)
+    ubo_notes.extend(validation_notes)
     ubo_notes.extend(
         build_ownership_consistency_notes(
             merged_entities,
@@ -5335,6 +5589,7 @@ async def llm_process_chunk(chunk: DocumentChunk) -> ChunkExtractionResult:
         schema=ChunkExtractionResult,
         schema_name="chunk_extraction_result",
         step="llm_chunk",
+        cache_scope="text_chunk",
     )
 
     normalized_entities = [normalize_entity(entity) for entity in result.entities]
@@ -5481,6 +5736,7 @@ async def execute_structured_extraction_call(
         schema=ChunkExtractionResult,
         schema_name="chunk_extraction_result",
         step=step,
+        cache_scope=f"{pipeline}_{strategy}",
     )
 
 
@@ -6062,6 +6318,19 @@ async def extract_payload_from_uploads(file_payloads: list[UploadedFilePayload])
                 filtered_segments,
                 document_class=plan.document_class,
             )
+            visual_pages_for_extraction = plan.visual_pages
+            if plan.pipeline == "hybrid" and should_deescalate_hybrid_to_text(
+                document_class=plan.document_class,
+                segments=llm_segments,
+                visual_pages=plan.visual_pages,
+            ):
+                visual_pages_for_extraction = []
+                log_event(
+                    logging.INFO,
+                    f"De-escalated hybrid extraction to text-only for class={plan.document_class}",
+                    step="strategy_fallback",
+                    status="fallback",
+                )
             if plan.decision_trace:
                 log_event(
                     logging.INFO,
@@ -6091,7 +6360,7 @@ async def extract_payload_from_uploads(file_payloads: list[UploadedFilePayload])
                     status="ok",
                 )
                 continue
-            if deterministic_result is not None and not llm_segments and not plan.visual_pages:
+            if deterministic_result is not None and not llm_segments and not visual_pages_for_extraction:
                 extracted_results.append(deterministic_result)
                 log_event(
                     logging.INFO,
@@ -6101,9 +6370,9 @@ async def extract_payload_from_uploads(file_payloads: list[UploadedFilePayload])
                 )
                 continue
 
-            if plan.pipeline in {"vision", "hybrid"}:
+            if visual_pages_for_extraction:
                 try:
-                    result = await process_single_document_call(llm_segments, plan.visual_pages)
+                    result = await process_single_document_call(llm_segments, visual_pages_for_extraction)
                 except HTTPException as exc:
                     if exc.status_code == 502 and exc.detail == "Invalid upstream response." and llm_segments:
                         log_event(
