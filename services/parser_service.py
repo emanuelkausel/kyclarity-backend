@@ -312,6 +312,11 @@ def _looks_like_company_name_candidate(text: str) -> bool:
     return bool(detect_legal_form(cleaned))
 
 
+COMPANY_NAME_SUFFIX_PATTERN = (
+    r"(?:GmbH\s*&\s*Co\s*KG|GmbH|GesmbH|AG|KG|OG|OHG|LLC|Ltd|Limited)"
+)
+
+
 def parse_register_subject_entity(segments: list[DocumentSegment]) -> Entity | None:
     # Formation deeds and notarised incorporation records often begin with a
     # long intro naming the notary, venue, and third-party host company before
@@ -339,7 +344,7 @@ def parse_register_subject_entity(segments: list[DocumentSegment]) -> Entity | N
                     )
                     candidate_scope = normalize_whitespace(candidate_scope)
                     for match in re.finditer(
-                        r"\b(?:[A-ZÄÖÜ][\w().,&/-]*\s+){0,5}(?:[A-ZÄÖÜ][\w().,&/-]*\s+)?(?:GmbH|GesmbH|AG|KG|OG|OHG|LLC|Ltd|Limited)\b",
+                        rf"\b(?:[A-ZÄÖÜ][\w().,&/-]*\s+){{0,5}}(?:[A-ZÄÖÜ][\w().,&/-]*\s+)?{COMPANY_NAME_SUFFIX_PATTERN}\b",
                         candidate_scope,
                         re.I,
                     ):
@@ -357,8 +362,31 @@ def parse_register_subject_entity(segments: list[DocumentSegment]) -> Entity | N
                         )
         compact_text = normalize_whitespace(segment.text)
         if compact_text:
+            inline_labeled_firma_match = re.search(
+                rf"\bfirma\s+\d+\s+(?P<name>(?:[A-ZÄÖÜ][\w().,&/-]*\s+){{0,6}}{COMPANY_NAME_SUFFIX_PATTERN})\b",
+                compact_text,
+                re.I,
+            )
+            if inline_labeled_firma_match:
+                company_name = strip_registry_enumerator(inline_labeled_firma_match.group("name"))
+                if _looks_like_company_name_candidate(company_name):
+                    return build_parser_entity(
+                        name=company_name,
+                        evidence_text=inline_labeled_firma_match.group(0),
+                        source_file=segment.source_file,
+                        page=segment.page,
+                        entity_type="company",
+                        registration_number=extract_registration_number(segment.text),
+                        jurisdiction=infer_jurisdiction(segment.text, company_name, inline_labeled_firma_match.group(0)),
+                    )
             inline_firma_match = re.search(
-                r"(?:\bfirma\b.*?(?:\||_|\[ref\]|\bsitz\b)\s*)(?P<name>[A-ZÄÖÜ][^|]{2,100}?(?:GmbH|GesmbH|AG|KG|OG|OHG|LLC|Ltd|Limited))\b",
+                # OCR-heavy register pages frequently flatten "FIRMA <name> KAPITAL"
+                # into one line without a clean line break or table marker. Accept
+                # the next structural heading after "FIRMA" as a stop marker so the
+                # subject company can still be recovered before ownership rows are
+                # attached to the wrong shareholder entity.
+                rf"(?:\bfirma\b\s*)(?P<name>[A-ZÄÖÜ][^|]{{2,120}}?{COMPANY_NAME_SUFFIX_PATTERN})"
+                r"(?=\s*(?:\||_|\[ref\]|\bsitz\b|\bkapital\b|\brechtsform\b|\bgeschaeftsanschrift\b|\bgeschäftsanschrift\b))",
                 compact_text,
                 re.I,
             )

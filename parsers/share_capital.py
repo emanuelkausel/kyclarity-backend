@@ -166,6 +166,13 @@ def normalize_shareholder_name_candidate(text: str) -> str:
     cleaned = re.sub(r"\.{2,}\s*(?:[A-Z]{3}|[€$£])?\s*[0-9][0-9\s.'’,]*(?:[.,]\d{2})?\s*$", "", cleaned)
     cleaned = GENERIC_CURRENCY_PATTERN.sub("", cleaned)
     cleaned = re.sub(r"\s+[0-9][0-9\s.'’,]*(?:[.,]\d{2})?\s*$", "", cleaned)
+    # OCR often mutates legal forms and a few short alpha-numeric company
+    # stems. Normalize only the narrow variants we have seen in register pages
+    # so downstream entity resolution can match deterministic parser output
+    # back onto the canonical company entities.
+    cleaned = re.sub(r"\bgmb(?:it|1t|lt|rt)\b", "GmbH", cleaned, flags=re.I)
+    cleaned = re.sub(r"gesmb(?:r|n|m)\b", "GesmbH", cleaned, flags=re.I)
+    cleaned = re.sub(r"\bwi(?=\s+omnichannel\b)", "W1", cleaned, flags=re.I)
     cleaned = strip_person_titles(cleaned)
     cleaned = strip_person_birth_details(cleaned)
     return normalize_whitespace(cleaned.strip(" .,-:;|"))

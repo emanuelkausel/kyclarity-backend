@@ -562,7 +562,7 @@ def build_deterministic_document_facts(plan) -> tuple[object | None, bool, list[
             )
 
     contributions = extract_shareholder_contributions(plan.segments)
-    if subject_entity is not None and contributions:
+    if subject_entity is not None and contributions and plan.document_class != "partnership_register":
         for contribution in contributions:
             owner_name = normalize_whitespace(contribution.get("name") or "")
             if not owner_name:

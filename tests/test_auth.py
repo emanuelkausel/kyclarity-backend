@@ -1342,6 +1342,24 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertTrue(any("matthäus" in item["name"].lower() for item in contributions))
         self.assertEqual(sorted(round(value, 4) for value in percentages.values()), [33.3333, 33.3333, 33.3333])
 
+    def test_extract_shareholder_contributions_normalizes_common_ocr_company_noise(self):
+        segments = [
+            main.DocumentSegment(
+                source_file="Firmenbuchauszug FMW.pdf",
+                page=1,
+                text=(
+                    "JUSTIZ FIRMENBUCH Find My Werkstatt GmbH KAPITAL 1 EUR 36.000 "
+                    "GESELLSCHAFTER/IN STAMMEINLAGE HIERAUF GELEISTET "
+                    "A WI Omnichannel Marketing Gmbit u Ben EOR 12.000 BUR 12.000 "
+                    "B pubbles FilmgesmbR Kesussssesnsesse EUR 12.000 BUR 12.000 "
+                    "Summen EUR 36.000 BUR 36.000 PERSONEN"
+                ),
+            )
+        ]
+        contributions = main.extract_shareholder_contributions(segments)
+        self.assertEqual(contributions[0]["name"], "W1 Omnichannel Marketing GmbH")
+        self.assertEqual(contributions[1]["name"].lower(), "pubbles filmgesmbh")
+
     def test_compute_share_percentages_prefers_plausible_document_percent(self):
         contributions = [
             {"name": "Alice Example", "amount": 21000.0, "ownership_percent": 60.0},
@@ -1574,6 +1592,46 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertTrue(
             any("Liability amounts were not converted into ownership percentages" in note for note in processed.ubo_analysis.unresolved_ambiguities)
         )
+
+    def test_build_deterministic_document_facts_skips_shareholder_edges_for_partnership_register(self):
+        segments = [
+            main.DocumentSegment(
+                source_file="kg.pdf",
+                page=1,
+                text=(
+                    "FIRMA\n"
+                    "1 Beispiel GmbH & Co KG\n"
+                    "RECHTSFORM\n"
+                    "1 Kommanditgesellschaft\n"
+                    "UNBESCHRÄNKT HAFTENDE/R GESELLSCHAFTER/IN\n"
+                    "A Verwaltungs GmbH\n"
+                    "1 vertritt seit 11.12.2019 selbständig\n"
+                    "KOMMANDITIST/IN HAFTSUMME\n"
+                    "B Anna Beispiel, geb. 01.01.1990\n"
+                    "1 ...................................................... EUR 80\n"
+                ),
+            )
+        ]
+        plan = main.FileIngestionPlan(
+            pipeline="text",
+            segments=segments,
+            visual_pages=[],
+            relevant_segments=segments,
+            strategy_hint=None,
+            document_class="partnership_register",
+            decision_trace=["partnership register markers detected"],
+        )
+
+        result, sufficient, _ = main.build_deterministic_document_facts(plan)
+        relationship_pairs = {
+            (relationship.from_entity_name, relationship.relationship_type, relationship.to_entity_name)
+            for relationship in result.relationships
+        }
+
+        self.assertTrue(sufficient)
+        self.assertIn(("Verwaltungs GmbH", "general_partner_of", "Beispiel GmbH & Co KG"), relationship_pairs)
+        self.assertIn(("Anna Beispiel, geb. 01.01.1990", "limited_partner_of", "Beispiel GmbH & Co KG"), relationship_pairs)
+        self.assertNotIn(("Anna Beispiel, geb. 01.01.1990", "shareholder_of", "Beispiel GmbH & Co KG"), relationship_pairs)
 
     def test_post_process_materializes_address_entities_for_registered_at_edges(self):
         segments = [
@@ -2143,6 +2201,21 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertEqual(entity.name, "TB Energie Beteiligungs GmbH")
         self.assertEqual(entity.registration_number, "FL-0002.744.826-7")
         self.assertEqual(entity.jurisdiction, "Liechtenstein")
+
+    def test_parse_register_subject_entity_supports_single_line_ocr_firma_capital_layout(self):
+        segments = [
+            main.DocumentSegment(
+                source_file="Firmenbuchauszug FMW.pdf",
+                page=1,
+                text=(
+                    "JUSTIZ FIRMENBUCH FIRMA Find My Werkstatt GmbH KAPITAL 1 EUR 36.000 "
+                    "STICHTAG für JAHRESABSCHLUSS 31. Dezember"
+                ),
+            )
+        ]
+        entity = main.parse_register_subject_entity(segments)
+        self.assertIsNotNone(entity)
+        self.assertEqual(entity.name, "Find My Werkstatt GmbH")
 
     def test_extract_share_capital_prefers_first_amount_after_capital_label_in_single_line_register(self):
         segments = [
