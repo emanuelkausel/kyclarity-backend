@@ -2110,6 +2110,59 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertIn(("Three Rocks GmbH", "general_partner_of"), relationship_types)
         self.assertIn(("Benedikt-Alexander Kragora", "limited_partner_of"), relationship_types)
 
+    def test_build_deterministic_document_facts_ignores_register_admin_lines_in_partnership_excerpt(self):
+        segments = [
+            main.DocumentSegment(
+                source_file="kg.pdf",
+                page=1,
+                text=(
+                    "FIRMA\n"
+                    "2 MS SPIRIT HANDELS GmbH & Co KG\n"
+                    "GESCHÄFTSANSCHRIFT\n"
+                    "1 Liechtensteinstraße 130/2\n"
+                    "1090 Wien\n"
+                    "GESCHÄFTSZWEIG\n"
+                    "1 Handelsgewerbe\n"
+                    "UNBESCHRÄNKT HAFTENDE/R GESELLSCHAFTER/IN\n"
+                    "A Three Rocks GmbH\n"
+                    "1 vertritt seit 11.12.2019 selbständig\n"
+                    "KOMMANDITIST/IN HAFTSUMME\n"
+                    "B Benedikt-Alexander Kragora, geb. 24.05.1985\n"
+                    "1 ...................................................... EUR 80\n"
+                    "C Michael Hunoldt, geb. 27.05.1984\n"
+                    "1 ...................................................... EUR 80\n"
+                    "D Stefan Hunoldt, geb. 02.02.1982\n"
+                    "1 ...................................................... EUR 80\n"
+                ),
+            )
+        ]
+        plan = main.FileIngestionPlan(
+            pipeline="text",
+            segments=segments,
+            visual_pages=[],
+            relevant_segments=segments,
+            document_class="partnership_register",
+            decision_trace=["partnership register markers detected"],
+        )
+
+        result, sufficient, notes = main.build_deterministic_document_facts(plan)
+
+        self.assertTrue(sufficient)
+        self.assertIsNotNone(result)
+        entity_names = {entity.name for entity in result.entities}
+        relationship_sources = {rel.from_entity_name for rel in result.relationships}
+        relationship_pairs = {(rel.from_entity_name, rel.relationship_type) for rel in result.relationships}
+
+        self.assertIn("MS SPIRIT HANDELS GmbH & Co KG", entity_names)
+        self.assertIn("Liechtensteinstraße 130/2, 1090 Wien", entity_names)
+        self.assertNotIn("2 MS SPIRIT HANDELS GmbH & Co KG", entity_names)
+        self.assertNotIn("1 Liechtensteinstraße 130/2, 1090 Wien, GESCHÄFTSZWEIG", entity_names)
+        self.assertNotIn("1 vertritt seit 11.12.2019 selbständig", relationship_sources)
+        self.assertNotIn("1 ......................................................", relationship_sources)
+        self.assertIn(("Three Rocks GmbH", "general_partner_of"), relationship_pairs)
+        self.assertIn(("Benedikt-Alexander Kragora, geb. 24.05.1985", "limited_partner_of"), relationship_pairs)
+        self.assertTrue(notes)
+
     def test_route_uploaded_file_limits_visual_pdf_pages_to_max(self):
         inspection = main.PdfInspectionResult(
             text_segments=[],

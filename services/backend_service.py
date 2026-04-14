@@ -455,6 +455,24 @@ def build_parser_relationship(
     )
 
 
+def strip_registry_enumerator(text: str, *, allow_alpha_marker: bool = False) -> str:
+    """Remove register list prefixes before interpreting a line as an entity value.
+
+    Austrian register excerpts often prefix facts with ordinal markers such as
+    `1`, `2`, or section labels like `A`, `B`, `C`. These prefixes are layout
+    artefacts, not part of the entity/address value, and must be removed before
+    deterministic entity parsing runs.
+    """
+
+    compact = normalize_whitespace(text)
+    if not compact:
+        return ""
+    compact = re.sub(r"^\d{1,2}[.)]?\s+", "", compact)
+    if allow_alpha_marker:
+        compact = re.sub(r"^[A-Z]\s+", "", compact)
+    return normalize_whitespace(compact)
+
+
 def parse_register_subject_entity(segments: list[DocumentSegment]) -> Entity | None:
     for segment in segments:
         lines = [normalize_whitespace(line) for line in segment.text.splitlines() if normalize_whitespace(line)]
@@ -463,18 +481,20 @@ def parse_register_subject_entity(segments: list[DocumentSegment]) -> Entity | N
                 for candidate in lines[index + 1 : index + 4]:
                     if not candidate or re.match(r"^(?:\d+\s+)?(rechtsform|sitz|gesch[aä]ftsanschrift|kapital|gesellschafter)", candidate, re.I):
                         break
-                    if detect_legal_form(candidate) or len(candidate.split()) >= 2:
+                    cleaned_candidate = strip_registry_enumerator(candidate)
+                    if detect_legal_form(cleaned_candidate) or len(cleaned_candidate.split()) >= 2:
                         return build_parser_entity(
-                            name=candidate,
+                            name=cleaned_candidate,
                             evidence_text=f"{line}\n{candidate}",
                             source_file=segment.source_file,
                             page=segment.page,
                             entity_type="company",
                         )
         for line in lines[:5]:
-            if detect_legal_form(line):
+            cleaned_line = strip_registry_enumerator(line)
+            if detect_legal_form(cleaned_line):
                 return build_parser_entity(
-                    name=line,
+                    name=cleaned_line,
                     evidence_text=line,
                     source_file=segment.source_file,
                     page=segment.page,
@@ -492,9 +512,15 @@ def parse_register_address(segments: list[DocumentSegment]) -> tuple[str | None,
                 address_lines: list[str] = []
                 for candidate in lines[index + 1 : index + 4]:
                     normalized_candidate = transliterate_text(candidate)
-                    if re.match(r"^(?:\d+\s+)?(gesellschafter|kapital|vertretungsbefugnis|geschaeftsfuehrer|rechtsform|sitz)\b", normalized_candidate, re.I):
+                    if re.match(
+                        r"^(?:\d+\s+)?(gesellschafter|kapital|vertretungsbefugnis|geschaeftsfuehrer|rechtsform|sitz|geschaeftszweig|geschaftszweig)\b",
+                        normalized_candidate,
+                        re.I,
+                    ):
                         break
-                    address_lines.append(candidate)
+                    cleaned_candidate = strip_registry_enumerator(candidate)
+                    if cleaned_candidate:
+                        address_lines.append(cleaned_candidate)
                 if address_lines:
                     address = normalize_whitespace(", ".join(address_lines))
                     return address, "\n".join([line, *address_lines]), segment.page
@@ -1753,8 +1779,19 @@ def _extract_registry_role_name(line: str) -> str | None:
         return None
     match = re.match(r"^(?:\d+\s+)?([A-Z])\s+(.+)$", compact)
     candidate = normalize_whitespace(match.group(2)) if match else compact
+    candidate = strip_registry_enumerator(candidate, allow_alpha_marker=False)
     candidate = re.sub(r"\b(?:EUR|USD|CHF|GBP)\s*[\d.,' ]+\b.*$", "", candidate, flags=re.I).strip(" ,;:-")
-    if not candidate or re.match(r"^(vertritt|eingetragen|antrag|seite)\b", candidate, re.I):
+    if not candidate:
+        return None
+    if re.match(r"^(vertritt|eingetragen|antrag|seite|geschaeftsfall|geschäftsfall)\b", candidate, re.I):
+        return None
+    if candidate.startswith(".") or re.fullmatch(r"[.\-_\s]+", candidate):
+        return None
+    if "..." in candidate or re.search(r"\.{3,}", compact):
+        return None
+    if re.fullmatch(r"\d+(?:[.,]\d+)?", candidate):
+        return None
+    if re.search(r"\b(?:eur|usd|chf|gbp)\b", compact, re.I) and not looks_like_shareholder_name_line(candidate):
         return None
     return candidate
 
