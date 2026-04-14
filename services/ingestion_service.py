@@ -67,6 +67,113 @@ def extract_text_with_pdfplumber(pdf_bytes: bytes) -> list[str]:
     return pages_text
 
 
+def extract_text_with_ocr(
+    pdf_bytes: bytes,
+    filename: str,
+    *,
+    pages: list[int],
+    dpi: int | None = None,
+    lang: str = "deu+eng",
+) -> list[DocumentSegment]:
+    """OCR only the low-text PDF pages that are most likely to hold scanned tables.
+
+    The older monolithic backend implicitly benefited from OCR-derived text on
+    difficult register excerpts. The split architecture drifted toward
+    vision-only handling for scanned PDFs, which weakened deterministic capital
+    parsing. This helper restores that safety net while keeping OCR narrow and
+    page-targeted instead of broad full-document processing.
+    """
+
+    dpi = dpi or PDF_RENDER_DPI
+    ocr_segments: list[DocumentSegment] = []
+    for page_number in pages:
+        try:
+            images = convert_from_bytes(pdf_bytes, dpi=dpi, first_page=page_number, last_page=page_number)
+        except Exception:
+            log_event(
+                logging.WARNING,
+                f"OCR page render failed for PDF page {page_number}",
+                step="extract_ocr",
+                status="fallback",
+                error_type="OCRRenderError",
+                exc_info=True,
+            )
+            continue
+        if not images:
+            continue
+        try:
+            text = pytesseract.image_to_string(images[0].convert("RGB"), lang=lang)
+        except Exception:
+            log_event(
+                logging.WARNING,
+                f"OCR text extraction failed for PDF page {page_number}",
+                step="extract_ocr",
+                status="fallback",
+                error_type="OCRExtractionError",
+                exc_info=True,
+            )
+            continue
+        normalized = normalize_whitespace(text)
+        if not normalized:
+            continue
+        ocr_segments.append(
+            DocumentSegment(
+                source_file=filename or None,
+                page=page_number,
+                text=normalized,
+            )
+        )
+    if ocr_segments:
+        log_event(
+            logging.INFO,
+            f"OCR recovered text for {len(ocr_segments)} PDF pages",
+            step="extract_ocr",
+            status="ok",
+        )
+    return ocr_segments
+
+
+def merge_pdf_text_segments(
+    machine_segments: list[DocumentSegment],
+    ocr_segments: list[DocumentSegment],
+) -> list[DocumentSegment]:
+    """Combine machine text and OCR text conservatively on a per-page basis.
+
+    OCR should enrich sparse scanned pages, not overwrite good machine text.
+    We therefore only append OCR text when it materially adds information for a
+    page or when no machine-readable text existed at all.
+    """
+
+    merged_by_page: dict[int | None, DocumentSegment] = {
+        segment.page: segment
+        for segment in machine_segments
+    }
+    for ocr_segment in ocr_segments:
+        current = merged_by_page.get(ocr_segment.page)
+        if current is None:
+            merged_by_page[ocr_segment.page] = ocr_segment
+            continue
+        current_text = normalize_whitespace(current.text)
+        ocr_text = normalize_whitespace(ocr_segment.text)
+        if not ocr_text:
+            continue
+        if not current_text:
+            merged_by_page[ocr_segment.page] = ocr_segment
+            continue
+        if ocr_text in current_text:
+            continue
+        if current_text in ocr_text or len(ocr_text) > len(current_text) * 1.25:
+            merged_by_page[ocr_segment.page] = DocumentSegment(
+                source_file=current.source_file,
+                page=current.page,
+                text=normalize_whitespace(f"{current_text}\n{ocr_text}"),
+            )
+    return sorted(
+        merged_by_page.values(),
+        key=lambda segment: (segment.page is None, segment.page or 0),
+    )
+
+
 def extract_text_from_generic_bytes(raw: bytes, filename: str, content_type: str) -> str:
     ext = os.path.splitext((filename or "").lower())[1]
     content_type = (content_type or "").lower()
@@ -447,7 +554,14 @@ def route_uploaded_file(raw: bytes, filename: str, content_type: str) -> FileIng
 
     if input_kind == "pdf":
         inspection = inspect_pdf_character(raw, filename)
-        relevant_segments = filter_relevant_segments(inspection.text_segments) if inspection.text_segments else []
+        ocr_candidate_pages = inspection.low_text_pages[:MAX_VISUAL_PAGES]
+        ocr_segments = (
+            extract_text_with_ocr(raw, filename, pages=ocr_candidate_pages)
+            if inspection.pipeline != "text" and ocr_candidate_pages
+            else []
+        )
+        combined_segments = merge_pdf_text_segments(inspection.text_segments, ocr_segments)
+        relevant_segments = filter_relevant_segments(combined_segments) if combined_segments else []
         pipeline_visual_limit = MAX_VISUAL_PAGES_VISION if inspection.pipeline == "vision" else MAX_VISUAL_PAGES_HYBRID
         ownership_pages = [
             segment.page
@@ -486,12 +600,12 @@ def route_uploaded_file(raw: bytes, filename: str, content_type: str) -> FileIng
         document_class, decision_trace = classify_document_structure(
             filename=filename,
             pipeline=inspection.pipeline,
-            segments=inspection.text_segments,
+            segments=combined_segments,
             visual_pages=visual_pages,
         )
         return FileIngestionPlan(
             pipeline=inspection.pipeline,
-            segments=inspection.text_segments,
+            segments=combined_segments,
             visual_pages=visual_pages,
             relevant_segments=relevant_segments,
             strategy_hint="single_call" if inspection.pipeline != "text" else None,
