@@ -1,0 +1,506 @@
+"""Central runtime configuration and shared lightweight models.
+
+This module is intentionally boring: it holds environment-driven settings,
+shared prompts, and small dataclasses that are used across services. Keeping
+these definitions in one place avoids hidden coupling and gives future
+maintainers one obvious file for operational defaults.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+from contextvars import ContextVar
+from dataclasses import dataclass, field
+from typing import Any
+
+from config.jurisdictions import (
+    CAPITAL_LABEL_PATTERNS as CONFIG_CAPITAL_LABEL_PATTERNS,
+    JURISDICTIONS_CONFIG,
+)
+
+RUNTIME_ENV = os.getenv("ENV", "").strip().lower()
+IS_PRODUCTION_DEFAULT = os.getenv("RENDER", "").strip().lower() == "true" or RUNTIME_ENV == "production"
+
+
+def env_flag(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+PARALLEL_LLM_CALLS = 6
+CHUNK_CHAR_LIMIT = 8000
+CHUNK_TARGET_CHARS = int(os.getenv("CHUNK_TARGET_CHARS", "3200"))
+CHUNK_MAX_CHARS = int(os.getenv("CHUNK_MAX_CHARS", "5000"))
+CHUNK_OVERLAP_CHARS = int(os.getenv("CHUNK_OVERLAP_CHARS", "150"))
+SINGLE_CALL_MAX_RELEVANT_CHARS = int(os.getenv("SINGLE_CALL_MAX_RELEVANT_CHARS", "10000"))
+SINGLE_CALL_MAX_PAGES = int(os.getenv("SINGLE_CALL_MAX_PAGES", "5"))
+SINGLE_CALL_MAX_SEGMENTS = int(os.getenv("SINGLE_CALL_MAX_SEGMENTS", "6"))
+OCR_NOISE_THRESHOLD = float(os.getenv("OCR_NOISE_THRESHOLD", "0.32"))
+COMPLEXITY_THRESHOLD = float(os.getenv("COMPLEXITY_THRESHOLD", "4.0"))
+PDF_MIN_TEXT_CHARS_TOTAL = int(os.getenv("PDF_MIN_TEXT_CHARS_TOTAL", "400"))
+PDF_SUBSTANTIAL_TEXT_PAGE_CHARS = int(os.getenv("PDF_SUBSTANTIAL_TEXT_PAGE_CHARS", "180"))
+PDF_LOW_TEXT_PAGE_CHARS = int(os.getenv("PDF_LOW_TEXT_PAGE_CHARS", "60"))
+PDF_RENDER_DPI = int(os.getenv("PDF_RENDER_DPI", "110"))
+MAX_VISUAL_PAGES = int(os.getenv("MAX_VISUAL_PAGES", "8"))
+MAX_VISUAL_PAGES_PER_CALL = int(os.getenv("MAX_VISUAL_PAGES_PER_CALL", "2"))
+MAX_VISUAL_PAGES_PER_CALL_VISION = int(os.getenv("MAX_VISUAL_PAGES_PER_CALL_VISION", "1"))
+MAX_VISUAL_PAGES_VISION = int(os.getenv("MAX_VISUAL_PAGES_VISION", str(MAX_VISUAL_PAGES)))
+MAX_VISUAL_PAGES_HYBRID = int(os.getenv("MAX_VISUAL_PAGES_HYBRID", str(MAX_VISUAL_PAGES_PER_CALL)))
+OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-5.2")
+OPENAI_SERVICE_TIER = os.getenv("OPENAI_SERVICE_TIER", "flex")
+OPENAI_TIMEOUT_SECONDS = float(os.getenv("OPENAI_TIMEOUT_SECONDS", "90"))
+OPENAI_MAX_RETRIES = int(os.getenv("OPENAI_MAX_RETRIES", "2"))
+OPENAI_RETRY_BACKOFF_SECONDS = float(os.getenv("OPENAI_RETRY_BACKOFF_SECONDS", "1.0"))
+OPENAI_RETRY_JITTER_SECONDS = float(os.getenv("OPENAI_RETRY_JITTER_SECONDS", "0.5"))
+OPENAI_PROMPT_CACHE_RETENTION = os.getenv("OPENAI_PROMPT_CACHE_RETENTION", "24h")
+# Prompt caching stays opt-in because KYC document prompts materially widen the
+# retention surface for sensitive records.
+OPENAI_ENABLE_PROMPT_CACHING = env_flag("OPENAI_ENABLE_PROMPT_CACHING", False)
+OPENAI_MAX_IMAGE_COUNT = int(os.getenv("OPENAI_MAX_IMAGE_COUNT", str(MAX_VISUAL_PAGES_PER_CALL)))
+OPENAI_MAX_BASE64_BYTES = int(os.getenv("OPENAI_MAX_BASE64_BYTES", str(6 * 1024 * 1024)))
+OPENAI_MAX_TOTAL_PAYLOAD_BYTES = int(os.getenv("OPENAI_MAX_TOTAL_PAYLOAD_BYTES", str(8 * 1024 * 1024)))
+MAX_UPLOAD_SIZE_BYTES = int(os.getenv("MAX_UPLOAD_SIZE_BYTES", str(10 * 1024 * 1024)))
+REQUEST_ID_HEADER = "X-Request-ID"
+UPSTREAM_FAILURE_THRESHOLD = int(os.getenv("UPSTREAM_FAILURE_THRESHOLD", "3"))
+UPSTREAM_CIRCUIT_OPEN_SECONDS = float(os.getenv("UPSTREAM_CIRCUIT_OPEN_SECONDS", "30"))
+JOB_PROCESSING_TIMEOUT_SECONDS = float(os.getenv("JOB_PROCESSING_TIMEOUT_SECONDS", "240"))
+PRIVACY_STRICT_MINIMIZATION = env_flag("PRIVACY_STRICT_MINIMIZATION", IS_PRODUCTION_DEFAULT)
+PRIVACY_ENABLE_PSEUDONYMIZATION = env_flag("PRIVACY_ENABLE_PSEUDONYMIZATION", False)
+OPENAI_INCLUDE_SOURCE_METADATA = env_flag("OPENAI_INCLUDE_SOURCE_METADATA", not PRIVACY_STRICT_MINIMIZATION)
+PUBLIC_ERROR_INCLUDE_DETAILS = env_flag("PUBLIC_ERROR_INCLUDE_DETAILS", not IS_PRODUCTION_DEFAULT)
+RESPONSE_INCLUDE_EVIDENCE_TEXT = env_flag("RESPONSE_INCLUDE_EVIDENCE_TEXT", not IS_PRODUCTION_DEFAULT)
+RESPONSE_INCLUDE_LEGACY_IDS = env_flag("RESPONSE_INCLUDE_LEGACY_IDS", not IS_PRODUCTION_DEFAULT)
+RESPONSE_INCLUDE_SOURCE_FILE = env_flag("RESPONSE_INCLUDE_SOURCE_FILE", not IS_PRODUCTION_DEFAULT)
+HEALTH_DETAILS_ENABLED = env_flag("HEALTH_DETAILS_ENABLED", False)
+DEBUG_ENDPOINTS_ENABLED = env_flag("DEBUG_ENDPOINTS_ENABLED", False)
+DEBUG_ENDPOINTS_TOKEN = os.getenv("KYCLARITY_DEBUG_TOKEN", "").strip()
+JOB_RETENTION_COMPLETED_SECONDS = float(os.getenv("JOB_RETENTION_COMPLETED_SECONDS", "900"))
+JOB_RETENTION_FAILED_SECONDS = float(os.getenv("JOB_RETENTION_FAILED_SECONDS", "300"))
+JOB_RETENTION_TIMED_OUT_SECONDS = float(os.getenv("JOB_RETENTION_TIMED_OUT_SECONDS", "300"))
+RETENTION_INCLUDE_EVIDENCE_TEXT = env_flag("RETENTION_INCLUDE_EVIDENCE_TEXT", False)
+RETENTION_INCLUDE_SOURCE_FILE = env_flag("RETENTION_INCLUDE_SOURCE_FILE", False)
+RETENTION_INCLUDE_LEGACY_IDS = env_flag("RETENTION_INCLUDE_LEGACY_IDS", False)
+STRICT_LLM_MAX_SEGMENTS = int(os.getenv("STRICT_LLM_MAX_SEGMENTS", "4"))
+STRICT_LLM_MAX_CHARS = int(os.getenv("STRICT_LLM_MAX_CHARS", "6000"))
+EXTRACTION_CACHE_TTL_SECONDS = float(os.getenv("EXTRACTION_CACHE_TTL_SECONDS", "300"))
+EXTRACTION_CACHE_MAX_ENTRIES = int(os.getenv("EXTRACTION_CACHE_MAX_ENTRIES", "256"))
+LOG_STACKTRACES = env_flag("LOG_STACKTRACES", not IS_PRODUCTION_DEFAULT)
+CORS_ALLOW_ALL = env_flag("CORS_ALLOW_ALL", not IS_PRODUCTION_DEFAULT)
+ALLOWED_CORS_ORIGINS = [origin.strip() for origin in os.getenv("ALLOWED_CORS_ORIGINS", "").split(",") if origin.strip()]
+
+ALLOWED_EXTENSIONS = {
+    ".pdf",
+    ".txt",
+    ".csv",
+    ".json",
+    ".md",
+    ".docx",
+    ".pptx",
+    ".jpg",
+    ".jpeg",
+    ".png",
+    ".webp",
+    ".tif",
+    ".tiff",
+    ".bmp",
+}
+ALLOWED_CONTENT_TYPES = {
+    "application/pdf",
+    "text/plain",
+    "text/csv",
+    "application/json",
+    "text/markdown",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    "image/jpeg",
+    "image/png",
+    "image/webp",
+    "image/tiff",
+    "image/bmp",
+}
+CONFIDENCE_ORDER = {"high": 3, "medium": 2, "low": 1}
+PERSON_SUFFIX_TOKENS = {"jr", "sr", "ii", "iii", "iv"}
+COMPANY_SUFFIX_PATTERN = re.compile(
+    r"\b("
+    + "|".join(
+        re.escape(form).replace(r"\ ", r"\s+")
+        for form in sorted(
+            {
+                *[form for profile in JURISDICTIONS_CONFIG.values() for form in profile.legal_forms],
+                "mbh",
+                "ltd",
+                "limited",
+                "llc",
+                "inc",
+                "incorporated",
+                "corp",
+                "corporation",
+                "plc",
+                "oy",
+                "ab",
+                "kgaa",
+                "bv",
+                "nv",
+            },
+            key=len,
+            reverse=True,
+        )
+    )
+    + r")\b",
+    re.I,
+)
+CAPITAL_LABEL_PATTERNS = CONFIG_CAPITAL_LABEL_PATTERNS
+CONTRIBUTION_HEADER_PATTERNS = (
+    r"gesellschafter/?in.*stammeinlage",
+    r"shareholders?.*(capital|contribution|holding|ownership)",
+    r"shareholder register",
+    r"capital subscribed",
+    r"capital paid",
+    r"capital contribution",
+    r"apports?",
+    r"associ[ée]s?.*apports?",
+    r"soci[ée]taires?.*apports?",
+    r"quote",
+)
+TOTAL_LINE_PATTERNS = (
+    r"^summen?:",
+    r"^sum(?:me)?:",
+    r"^gesamt(?:summe)?:",
+    r"^total(?:e)?:",
+    r"^totale:",
+)
+CURRENCY_SYMBOL_TO_CODE = {
+    "€": "EUR",
+    "$": "USD",
+    "£": "GBP",
+    "CHF": "CHF",
+    "PLN": "PLN",
+    "CZK": "CZK",
+    "HUF": "HUF",
+}
+GENERIC_CURRENCY_PATTERN = re.compile(
+    r"\b(EUR|USD|CHF|GBP|PLN|CZK|HUF|AUD|CAD|JPY|SEK|NOK|DKK|RON|BGN|RSD|TRY|CNY|HKD|SGD)\b|[€$£]"
+)
+
+request_id_ctx: ContextVar[str] = ContextVar("request_id", default="-")
+request_method_ctx: ContextVar[str] = ContextVar("request_method", default="-")
+request_path_ctx: ContextVar[str] = ContextVar("request_path", default="-")
+
+SENSITIVE_LOG_FIELD_NAMES = {
+    "evidence_text",
+    "content",
+    "input",
+    "instructions",
+    "address",
+    "canonical_name",
+    "name",
+    "birth_date",
+    "date_of_birth",
+    "dob",
+    "ownership_percent",
+    "prompt",
+    "output_text",
+    "data_url",
+}
+
+BASE_EXTRACTION_PROMPT = """
+You are a KYC/UBO extraction engine.
+
+Task:
+Extract ONLY explicitly supported entities and objective ownership/control/role relationships from the provided document chunk.
+
+Priority:
+Ownership structure extraction is critical.
+You must pay special attention to:
+- shareholders
+- shareholding percentages
+- ownership chains
+- parent/subsidiary relationships
+- corporate structure diagrams
+- foundation and trust control roles
+- beneficial ownership statements
+- directors / trustees / beneficiaries only where explicitly stated
+- multilingual corporate register documents across Austria, Germany, Switzerland, Luxembourg, Liechtenstein, and similar jurisdictions
+
+Hard rules:
+- Do not invent facts.
+- Do not perform legal UBO classification.
+- Do not infer ownership percentages unless explicitly stated.
+- Only use ownership_percent for relationship_type="owns".
+- If an ownership or shareholder relationship is explicit but no percentage is stated, keep the relationship and set ownership_percent to null.
+- Percentages may appear in prose, tables, bullet lists, OCR-imperfect text, or inline company registers.
+- Associate each percentage with the correct from_entity_name and to_entity_name whenever explicitly supported.
+- If multiple ownership rows or multiple shareholders are listed, extract each relationship separately.
+- Extract role relationships even when no percentage is present.
+- Preserve original names exactly as written, and also create a normalized canonical_name.
+- Every extracted item must include evidence_text copied from the chunk.
+- If page number or source file is unavailable, return null for those fields.
+- Return JSON only.
+- Do not include any explanatory text outside the JSON.
+
+Allowed entity types:
+- person
+- company
+- trust
+- foundation
+- government_body
+- address
+- document
+
+Allowed relationship types:
+- owns
+- shareholder_of
+- managing_director_of
+- limited_partner_of
+- general_partner_of
+- foundation_board_member_of
+- founder_of_foundation
+- beneficiary_of_foundation
+- supervisory_board_member_of
+- controls
+- other_role
+- registered_at
+- mentioned_in
+- merged_with
+- absorbed_entity_of
+
+Ownership extraction guidance:
+- If text says "X owns 25% of Y", extract a relationship from X to Y with relationship_type="owns" and ownership_percent=25.
+- If text says "Shareholder: X - 25%" and the company is clear from context, extract relationship_type="owns" with ownership_percent=25.
+- If text says "Y is 100% owned by X", extract from X to Y with relationship_type="owns" and ownership_percent=100.
+- If text says "X holds 12.5 percent", normalize ownership_percent to 12.5.
+- If text uses comma decimals such as "12,5%", normalize ownership_percent to 12.5.
+- If a relationship is present in a table or list, still extract it.
+- When possible, evidence_text for a relationship should include both the owner name, owned entity, and the percentage.
+- If the source shows a role without an explicit percentage, use the matching role relationship type and keep ownership_percent null.
+- For diagrams: company boxes are legal entities, person boxes are natural persons, arrows/lines imply relationships, and labels such as GF, Kommanditist, Stiftungsvorstand, Begünstigter, Stifter, Aufsichtsrat must be mapped to the closest supported relationship type.
+- Recognize international legal forms such as GmbH, AG, KG, OG, OHG, e.K., Verein, Privatstiftung, Stiftung, S.à r.l., S.A., S.C.A., SPF, Fondation, Anstalt.
+- Recognize registration numbers such as FN, HRB, HRA, CHE, RCS, and FL references when visible.
+- Support multilingual role labels such as Geschäftsführer, Vorstand, Aufsichtsrat, director, board member, trustee, beneficiary, administrateur, bénéficiaire.
+- If a diagram relationship is unclear, keep the ambiguity in ambiguities instead of guessing.
+
+For entities, return objects with:
+- entity_id: string
+- entity_type: one of the allowed entity types
+- name: string
+- canonical_name: string
+- jurisdiction: string or null
+- registration_number: string or null
+- address: string or null
+- source_file: string or null
+- page: integer or null
+- evidence_text: string
+- confidence: one of high, medium, low
+
+For relationships, return objects with:
+- relationship_id: string
+- from_entity_name: string
+- to_entity_name: string
+- relationship_type: one of the allowed relationship types
+- ownership_percent: number or null
+- ownership_basis: one of direct, indirect, unknown
+- source_file: string or null
+- page: integer or null
+- evidence_text: string
+- confidence: one of high, medium, low
+
+Return exactly this JSON shape:
+{
+  "entities": [],
+  "relationships": [],
+  "ambiguities": []
+}
+""".strip()
+
+TEXT_EXTRACTION_PROMPT = (
+    BASE_EXTRACTION_PROMPT
+    + "\n\n"
+    + """
+Input modality guidance:
+- The input is text-first.
+- Rely on the provided text content and preserve evidence_text as directly quoted document text where possible.
+- Do not assume missing visual structure beyond what is explicitly reflected in the text.
+""".strip()
+)
+
+VISION_EXTRACTION_PROMPT = (
+    BASE_EXTRACTION_PROMPT
+    + "\n\n"
+    + """
+Input modality guidance:
+- The input is image-first.
+- Read the visible document pages directly instead of assuming OCR has already extracted the content.
+- Use visible layout cues such as rows, columns, boxes, headers, tables, charts, registry fields, and organigram structures.
+- Only extract facts that are visibly supported in the page images.
+- If text is blurry or unreadable, stay conservative.
+- evidence_text may be a short visible text excerpt or concise visual evidence grounded in the image.
+""".strip()
+)
+
+HYBRID_EXTRACTION_PROMPT = (
+    BASE_EXTRACTION_PROMPT
+    + "\n\n"
+    + """
+Input modality guidance:
+- The input combines document text and page images.
+- Use both sources together and prefer the combination that yields the clearest evidence.
+- Use the text for exact wording where available, and use the images for tables, charts, layout, and text that may be incomplete in extraction.
+- Do not duplicate facts just because they appear in both text and image input.
+- evidence_text should prefer the clearest grounded excerpt available from the combined input.
+""".strip()
+)
+
+UBO_PROMPT = """
+You are a KYC/UBO resolution engine.
+
+You will receive structured JSON with:
+- entities
+- relationships
+- ambiguities
+
+Task:
+1. deduplicate entities
+2. reconcile conflicting names into canonical entities
+3. compute direct and indirect ownership/control chains
+4. identify ultimate beneficial owners (UBOs)
+5. flag unresolved ambiguities
+6. produce a final graph
+
+Hard rules:
+- Do not invent missing links.
+- Only compute indirect ownership when the intermediate links are explicitly present.
+- If multiple interpretations are possible, keep all plausible interpretations in notes and mark them unresolved.
+- A UBO must be a natural person unless the data is insufficient.
+- Prefer explicit evidence over heuristic matching.
+- Return JSON only.
+- Do not include explanatory text outside the JSON.
+
+Return exactly this JSON shape:
+{
+  "entities": [],
+  "relationships": [],
+  "ubo_analysis": {
+    "ubo_list": [
+      {
+        "person_name": "string",
+        "canonical_name": "string",
+        "total_effective_ownership_percent": "number|null",
+        "control_basis": ["ownership", "voting_rights", "management_control", "other"],
+        "chains": ["string"],
+        "confidence": "high|medium|low"
+      }
+    ],
+    "chains": [
+      {
+        "ubo_name": "string",
+        "path": ["string"],
+        "effective_ownership_percent": "number|null",
+        "basis": "direct|indirect|control_only"
+      }
+    ],
+    "notes": [],
+    "unresolved_ambiguities": []
+  }
+}
+""".strip()
+
+
+@dataclass
+class DocumentSegment:
+    """A provenance-aware text fragment derived from one uploaded document."""
+
+    source_file: str | None
+    page: int | None
+    text: str
+
+
+@dataclass
+class DocumentChunk:
+    """A chunk prepared for one text-only LLM extraction call."""
+
+    source_file: str | None
+    page: int | None
+    text: str
+
+
+@dataclass
+class VisualDocumentPage:
+    """A rendered or uploaded image page prepared for multimodal extraction."""
+
+    source_file: str | None
+    page: int | None
+    mime_type: str
+    data_url: str
+
+
+@dataclass
+class FileIngestionPlan:
+    """Normalized ingestion result for one uploaded file."""
+
+    pipeline: str
+    segments: list[DocumentSegment]
+    visual_pages: list[VisualDocumentPage]
+    relevant_segments: list[DocumentSegment]
+    strategy_hint: str | None = None
+    document_class: str = "generic_unstructured_document"
+    decision_trace: list[str] = field(default_factory=list)
+
+
+@dataclass
+class UploadedFilePayload:
+    """Materialized upload data that can outlive the request/stream lifecycle."""
+
+    filename: str
+    content_type: str
+    raw: bytes
+
+
+@dataclass
+class ExtractionJob:
+    """In-memory async extraction job used to avoid long-lived sync requests."""
+
+    job_id: str
+    request_id: str
+    status: str
+    created_at: str
+    updated_at: str
+    files: list[str]
+    started_at: str | None = None
+    completed_at: str | None = None
+    failed_at: str | None = None
+    retry_count: int = 0
+    result: dict[str, Any] | None = None
+    last_error: dict[str, Any] | None = None
+
+
+@dataclass
+class PdfInspectionResult:
+    """Heuristic PDF characterization used to choose text, vision, or hybrid flow."""
+
+    text_segments: list[DocumentSegment]
+    total_text_chars: int
+    page_count: int
+    low_text_pages: list[int]
+    substantial_text_pages: list[int]
+    pipeline: str
+
+
+@dataclass
+class ParsedMoneyAmount:
+    amount: float
+    currency: str | None
+    raw_text: str
+
+
+@dataclass
+class ProcessingStrategyMetrics:
+    """Deterministic signals used to choose single-call versus chunked extraction."""
+
+    relevant_char_count: int
+    page_count: int
+    segment_count: int
+    ocr_noise_score: float
+    complexity_score: float
