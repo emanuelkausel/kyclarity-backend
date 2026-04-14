@@ -191,6 +191,114 @@ def extract_registration_number(text: str) -> str | None:
     return registration_number
 
 
+def _parse_identity_date(value: str) -> str | None:
+    if not re.fullmatch(r"\d{6,8}", value or ""):
+        return None
+    if len(value) == 8:
+        return f"{value[0:4]}-{value[4:6]}-{value[6:8]}"
+    year = int(value[0:2])
+    century = 1900 if year >= 40 else 2000
+    return f"{century + year:04d}-{value[2:4]}-{value[4:6]}"
+
+
+def _clean_identity_name_component(value: str | None) -> str:
+    cleaned = normalize_whitespace(re.sub(r"[^A-ZÄÖÜ< -]", "", (value or "").upper()).replace("<", " "))
+    tokens = [token for token in cleaned.split() if token]
+    long_tokens = [token for token in tokens if len(token) > 1]
+    return normalize_whitespace(" ".join(long_tokens or tokens))
+
+
+def parse_identity_document_entities(segments: list[DocumentSegment]) -> list[Entity]:
+    """Recover basic passport/ID facts deterministically from OCR and MRZ text.
+
+    Identity documents are privacy-sensitive and do not belong in the UBO
+    graph. We therefore keep the parser narrow: extract only the document shell
+    plus the primary holder, and avoid broad fallback heuristics.
+    """
+
+    full_text = normalize_whitespace("\n".join(segment.text for segment in segments if segment.text))
+    if not full_text:
+        return []
+
+    mrz_name_match = re.search(r"P<(?P<nationality>[A-Z]{3})(?P<surname>[A-Z<]+?)<<(?P<given>[A-Z<]+)", full_text)
+    surname = given_names = None
+    nationality_code = None
+    if mrz_name_match:
+        nationality_code = mrz_name_match.group("nationality")
+        surname = _clean_identity_name_component(mrz_name_match.group("surname"))
+        given_names = _clean_identity_name_component(mrz_name_match.group("given"))
+
+    person_name_match = re.search(r"\b([A-ZÄÖÜ][A-ZÄÖÜ' -]{2,})\b", full_text)
+    person_name = normalize_whitespace(" ".join(part for part in [given_names, surname] if part))
+    if not person_name and person_name_match:
+        person_name = normalize_whitespace(person_name_match.group(1))
+    if not person_name:
+        return []
+
+    explicit_number_match = re.search(r"\bpass[-\s]?nr/?passport no\.?\s*([A-Z]\s*\d{6,8})\b", full_text, re.I)
+    document_number = None
+    if explicit_number_match:
+        document_number = normalize_whitespace(explicit_number_match.group(1)).replace(" ", "")
+    else:
+        mrz_number_match = re.search(r"\b([A-Z]\d{7,8})<.[A-Z]{3}\d{6}", full_text)
+        if mrz_number_match:
+            document_number = mrz_number_match.group(1)
+
+    mrz_birth_match = re.search(
+        r"\b[A-Z]\d{7,8}<\d?[A-Z]{3}(?P<birth>\d{6})\d[MFX<](?P<expiry>\d{6})",
+        full_text,
+    )
+    birth_date = _parse_identity_date(mrz_birth_match.group("birth")) if mrz_birth_match else None
+    expiry_date = _parse_identity_date(mrz_birth_match.group("expiry")) if mrz_birth_match else None
+    if birth_date:
+        display_person_name = f"{person_name}, geb. {birth_date[8:10]}.{birth_date[5:7]}.{birth_date[0:4]}"
+    else:
+        display_person_name = person_name
+
+    authority_match = re.search(r"\b(MAGISTRAT [A-Z0-9/ -]+WIEN)\b", full_text, re.I)
+    authority = normalize_whitespace(authority_match.group(1)) if authority_match else None
+    jurisdiction = "AUT" if nationality_code == "AUT" or re.search(r"\bösterreich|osterreich|aut\b", full_text, re.I) else None
+
+    primary_segment = next((segment for segment in segments if segment.text), None)
+    source_file = primary_segment.source_file if primary_segment else None
+    page = primary_segment.page if primary_segment else None
+    evidence_text = full_text[:1200]
+
+    entities = [
+        build_parser_entity(
+            name=display_person_name,
+            evidence_text=evidence_text,
+            source_file=source_file,
+            page=page,
+            entity_type="person",
+            jurisdiction=jurisdiction,
+        )
+    ]
+    document_label = f"{'Austrian ' if jurisdiction == 'AUT' else ''}Passport {document_number}".strip() if document_number else "Passport"
+    document_payload = build_parser_entity(
+        name=document_label,
+        evidence_text=evidence_text,
+        source_file=source_file,
+        page=page,
+        entity_type="document",
+        registration_number=document_number,
+        jurisdiction=jurisdiction,
+    ).model_copy(deep=True)
+    if authority:
+        document_payload = document_payload.model_copy(
+            update={"address": authority}
+        )
+    entities.append(document_payload)
+    if expiry_date:
+        # Keep expiry visible in the document display name without changing the
+        # public schema. This makes passport extracts materially more useful
+        # than a bare document number in the current frontend.
+        entities[-1] = entities[-1].model_copy(
+            update={"name": f"{document_label}, exp. {expiry_date[8:10]}.{expiry_date[5:7]}.{expiry_date[0:4]}"}
+        )
+    return entities
+
+
 def detect_entity_jurisdiction(entity: Entity) -> str | None:
     return entity.jurisdiction or infer_jurisdiction(entity.registration_number, entity.name, entity.evidence_text)
 

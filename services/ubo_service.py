@@ -62,6 +62,22 @@ def build_ubo_analysis(
 ) -> Any:
     """Derive UBOs deterministically from the normalized relationship graph."""
 
+    if not any(entity.entity_type in {"company", "foundation", "trust"} for entity in entities):
+        return UBOAnalysis.model_validate(
+            {
+                "target_entity": None,
+                "methodology_version": "python-ubo-engine-v2",
+                "ubo_list": [],
+                "ownership_ubos": [],
+                "foundation_ubos": [],
+                "control_ubos": [],
+                "fallback_ubos": [],
+                "chains": [],
+                "notes": [],
+                "unresolved_ambiguities": [],
+            }
+        )
+
     entity_by_name = {entity.name: entity for entity in entities}
     alias_index = build_entity_alias_index(entities)
     incoming_ownership: dict[str, list[Relationship]] = defaultdict(list)

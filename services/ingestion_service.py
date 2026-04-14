@@ -516,6 +516,13 @@ def classify_document_structure(
         reasons.append("no reliable text extracted; multimodal interpretation remains necessary")
         return "generic_unstructured_document", reasons
 
+    if re.search(
+        r"\b(pass[-\s]?nr|passport\s+no|reisepass|passport|identity card|personalausweis|personal[a-z]*ausweis)\b",
+        normalized,
+    ) or re.search(r"\b[pif]<[a-z]{3}[a-z<]{10,}", normalized):
+        reasons.append("identity document markers or MRZ detected")
+        return "identity_document", reasons
+
     if re.search(r"\b(organigramm|organigram|structure chart|ownership chart|legend|diagramm|ubo)\b", normalized):
         reasons.append("organigram or legend terminology detected")
         return "organigram_or_structure_chart", reasons

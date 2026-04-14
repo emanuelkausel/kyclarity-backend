@@ -48,6 +48,7 @@ from services.parser_service import (
     has_register_ownership_markers,
     infer_entity_type_from_name,
     normalize_ownership_percent,
+    parse_identity_document_entities,
     parse_management_names,
     parse_register_address,
     parse_register_subject_entity,
@@ -498,9 +499,27 @@ def build_deterministic_document_facts(plan) -> tuple[object | None, bool, list[
         "shareholder_list",
         "share_capital_table",
         "partnership_register",
+        "identity_document",
     }
     if plan.document_class not in parser_first_classes:
         return None, False, []
+
+    if plan.document_class == "identity_document":
+        identity_entities = parse_identity_document_entities(plan.segments)
+        if not identity_entities:
+            return None, False, ["parser_identity: no deterministic holder/document facts recovered"]
+        deduped_entities = merge_entities(deduplicate_entities(identity_entities))
+        return (
+            ChunkExtractionResult.model_validate(
+                {
+                    "entities": [entity.model_dump(mode="json") for entity in deduped_entities],
+                    "relationships": [],
+                    "ambiguities": [],
+                }
+            ),
+            True,
+            [],
+        )
 
     entities: list = []
     relationships: list = []

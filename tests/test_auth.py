@@ -1998,6 +1998,16 @@ class ExtractHardeningTests(unittest.TestCase):
         analysis = main.build_ubo_analysis(entities, relationships, None, None, [])
         self.assertEqual({item.person_name for item in analysis.foundation_ubos}, {"Robert Briem", "Nazli Farrokhnia"})
 
+    def test_build_ubo_analysis_skips_capital_notes_for_identity_only_documents(self):
+        entities = [
+            sample_entity(entity_id="p1", entity_type="person", name="EMANUEL KAUSEL", canonical_name="emanuel kausel"),
+            sample_entity(entity_id="d1", entity_type="document", name="Passport U6825315", canonical_name="passport u6825315"),
+        ]
+        analysis = main.build_ubo_analysis(entities, [], None, None, [])
+        self.assertEqual(analysis.notes, [])
+        self.assertEqual(analysis.ubo_list, [])
+        self.assertIsNone(analysis.target_entity)
+
     def test_extract_endpoint_uses_python_ubo_engine_without_final_llm_call(self):
         response = self.upload(headers={"X-API-Key": "test-secret"})
 
@@ -2315,6 +2325,57 @@ class ExtractHardeningTests(unittest.TestCase):
         )
         self.assertEqual(document_class, "corporate_register_excerpt")
         self.assertIn("commercial register headings detected", reasons)
+
+    def test_classify_document_structure_identifies_identity_document_from_passport_markers(self):
+        segments = [
+            main.DocumentSegment(
+                source_file="Pass komplett.pdf",
+                page=1,
+                text=(
+                    "Pass-Nr/Passport No. U 6825315\n"
+                    "EMANUEL KAUSEL\n"
+                    "P<AUTKAUSEL<<EMANUEL<<<<<<<<<<<<<<<<\n"
+                    "V6825315<0AUT9703234M3206308<<<<<<<<<<<<"
+                ),
+            )
+        ]
+        document_class, reasons = main.classify_document_structure(
+            filename="Pass komplett.pdf",
+            pipeline="vision",
+            segments=segments,
+            visual_pages=[],
+        )
+        self.assertEqual(document_class, "identity_document")
+        self.assertTrue(reasons)
+
+    def test_build_deterministic_document_facts_extracts_passport_holder_and_document(self):
+        segments = [
+            main.DocumentSegment(
+                source_file="Pass komplett.pdf",
+                page=1,
+                text=(
+                    "Pass-Nr/Passport No. U 6825315 EMANUEL KAUSEL OSTERREICH "
+                    "P<AUTKAUSEL<<EMANUEL<<<<<<<<<<<<<<<< "
+                    "V6825315<0AUT9703234M3206308<<<<<<<<<<<< "
+                    "MAGISTRAT MBA 18/19 WIEN"
+                ),
+            )
+        ]
+        plan = main.FileIngestionPlan(
+            pipeline="vision",
+            segments=segments,
+            visual_pages=[],
+            relevant_segments=segments,
+            document_class="identity_document",
+            decision_trace=["identity document markers or MRZ detected"],
+        )
+        result, sufficient, notes = main.build_deterministic_document_facts(plan)
+        self.assertTrue(sufficient)
+        self.assertEqual(notes, [])
+        entity_names = {entity.name for entity in result.entities}
+        self.assertIn("EMANUEL KAUSEL", entity_names)
+        self.assertTrue(any("Passport U6825315" in name for name in entity_names))
+        self.assertEqual(result.relationships, [])
 
     def test_prepare_segments_for_llm_minimizes_structured_document_under_privacy_mode(self):
         original_value = main.PRIVACY_STRICT_MINIMIZATION
