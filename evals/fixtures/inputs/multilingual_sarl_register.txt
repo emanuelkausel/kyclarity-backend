@@ -1,0 +1,14 @@
+FIRMA
+Example Export SARL
+RECHTSFORM
+Societe a responsabilite limitee
+GESCHAEFTSANSCHRIFT
+4 Rue Exemple, L-1449 Example City
+GESCHAEFTSFUEHRER/IN
+Claire Example, geb. 04.04.1991
+
+GESELLSCHAFTER/IN STAMMEINLAGE HIERAUF GELEISTET
+A Claire Example, geb. 04.04.1991 EUR 15 000,00
+B Nord Holding SARL EUR 5 000,00
+Capital social: EUR 20 000,00
+

@@ -1,0 +1,14 @@
+FIRMA
+Sample Holdings GmbH
+RECHTSFORM
+Gesellschaft mit beschraenkter Haftung
+GESCHAEFTSANSCHRIFT
+Sample Street 1, 1010 Example City
+GESCHAEFTSFUEHRER/IN
+Sam Taylor, geb. 01.01.1990
+
+GESELLSCHAFTER/IN STAMMEINLAGE HIERAUF GELEISTET
+A Alpha Ventures GmbH EUR 20.000,00
+B Sam Taylor, geb. 01.01.1990 EUR 10.000,00
+STAMMKAPITAL EUR 30.000,00
+
