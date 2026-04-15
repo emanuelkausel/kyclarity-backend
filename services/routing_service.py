@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import re
+import sys
 
 from config.runtime import (
     CHUNK_CHAR_LIMIT,
@@ -55,6 +56,167 @@ from services.parser_service import (
 )
 from services.relationship_service import extract_partnership_role_relationships
 from schemas import ChunkExtractionResult, Entity
+
+
+OWNERSHIP_DOCUMENT_CLASSES = {
+    "corporate_register_excerpt",
+    "shareholder_list",
+    "share_capital_table",
+    "partnership_register",
+    "foundation_or_trust_document",
+}
+SUBJECT_ADDRESS_DOCUMENT_CLASSES = {
+    "corporate_register_excerpt",
+    "shareholder_list",
+    "share_capital_table",
+    "partnership_register",
+    "foundation_or_trust_document",
+    "organigram_or_structure_chart",
+}
+IDENTITY_MARKER_PATTERN = re.compile(
+    r"\b(pass[-\s]?nr|passport\s+no|passport|identity card|personalausweis|mrz|p<[a-z]{3})\b",
+    re.I,
+)
+RESIDENCY_MARKER_PATTERN = re.compile(
+    r"\b(meldebestaetigung|meldebestatigung|wohnadresse|residence permit|residency|residence registration|address registration)\b",
+    re.I,
+)
+SUBJECT_MARKER_PATTERN = re.compile(
+    r"\b(firma|name der gesellschaft|firma der gesellschaft lautet|rechtsform|commercial register|register excerpt)\b",
+    re.I,
+)
+ADDRESS_MARKER_PATTERN = re.compile(
+    r"\b(geschaeftsanschrift|geschäftsanschrift|anschrift|adresse|address|sitz)\b",
+    re.I,
+)
+MANAGEMENT_MARKER_PATTERN = re.compile(
+    r"\b(geschaeftsfuehrer|geschäftsführer|managing director|director|administrateur)\b",
+    re.I,
+)
+FOUNDATION_MARKER_PATTERN = re.compile(
+    r"\b(foundation|trust|trustee|settlor|beneficiary|stiftung|privatstiftung)\b",
+    re.I,
+)
+SECTION_LABEL_PATTERN = re.compile(
+    r"\b("
+    r"firma|rechtsform|geschaeftsanschrift|geschäftsanschrift|geschaeftsfuehrer/?in|geschäftsführer/?in|"
+    r"gesellschafter/?in|stammkapital|kapital|capital social|share capital|"
+    r"unbeschraenkt haftende/r gesellschafter/in|unbeschränkt haftende/r gesellschafter/in|"
+    r"kommanditist/in|residence permit|passport no|pass-nr"
+    r")\b",
+    re.I,
+)
+
+
+def llm_task_for_document_class(document_class: str) -> str:
+    if document_class == "identity_document":
+        return "identity"
+    if document_class in OWNERSHIP_DOCUMENT_CLASSES:
+        return "ownership"
+    if document_class in SUBJECT_ADDRESS_DOCUMENT_CLASSES:
+        return "subject_address"
+    return "generic"
+
+
+def _privacy_strict_minimization_enabled() -> bool:
+    main_module = sys.modules.get("main")
+    return getattr(main_module, "PRIVACY_STRICT_MINIMIZATION", PRIVACY_STRICT_MINIMIZATION)
+
+
+def _include_source_metadata() -> bool:
+    main_module = sys.modules.get("main")
+    return getattr(main_module, "OPENAI_INCLUDE_SOURCE_METADATA", OPENAI_INCLUDE_SOURCE_METADATA)
+
+
+def classify_line_signals(text: str) -> set[str]:
+    signals: set[str] = set()
+    compact = normalize_whitespace(text)
+    lowered = compact.lower()
+    if not compact:
+        return signals
+    if IDENTITY_MARKER_PATTERN.search(compact):
+        signals.add("identity")
+    if RESIDENCY_MARKER_PATTERN.search(compact):
+        signals.add("residency")
+    if SUBJECT_MARKER_PATTERN.search(compact):
+        signals.add("subject")
+    if ADDRESS_MARKER_PATTERN.search(compact):
+        signals.add("address")
+    if MANAGEMENT_MARKER_PATTERN.search(compact):
+        signals.add("management")
+    if FOUNDATION_MARKER_PATTERN.search(compact):
+        signals.add("foundation")
+    if has_register_ownership_markers(compact) or extract_ownership_row_hints(compact):
+        signals.add("ownership")
+    if re.search(r"\b\d{1,3}(?:[.,]\d+)?\s*%", compact) or re.search(r"\b(?:eur|usd|chf|gbp|€)\b", lowered):
+        signals.add("ownership")
+    if "kommanditist" in lowered or "komplement" in lowered or "haftende" in lowered:
+        signals.add("ownership")
+    return signals
+
+
+def line_allowed_for_task(signals: set[str], task: str) -> bool:
+    if task == "identity":
+        return "identity" in signals
+    if "identity" in signals and task != "identity":
+        return False
+    if "residency" in signals and task in {"ownership", "subject_address"} and not (signals & {"subject", "address"}):
+        return False
+    if task == "ownership":
+        return bool(signals & {"ownership", "subject", "address", "management", "foundation"})
+    if task == "subject_address":
+        return bool(signals & {"subject", "address", "management", "foundation"})
+    if task == "generic":
+        return "identity" not in signals and "residency" not in signals
+    return False
+
+
+def build_relevant_line_snippets(lines: list[str], *, task: str) -> list[str]:
+    if not lines:
+        return []
+    selected_indices: set[int] = set()
+    for index, line in enumerate(lines):
+        signals = classify_line_signals(line)
+        if not line_allowed_for_task(signals, task):
+            continue
+        selected_indices.add(index)
+        if index > 0:
+            previous = lines[index - 1]
+            if SECTION_LABEL_PATTERN.search(previous) or task in {"ownership", "subject_address"}:
+                selected_indices.add(index - 1)
+        if index + 1 < len(lines):
+            next_line = lines[index + 1]
+            next_signals = classify_line_signals(next_line)
+            if line_allowed_for_task(next_signals, task) or SECTION_LABEL_PATTERN.search(line):
+                selected_indices.add(index + 1)
+    if not selected_indices and task == "generic":
+        return lines[: min(len(lines), 6)]
+    return [lines[index] for index in sorted(selected_indices)]
+
+
+def minimize_segment_for_llm(segment: DocumentSegment, *, task: str) -> DocumentSegment | None:
+    lines = [normalize_whitespace(line) for line in segment.text.splitlines() if normalize_whitespace(line)]
+    if not lines:
+        return None
+    selected_lines = build_relevant_line_snippets(lines, task=task)
+    if not selected_lines:
+        compact = normalize_whitespace(segment.text)
+        if not compact:
+            return None
+        if task == "identity":
+            if not IDENTITY_MARKER_PATTERN.search(compact):
+                return None
+            selected_text = compact[:1200]
+        elif task in {"ownership", "subject_address"}:
+            return None
+        else:
+            selected_text = compact[:900]
+    else:
+        selected_text = "\n".join(selected_lines)
+    selected_text = privacy_transform_text_for_upstream(selected_text)
+    if not selected_text.strip():
+        return None
+    return DocumentSegment(source_file=segment.source_file, page=segment.page, text=selected_text[:1600].strip())
 def score_segment_relevance(segment) -> int:
     """Cheap relevance scoring used to avoid wasting model calls on obvious noise."""
 
@@ -224,26 +386,28 @@ def choose_processing_strategy(segments: list) -> tuple[str, object]:
 
 def build_segment_block(segment) -> str:
     marker_parts = []
-    if OPENAI_INCLUDE_SOURCE_METADATA and segment.source_file:
+    if _include_source_metadata() and segment.source_file:
         marker_parts.append(f"source_file={segment.source_file}")
     marker_parts.append(f"page={segment.page}" if segment.page is not None else "page=null")
     return f"[{' '.join(marker_parts)}]\n{segment.text.strip()}"
 
 
-def build_single_call_input(segments: list) -> str:
+def build_single_call_input(segments: list, *, document_class: str | None = None) -> str:
     pages = sorted({segment.page for segment in segments if segment.page is not None})
     page_span = f"{pages[0]}-{pages[-1]}" if pages else "null"
     combined_blocks = "\n\n".join(build_segment_block(segment) for segment in segments if segment.text.strip())
     metadata_lines = [
-        "Document file metadata:",
+        "Selected minimized document snippets:",
         f"- page_span: {page_span}",
         f"- segment_count: {len(segments)}",
     ]
-    if OPENAI_INCLUDE_SOURCE_METADATA:
+    if document_class:
+        metadata_lines.append(f"- document_class: {document_class}")
+    if _include_source_metadata():
         source_files = sorted({segment.source_file for segment in segments if segment.source_file})
         metadata_lines.insert(1, f"- source_files: {', '.join(source_files) if source_files else 'null'}")
     return privacy_transform_text_for_upstream(
-        "\n".join(metadata_lines) + "\n\nDocument content:\n" + combined_blocks
+        "\n".join(metadata_lines) + "\n\nRelevant content only:\n" + combined_blocks
     )
 
 
@@ -256,18 +420,17 @@ def prepare_segments_for_llm(
 
     if not segments:
         return []
-    if not PRIVACY_STRICT_MINIMIZATION:
+    if not _privacy_strict_minimization_enabled():
         return segments
 
-    structured_classes = {
-        "corporate_register_excerpt",
-        "shareholder_list",
-        "share_capital_table",
-        "partnership_register",
-        "foundation_or_trust_document",
-    }
+    task = llm_task_for_document_class(document_class)
+    minimized_segments = [
+        minimized
+        for segment in segments
+        if (minimized := minimize_segment_for_llm(segment, task=task)) is not None
+    ]
     ranked = sorted(
-        segments,
+        minimized_segments,
         key=lambda segment: (
             score_segment_relevance(segment),
             has_register_ownership_markers(segment.text),
@@ -276,14 +439,15 @@ def prepare_segments_for_llm(
         ),
         reverse=True,
     )
-    max_segments = STRICT_LLM_MAX_SEGMENTS if document_class in structured_classes else max(STRICT_LLM_MAX_SEGMENTS, 6)
-    max_chars = STRICT_LLM_MAX_CHARS if document_class in structured_classes else max(STRICT_LLM_MAX_CHARS, 9000)
+    structured = document_class in OWNERSHIP_DOCUMENT_CLASSES
+    max_segments = STRICT_LLM_MAX_SEGMENTS if structured else max(STRICT_LLM_MAX_SEGMENTS, 6)
+    max_chars = STRICT_LLM_MAX_CHARS if structured else max(STRICT_LLM_MAX_CHARS, 9000)
 
     selected: list = []
     total_chars = 0
     for segment in ranked:
         segment_score = score_segment_relevance(segment)
-        if document_class in structured_classes and segment_score <= 0:
+        if structured and segment_score <= 0:
             continue
         segment_chars = len(segment.text or "")
         if selected and (len(selected) >= max_segments or total_chars + segment_chars > max_chars):
@@ -291,7 +455,66 @@ def prepare_segments_for_llm(
         selected.append(segment)
         total_chars += segment_chars
 
-    return selected or segments[:1]
+    minimized = selected or ranked[:1]
+    pages_in = len({segment.page for segment in segments if segment.page is not None})
+    pages_sent = len({segment.page for segment in minimized if segment.page is not None})
+    chars_in = sum(len(segment.text or "") for segment in segments)
+    chars_sent = sum(len(segment.text or "") for segment in minimized)
+    log_event(
+        logging.INFO,
+        (
+            f"Minimized LLM text payload for task={task} class={document_class} "
+            f"(segments_in={len(segments)}, segments_sent={len(minimized)}, "
+            f"pages_in={pages_in}, pages_sent={pages_sent}, chars_in={chars_in}, chars_sent={chars_sent})"
+        ),
+        step="privacy_minimization",
+        status="ok",
+        payload_size=chars_sent,
+    )
+    return minimized
+
+
+def prepare_visual_pages_for_llm(
+    *,
+    visual_pages: list,
+    segments: list,
+    llm_segments: list,
+    document_class: str,
+) -> list:
+    if not visual_pages:
+        return []
+    if not _privacy_strict_minimization_enabled():
+        return visual_pages
+
+    task = llm_task_for_document_class(document_class)
+    eligible_pages = {
+        segment.page
+        for segment in (llm_segments or segments)
+        if segment.page is not None
+    }
+    allowed: list = []
+    for visual_page in visual_pages:
+        if eligible_pages and visual_page.page not in eligible_pages:
+            continue
+        matching_segment = next((segment for segment in segments if segment.page == visual_page.page), None)
+        if matching_segment is not None:
+            signals = classify_line_signals(matching_segment.text)
+            if task != "identity" and "identity" in signals:
+                continue
+            if task in {"ownership", "subject_address"} and "residency" in signals and not (signals & {"subject", "address"}):
+                continue
+        allowed.append(visual_page)
+    selected_pages = allowed or visual_pages[:1]
+    log_event(
+        logging.INFO,
+        (
+            f"Minimized visual payload for task={task} class={document_class} "
+            f"(pages_in={len(visual_pages)}, pages_sent={len(selected_pages)})"
+        ),
+        step="privacy_minimization_visual",
+        status="ok",
+    )
+    return selected_pages
 
 
 def should_deescalate_hybrid_to_text(

@@ -13,6 +13,7 @@ import time
 import unittest
 from decimal import Decimal
 from datetime import datetime, timezone
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -2630,6 +2631,105 @@ class ExtractHardeningTests(unittest.TestCase):
 
         self.assertLessEqual(len(minimized), len(segments))
         self.assertTrue(any("GESELLSCHAFTER" in segment.text for segment in minimized))
+
+    def test_prepare_segments_for_llm_excludes_identity_and_residency_content_for_ownership_task(self):
+        original_value = main.PRIVACY_STRICT_MINIMIZATION
+        main.PRIVACY_STRICT_MINIMIZATION = True
+        try:
+            segments = [
+                main.DocumentSegment(source_file="mixed.pdf", page=1, text="FIRMA\nTarget GmbH\nGESCHAEFTSANSCHRIFT\nExample Street 2"),
+                main.DocumentSegment(source_file="mixed.pdf", page=2, text="GESELLSCHAFTER/IN STAMMEINLAGE\nAlex Example EUR 12.000"),
+                main.DocumentSegment(
+                    source_file="mixed.pdf",
+                    page=3,
+                    text="Pass-Nr/Passport No. X1234567\nJORDAN EXAMPLE\nP<AUTEXAMPLE<<JORDAN<<<<",
+                ),
+                main.DocumentSegment(
+                    source_file="mixed.pdf",
+                    page=4,
+                    text="Meldebestaetigung\nWohnadresse Example Lane 8\nResidence registration",
+                ),
+            ]
+            minimized = main.prepare_segments_for_llm(segments, document_class="share_capital_table")
+        finally:
+            main.PRIVACY_STRICT_MINIMIZATION = original_value
+
+        minimized_text = "\n".join(segment.text for segment in minimized)
+        pages = {segment.page for segment in minimized}
+        self.assertIn("GESELLSCHAFTER", minimized_text)
+        self.assertIn("FIRMA", minimized_text)
+        self.assertNotIn("Passport No", minimized_text)
+        self.assertNotIn("Meldebestaetigung", minimized_text)
+        self.assertEqual(pages, {1, 2})
+
+    def test_prepare_visual_pages_for_llm_excludes_identity_page_for_ownership_task(self):
+        original_value = main.PRIVACY_STRICT_MINIMIZATION
+        main.PRIVACY_STRICT_MINIMIZATION = True
+        try:
+            segments = [
+                main.DocumentSegment(source_file="mixed.pdf", page=1, text="FIRMA\nTarget GmbH"),
+                main.DocumentSegment(source_file="mixed.pdf", page=2, text="GESELLSCHAFTER/IN STAMMEINLAGE\nAlex Example EUR 12.000"),
+                main.DocumentSegment(source_file="mixed.pdf", page=3, text="Passport No. X1234567\nJORDAN EXAMPLE"),
+            ]
+            minimized_segments = main.prepare_segments_for_llm(segments, document_class="share_capital_table")
+            visual_pages = [
+                sample_visual_page(source_file="mixed.pdf", page=1),
+                sample_visual_page(source_file="mixed.pdf", page=2),
+                sample_visual_page(source_file="mixed.pdf", page=3),
+            ]
+            selected = main.prepare_visual_pages_for_llm(
+                visual_pages=visual_pages,
+                segments=segments,
+                llm_segments=minimized_segments,
+                document_class="share_capital_table",
+            )
+        finally:
+            main.PRIVACY_STRICT_MINIMIZATION = original_value
+
+        self.assertEqual([page.page for page in selected], [1, 2])
+
+    def test_build_single_call_input_excludes_source_metadata_by_default(self):
+        original_value = main.OPENAI_INCLUDE_SOURCE_METADATA
+        main.OPENAI_INCLUDE_SOURCE_METADATA = False
+        try:
+            payload = main.build_single_call_input(
+                [main.DocumentSegment(source_file="secret-register.pdf", page=2, text="GESELLSCHAFTER\nAlex Example EUR 12.000")],
+                document_class="share_capital_table",
+            )
+        finally:
+            main.OPENAI_INCLUDE_SOURCE_METADATA = original_value
+
+        self.assertNotIn("secret-register.pdf", payload)
+        self.assertIn("document_class: share_capital_table", payload)
+        self.assertIn("Relevant content only", payload)
+
+    def test_build_openai_input_parts_omits_source_metadata_by_default(self):
+        original_value = main.OPENAI_INCLUDE_SOURCE_METADATA
+        main.OPENAI_INCLUDE_SOURCE_METADATA = False
+        try:
+            payload = main.build_openai_input_parts(
+                text_input="hello world",
+                visual_pages=[sample_visual_page(source_file="secret-passport.pdf", page=2)],
+            )
+        finally:
+            main.OPENAI_INCLUDE_SOURCE_METADATA = original_value
+
+        text_parts = [part["text"] for part in payload[0]["content"] if part["type"] == "input_text"]
+        joined = "\n".join(text_parts)
+        self.assertNotIn("secret-passport.pdf", joined)
+        self.assertIn("page: 2", joined)
+
+    def test_extract_payload_from_uploads_parser_sufficient_skips_single_call_payload_building(self):
+        fixture_path = Path(__file__).resolve().parent / "fixtures" / "synthetic_inputs" / "capital_company_register.txt"
+        file_payload = main.UploadedFilePayload(
+            filename=fixture_path.name,
+            content_type="text/plain",
+            raw=fixture_path.read_bytes(),
+        )
+        with patch.object(main, "build_single_call_input", side_effect=AssertionError("LLM payload should not be built")):
+            payload = asyncio.run(main.extract_payload_from_uploads([file_payload]))
+
+        self.assertEqual(payload["ubo_analysis"]["target_entity"], "Sample Holdings GmbH")
 
     def test_build_deterministic_document_facts_extracts_register_subject_and_shareholders(self):
         segments = [

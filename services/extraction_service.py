@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import sys
 import time
 from typing import Any
 
@@ -83,10 +84,16 @@ from services.routing_service import (
     build_single_call_input,
     choose_processing_strategy,
     prepare_segments_for_llm,
+    prepare_visual_pages_for_llm,
     should_deescalate_hybrid_to_text,
     single_call_payload_too_large,
 )
 from services.upload_service import read_upload_bytes, validate_upload
+
+
+def _include_source_metadata() -> bool:
+    main_module = sys.modules.get("main")
+    return getattr(main_module, "OPENAI_INCLUDE_SOURCE_METADATA", OPENAI_INCLUDE_SOURCE_METADATA)
 
 
 def _extract_message_content(response: Any) -> str:
@@ -473,13 +480,13 @@ async def llm_process_chunk(chunk) -> ChunkExtractionResult:
     """Run one text chunk through the extraction prompt and normalize the result."""
 
     source_file_line = ""
-    if OPENAI_INCLUDE_SOURCE_METADATA:
+    if _include_source_metadata():
         source_file_line = f"- source_file: {chunk.source_file or 'null'}\n"
     user_content = (
-        "Document chunk metadata:\n"
+        "Minimized document chunk metadata:\n"
         f"{source_file_line}"
         f"- primary_page: {chunk.page if chunk.page is not None else 'null'}\n\n"
-        "Document chunk:\n"
+        "Relevant chunk only:\n"
         f"{chunk.text}"
     )
     user_content = privacy_transform_text_for_upstream(user_content)
@@ -545,13 +552,24 @@ def build_openai_input_parts(
             }
         )
     for visual_page in selected_visual_pages:
-        metadata_lines = ["Visual page metadata:"]
-        if OPENAI_INCLUDE_SOURCE_METADATA:
+        metadata_lines = ["Selected visual page metadata:"]
+        if _include_source_metadata():
             metadata_lines.append(f"- source_file: {visual_page.source_file or 'null'}")
         metadata_lines.append(f"- page: {visual_page.page if visual_page.page is not None else 'null'}")
         metadata = privacy_transform_text_for_upstream("\n".join(metadata_lines))
         content_parts.append({"type": "input_text", "text": metadata})
         content_parts.append({"type": "input_image", "image_url": visual_page.data_url})
+    log_event(
+        logging.INFO,
+        (
+            f"Prepared upstream input parts "
+            f"(text_chars={len(text_input or '')}, visual_pages={len(selected_visual_pages)}, "
+            f"source_metadata={'on' if _include_source_metadata() else 'off'})"
+        ),
+        step="privacy_minimization_payload",
+        status="ok",
+        payload_size=len(text_input or ""),
+    )
     return [{"role": "user", "content": content_parts}]
 
 
@@ -631,11 +649,16 @@ async def execute_structured_extraction_call(
     )
 
 
-async def process_single_document_call(segments: list, visual_pages: list | None = None) -> ChunkExtractionResult:
+async def process_single_document_call(
+    segments: list,
+    visual_pages: list | None = None,
+    *,
+    document_class: str | None = None,
+) -> ChunkExtractionResult:
     """Process one document in as few model calls as safely possible."""
 
     visual_pages = visual_pages or []
-    input_text = build_single_call_input(segments) if segments else None
+    input_text = build_single_call_input(segments, document_class=document_class) if segments else None
     pipeline = "hybrid" if input_text and visual_pages else ("vision" if visual_pages else "text")
     strategy = "single_call"
     if not visual_pages:
@@ -815,11 +838,16 @@ async def extract_payload_from_uploads(file_payloads: list) -> dict[str, Any]:
                 filtered_segments,
                 document_class=plan.document_class,
             )
-            visual_pages_for_extraction = plan.visual_pages
+            visual_pages_for_extraction = prepare_visual_pages_for_llm(
+                visual_pages=plan.visual_pages,
+                segments=plan.segments,
+                llm_segments=llm_segments,
+                document_class=plan.document_class,
+            )
             if plan.pipeline == "hybrid" and should_deescalate_hybrid_to_text(
                 document_class=plan.document_class,
                 segments=llm_segments,
-                visual_pages=plan.visual_pages,
+                visual_pages=visual_pages_for_extraction,
             ):
                 visual_pages_for_extraction = []
                 log_event(
@@ -867,7 +895,11 @@ async def extract_payload_from_uploads(file_payloads: list) -> dict[str, Any]:
 
             if visual_pages_for_extraction:
                 try:
-                    result = await process_single_document_call(llm_segments, visual_pages_for_extraction)
+                    result = await process_single_document_call(
+                        llm_segments,
+                        visual_pages_for_extraction,
+                        document_class=plan.document_class,
+                    )
                 except HTTPException as exc:
                     if exc.status_code == 502 and exc.detail == "Invalid upstream response." and llm_segments:
                         log_event(
@@ -912,7 +944,10 @@ async def extract_payload_from_uploads(file_payloads: list) -> dict[str, Any]:
                         raise
             else:
                 strategy, metrics = choose_processing_strategy(llm_segments)
-                single_call_input = build_single_call_input(llm_segments)
+                single_call_input = build_single_call_input(
+                    llm_segments,
+                    document_class=plan.document_class,
+                )
                 if strategy == "single_call" and single_call_payload_too_large(single_call_input):
                     log_event(
                         logging.INFO,
@@ -927,7 +962,10 @@ async def extract_payload_from_uploads(file_payloads: list) -> dict[str, Any]:
 
                 if strategy == "single_call":
                     try:
-                        result = await process_single_document_call(llm_segments)
+                        result = await process_single_document_call(
+                            llm_segments,
+                            document_class=plan.document_class,
+                        )
                     except HTTPException as exc:
                         if exc.status_code == 502 and exc.detail == "Invalid upstream response.":
                             log_event(
