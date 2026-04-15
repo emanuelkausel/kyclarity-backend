@@ -12,6 +12,7 @@ from config.jurisdictions import strip_person_titles
 from domain.normalization import (
     canonicalize_name,
     confidence_rank,
+    normalize_company_display_name,
     normalize_company_suffixes,
     normalize_relationship_endpoint_name,
     tokens_contained_loosely,
@@ -64,11 +65,13 @@ def resolve_entity_reference(
     candidates: list[Entity] = []
     seen_keys: set[int] = set()
     normalized_name = canonicalize_name(name)
+    normalized_display_name = canonicalize_name(normalize_company_display_name(name))
     stripped_name = canonicalize_name(strip_person_birth_details(strip_person_titles(name)))
     normalized_company_name = normalize_company_suffixes(normalized_name)
     reference_registration = extract_registration_number(name or "")
     lookup_keys = [
         normalized_name,
+        normalized_display_name,
         normalize_relationship_endpoint_name(name),
         stripped_name,
         normalized_company_name,

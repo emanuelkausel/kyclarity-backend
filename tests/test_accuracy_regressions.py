@@ -6,6 +6,7 @@ import unittest
 
 from config.runtime import DocumentSegment, FileIngestionPlan
 from domain.deduplication import deduplicate_entities, normalize_entity
+from domain.reference_resolution import build_entity_alias_index, resolve_entity_reference
 from schemas import Entity, Relationship
 from services.postprocess_service import build_response_payload, post_process_final_output
 from services.routing_service import build_deterministic_document_facts
@@ -204,6 +205,29 @@ class AccuracyRegressionTests(unittest.TestCase):
         self.assertEqual(ocr_company.name, "W1 Omnichannel Marketing GmbH")
         self.assertEqual(ocr_company.canonical_name, "w1 omnichannel marketing gmbh")
         self.assertIsNone(person.registration_number)
+
+    def test_reference_resolution_maps_ocr_company_relation_names_to_normalized_entity(self):
+        company = normalize_entity(
+            Entity.model_validate(
+                {
+                    "entity_id": "ocr-company",
+                    "entity_type": "company",
+                    "name": "W1 Omnichannel Marketing GmbH",
+                    "canonical_name": "W1 Omnichannel Marketing GmbH",
+                    "evidence_text": "W1 Omnichannel Marketing GmbH",
+                    "confidence": "high",
+                }
+            )
+        )
+
+        resolved = resolve_entity_reference(
+            "W1 Omnichannel Marketing Gmbi",
+            alias_index=build_entity_alias_index([company]),
+            preferred_types=("company",),
+        )
+
+        self.assertIsNotNone(resolved)
+        self.assertEqual(resolved.name, "W1 Omnichannel Marketing GmbH")
 
 
 if __name__ == "__main__":

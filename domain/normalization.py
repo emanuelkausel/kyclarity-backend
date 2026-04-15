@@ -99,7 +99,7 @@ def person_last_name(name: str) -> str:
 
 
 def normalize_relationship_endpoint_name(name: str) -> str:
-    normalized = canonicalize_name(transliterate_text(name))
+    normalized = canonicalize_name(transliterate_text(normalize_company_display_name(name)))
     return normalize_company_suffixes(normalized)
 
 
