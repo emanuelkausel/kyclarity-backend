@@ -16,7 +16,7 @@ from typing import Any
 from fastapi import HTTPException, Request, UploadFile
 from fastapi.responses import JSONResponse
 
-from config.runtime import JOB_PROCESSING_TIMEOUT_SECONDS, REQUEST_ID_HEADER, UploadedFilePayload, auth_client_ctx, request_id_ctx, request_method_ctx, request_path_ctx
+from config.runtime import JOB_PROCESSING_TIMEOUT_SECONDS, JOB_WORKER_MODE, REQUEST_ID_HEADER, UploadedFilePayload, auth_client_ctx, request_id_ctx, request_method_ctx, request_path_ctx
 from domain.logging_utils import get_request_id_from_state, log_event, public_error_details
 from domain.privacy import clear_uploaded_file_payloads
 from services.extraction_service import extract_payload_from_uploads
@@ -192,10 +192,10 @@ async def create_job(request: Request, files: list[UploadFile]):
         spool_path = create_job_spool(job_id, file_payloads)
         job.spool_path = spool_path
         persist_new_job(job)
-        # Some callers, especially tests and lightweight embeddings, do not
-        # drive the FastAPI lifespan hooks. Start the queue worker lazily on the
-        # first queued submission so jobs do not remain stuck in ``queued``.
-        ensure_job_worker_started()
+        # Embedded mode is for local/test operation. In external mode the API
+        # must stay honest and only queue work for a separate worker process.
+        if JOB_WORKER_MODE == "embedded":
+            ensure_job_worker_started()
     except RuntimeStateUnavailableError as exc:
         from services.auth_service import release_concurrent_job_slot
 

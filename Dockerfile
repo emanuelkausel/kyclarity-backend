@@ -20,5 +20,6 @@ RUN pip install --no-cache-dir -r requirements.txt
 # Copy application
 COPY . .
 
-# Uvicorn Start (1 worker is correct because GPT-calls run in threads)
+# API start. For production-safe queued jobs, run a separate worker process:
+# `python scripts/run_job_worker.py` with `JOB_WORKER_MODE=external`.
 CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]

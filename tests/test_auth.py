@@ -675,6 +675,26 @@ class ExtractHardeningTests(unittest.TestCase):
             self.assertEqual(second_payload["job_id"], first_payload["job_id"])
             self.wait_for_job(first_payload["job_id"], headers=headers)
 
+    def test_create_job_external_mode_stays_queued_without_embedded_worker(self):
+        headers = {"X-API-Key": "test-secret", "X-Request-ID": "job-req-external"}
+        with patch("services.job_handlers.JOB_WORKER_MODE", "external"):
+            with patch("services.job_handlers.ensure_job_worker_started") as worker_start:
+                response = self.create_job(headers=headers)
+
+        self.assertEqual(response.status_code, 202)
+        payload = response.json()
+        self.assertEqual(payload["status"], "queued")
+        worker_start.assert_not_called()
+
+    def test_ensure_job_worker_started_skips_external_mode(self):
+        import services.job_worker as job_worker
+
+        with patch.object(job_worker, "JOB_WORKER_MODE", "external"):
+            with patch.object(job_worker, "start_job_worker") as start_worker:
+                job_worker.ensure_job_worker_started()
+
+        start_worker.assert_not_called()
+
     def test_get_job_returns_404_for_unknown_job(self):
         response = self.client.get("/jobs/does-not-exist", headers=self.base_headers)
         self.assertEqual(response.status_code, 404)

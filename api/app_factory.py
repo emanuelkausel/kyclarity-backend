@@ -14,7 +14,8 @@ from api.runtime import RequestContextMiddleware, startup_event
 from api.routes_extract import router as extract_router
 from api.routes_health import router as health_router
 from api.routes_jobs import router as jobs_router
-from config.runtime import ALLOWED_CORS_ORIGINS, CORS_ALLOW_ALL, JOB_WORKER_ENABLED
+from config.runtime import ALLOWED_CORS_ORIGINS, CORS_ALLOW_ALL, JOB_WORKER_ENABLED, JOB_WORKER_MODE
+from domain.logging_utils import log_event
 from services.job_worker import start_job_worker, stop_job_worker
 
 
@@ -28,10 +29,18 @@ async def app_lifespan(_: FastAPI):
     """
 
     await startup_event()
-    if JOB_WORKER_ENABLED:
+    if JOB_WORKER_ENABLED and JOB_WORKER_MODE == "embedded":
         start_job_worker()
+    elif JOB_WORKER_ENABLED and JOB_WORKER_MODE == "external":
+        log_event(
+            20,
+            "API running in external job-worker mode",
+            step="startup",
+            status="ready",
+            details={"job_worker_mode": "external"},
+        )
     yield
-    if JOB_WORKER_ENABLED:
+    if JOB_WORKER_ENABLED and JOB_WORKER_MODE == "embedded":
         await stop_job_worker()
 
 

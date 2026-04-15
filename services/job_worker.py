@@ -14,7 +14,17 @@ import asyncio
 import logging
 import uuid
 
-from config.runtime import JOB_CLAIM_HEARTBEAT_SECONDS, JOB_CLAIM_TTL_SECONDS, JOB_PROCESSING_TIMEOUT_SECONDS, JOB_WORKER_POLL_SECONDS, auth_client_ctx, request_id_ctx, request_method_ctx, request_path_ctx
+from config.runtime import (
+    JOB_CLAIM_HEARTBEAT_SECONDS,
+    JOB_CLAIM_TTL_SECONDS,
+    JOB_PROCESSING_TIMEOUT_SECONDS,
+    JOB_WORKER_MODE,
+    JOB_WORKER_POLL_SECONDS,
+    auth_client_ctx,
+    request_id_ctx,
+    request_method_ctx,
+    request_path_ctx,
+)
 from domain.logging_utils import log_event
 from domain.privacy import clear_uploaded_file_payloads
 import services.extraction_service as extraction_service
@@ -154,6 +164,8 @@ def ensure_job_worker_started() -> None:
     reintroducing fragile request-bound execution.
     """
 
+    if JOB_WORKER_MODE != "embedded":
+        return
     if _worker_task is not None and not _worker_task.done():
         return
     start_job_worker()
@@ -201,3 +213,33 @@ def reset_job_worker_state() -> None:
     _worker_task = None
     _worker_stop = None
     _worker_id = None
+
+
+async def run_worker_forever() -> None:
+    """Run a dedicated external worker until cancelled.
+
+    This is the production-safe mode: the API process only queues jobs, while a
+    separate process claims and executes them against the durable runtime store.
+    """
+
+    worker_id = f"worker-{uuid.uuid4()}"
+    stop_event = asyncio.Event()
+    log_event(logging.INFO, f"Started dedicated job worker {worker_id}", step="startup", status="ready")
+    try:
+        await _job_worker_loop(worker_id, stop_event)
+    except asyncio.CancelledError:
+        stop_event.set()
+        raise
+
+
+def main() -> None:
+    """Entry point for an external job-worker process."""
+
+    try:
+        asyncio.run(run_worker_forever())
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()

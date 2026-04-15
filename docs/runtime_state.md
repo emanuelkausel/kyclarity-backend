@@ -59,6 +59,24 @@ RUNTIME_STATE_SQLITE_PATH=/path/to/.runtime_state.sqlite3
 `auto` mode prefers Redis when `RUNTIME_STATE_REDIS_URL` or `REDIS_URL` is
 configured and falls back to SQLite otherwise.
 
+### Job Execution Modes
+
+Queued job metadata is durable, but actual execution can run in two modes:
+
+- `JOB_WORKER_MODE=embedded`
+  - the API process starts a local worker loop
+  - useful for local development and tests
+- `JOB_WORKER_MODE=external`
+  - the API only enqueues jobs
+  - a separate worker process must run:
+
+```bash
+./venv/bin/python scripts/run_job_worker.py
+```
+
+`external` is the production-safer mode because API availability and job
+execution are no longer coupled to the same process lifecycle.
+
 ### Retention
 
 - terminal job metadata uses the existing job retention TTLs
@@ -86,3 +104,6 @@ configured runtime store is unavailable.
 - SQLite mode is restart-safe for one node and local development, but it is not
   a multi-instance coordination backend.
 - The local SQLite file is intentionally ignored via `.gitignore`.
+- In `external` mode, jobs remain `queued` until a worker process is running.
+- The short-lived spool in `JOB_SPOOL_DIR` is still local filesystem state; it
+  keeps raw uploads out of Redis/SQLite but is not a shared blob store.
