@@ -700,10 +700,21 @@ def build_response_payload(result: FinalUBOResult) -> dict[str, Any]:
 
     high_conf_entities = sum(1 for entity in result.entities if entity.confidence == "high")
     high_conf_relationships = sum(1 for relationship in result.relationships if relationship.confidence == "high")
+    fallback_only_ubos = bool(result.ubo_analysis.ubo_list) and not (
+        result.ubo_analysis.ownership_ubos
+        or result.ubo_analysis.foundation_ubos
+        or result.ubo_analysis.control_ubos
+    ) and bool(result.ubo_analysis.fallback_ubos)
+    if fallback_only_ubos:
+        ambiguity_flags.append("ubo:fallback_only")
     confidence = "high"
     evidence_strength = "strong"
     evidence_coverage = "complete"
-    if ambiguity_flags or result.ubo_analysis.unresolved_ambiguities:
+    if fallback_only_ubos:
+        confidence = "low"
+        evidence_strength = "weak"
+        evidence_coverage = "partial"
+    elif ambiguity_flags or result.ubo_analysis.unresolved_ambiguities:
         confidence = "low"
         evidence_strength = "weak"
         evidence_coverage = "partial" if (result.entities or result.relationships) else "minimal"

@@ -148,3 +148,85 @@ class UncertaintyContractTests(unittest.TestCase):
         self.assertTrue(
             any("Skipped weak endpoint materialization" in note for note in processed.ubo_analysis.unresolved_ambiguities)
         )
+
+    def test_build_response_payload_downgrades_fallback_only_ubo_confidence(self):
+        entities = [
+            sample_entity(entity_id="company-1", name="IMFARR Beteiligungs GmbH"),
+            sample_entity(entity_id="person-1", entity_type="person", name="Katharina Widhalm-Budak"),
+            sample_entity(entity_id="person-2", entity_type="person", name="Nemat Farrokhnia"),
+            sample_entity(entity_id="person-3", entity_type="person", name="Stephan RIEL"),
+        ]
+        relationships = [
+            sample_relationship(
+                relationship_id="rel-1",
+                from_name="Katharina Widhalm-Budak",
+                to_name="IMFARR Beteiligungs GmbH",
+                relationship_type="managing_director_of",
+                confidence="high",
+            ),
+            sample_relationship(
+                relationship_id="rel-2",
+                from_name="Nemat Farrokhnia",
+                to_name="IMFARR Beteiligungs GmbH",
+                relationship_type="managing_director_of",
+                confidence="high",
+            ),
+            sample_relationship(
+                relationship_id="rel-3",
+                from_name="Stephan RIEL",
+                to_name="IMFARR Beteiligungs GmbH",
+                relationship_type="managing_director_of",
+                confidence="high",
+            ),
+        ]
+        fallback_ubos = [
+            {
+                "person_name": "Katharina Widhalm-Budak",
+                "canonical_name": "katharina widhalm-budak",
+                "total_effective_ownership_percent": None,
+                "control_basis": ["senior_managing_official"],
+                "chains": ["Katharina Widhalm-Budak -> IMFARR Beteiligungs GmbH"],
+                "is_fallback_ubo": True,
+                "confidence": "low",
+            },
+            {
+                "person_name": "Nemat Farrokhnia",
+                "canonical_name": "nemat farrokhnia",
+                "total_effective_ownership_percent": None,
+                "control_basis": ["senior_managing_official"],
+                "chains": ["Nemat Farrokhnia -> IMFARR Beteiligungs GmbH"],
+                "is_fallback_ubo": True,
+                "confidence": "low",
+            },
+            {
+                "person_name": "Stephan RIEL",
+                "canonical_name": "stephan riel",
+                "total_effective_ownership_percent": None,
+                "control_basis": ["senior_managing_official"],
+                "chains": ["Stephan RIEL -> IMFARR Beteiligungs GmbH"],
+                "is_fallback_ubo": True,
+                "confidence": "low",
+            },
+        ]
+        result = FinalUBOResult(
+            entities=entities,
+            relationships=relationships,
+            ubo_analysis=UBOAnalysis(
+                target_entity="IMFARR Beteiligungs GmbH",
+                ubo_list=fallback_ubos,
+                ownership_ubos=[],
+                foundation_ubos=[],
+                control_ubos=[],
+                fallback_ubos=fallback_ubos,
+                chains=[],
+                notes=["Senior managing official fallback applied because no ownership or control UBO could be established."],
+                unresolved_ambiguities=[],
+            ),
+        )
+
+        payload = build_response_payload(result)
+
+        self.assertEqual(payload["quality"]["confidence"], "low")
+        self.assertEqual(payload["quality"]["evidence_strength"], "weak")
+        self.assertEqual(payload["quality"]["evidence_coverage"], "partial")
+        self.assertIn("ubo:fallback_only", payload["quality"]["ambiguity_flags"])
