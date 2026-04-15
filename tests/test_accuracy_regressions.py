@@ -287,6 +287,63 @@ class AccuracyRegressionTests(unittest.TestCase):
         self.assertIn(("Martin Sponring", "managing_director_of"), relationship_pairs)
         self.assertNotIn(("wird mit", "managing_director_of"), relationship_pairs)
 
+    def test_management_parser_ignores_role_labels_and_bestellt_ist_fragments(self):
+        register_excerpt = """
+        FIRMA 1 IMFARR Beteiligungs GmbH
+        GESCHÄFTSFÜHRER/IN (handelsrechtlich)
+        MASSEVERWALTER/IN
+        Nemat Farrokhnia
+        GESCHÄFTSFÜHRER/IN (handelsrechtlich)
+        bestellt ist
+        GESELLSCHAFTER/IN
+        """
+        plan = FileIngestionPlan(
+            pipeline="text",
+            segments=[DocumentSegment(source_file="synthetic_register.pdf", page=1, text=register_excerpt)],
+            visual_pages=[],
+            relevant_segments=[DocumentSegment(source_file="synthetic_register.pdf", page=1, text=register_excerpt)],
+            document_class="corporate_register_excerpt",
+            decision_trace=["synthetic management noise regression"],
+        )
+
+        parsed, sufficient, _notes = build_deterministic_document_facts(plan)
+
+        self.assertTrue(sufficient)
+        self.assertIsNotNone(parsed)
+
+        final_output = post_process_final_output(
+            FinalUBOResult.model_validate(
+                {
+                    "entities": [entity.model_dump(mode="json") for entity in parsed.entities],
+                    "relationships": [relationship.model_dump(mode="json") for relationship in parsed.relationships],
+                    "ubo_analysis": {
+                        "target_entity": None,
+                        "methodology_version": "python-ubo-engine-v2",
+                        "ubo_list": [],
+                        "ownership_ubos": [],
+                        "foundation_ubos": [],
+                        "control_ubos": [],
+                        "fallback_ubos": [],
+                        "chains": [],
+                        "notes": [],
+                        "unresolved_ambiguities": [],
+                    },
+                }
+            ),
+            plan.segments,
+            [],
+        )
+
+        person_names = {entity.name for entity in final_output.entities if entity.entity_type == "person"}
+        self.assertIn("Nemat Farrokhnia", person_names)
+        self.assertNotIn("MASSEVERWALTER/IN", person_names)
+        self.assertNotIn("bestellt ist", person_names)
+
+        relationship_pairs = {(rel.from_entity_name, rel.relationship_type) for rel in final_output.relationships}
+        self.assertIn(("Nemat Farrokhnia", "managing_director_of"), relationship_pairs)
+        self.assertNotIn(("MASSEVERWALTER/IN", "managing_director_of"), relationship_pairs)
+        self.assertNotIn(("bestellt ist", "managing_director_of"), relationship_pairs)
+
 
 if __name__ == "__main__":
     unittest.main()

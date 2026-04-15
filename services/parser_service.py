@@ -443,6 +443,21 @@ COMPANY_NAME_SUFFIX_PATTERN = (
     r"(?:GmbH\s*&\s*Co\s*KG|GmbH|GesmbH|AG|KG|OG|OHG|LLC|Ltd|Limited)"
 )
 
+MANAGEMENT_NAME_NOISE_PATTERNS = (
+    r"\b(?:die vertretungsbefugnis|vertretungsbefugnis|wird mit|gesellschafterbeschluss|geregelt|vertritt seit)\b",
+    r"\bbestellt ist\b",
+    r"\bmasseverwalter(?:/in|in)?\b",
+    r"\binsolvenzverwalter(?:/in|in)?\b",
+    r"\bliquidator(?:/in|in)?\b",
+)
+
+
+def _looks_like_management_name_noise(text: str) -> bool:
+    compact = transliterate_text(normalize_whitespace(text))
+    if not compact:
+        return True
+    return any(re.search(pattern, compact, re.I) for pattern in MANAGEMENT_NAME_NOISE_PATTERNS)
+
 
 def parse_register_subject_entity(segments: list[DocumentSegment]) -> Entity | None:
     # Formation deeds and notarised incorporation records often begin with a
@@ -612,12 +627,7 @@ def parse_management_names(segments: list[DocumentSegment]) -> list[tuple[str, s
                     strip_person_birth_details(normalize_whitespace(inline_match.group("name"))),
                     allow_alpha_marker=True,
                 )
-                inline_name_normalized = transliterate_text(inline_name)
-                if re.search(
-                    r"\b(?:die vertretungsbefugnis|vertretungsbefugnis|wird mit|gesellschafterbeschluss|geregelt|vertritt seit)\b",
-                    inline_name_normalized,
-                    re.I,
-                ):
+                if _looks_like_management_name_noise(inline_name):
                     inline_name = ""
                 normalized = canonicalize_name(strip_person_birth_details(strip_person_titles(inline_name)))
                 if normalized and normalized not in seen:
@@ -640,12 +650,7 @@ def parse_management_names(segments: list[DocumentSegment]) -> list[tuple[str, s
             if not in_management_block or not looks_like_shareholder_name_line(line):
                 continue
             cleaned_line = strip_registry_enumerator(line, allow_alpha_marker=True)
-            normalized_candidate = transliterate_text(cleaned_line)
-            if re.search(
-                r"\b(?:die vertretungsbefugnis|vertretungsbefugnis|wird mit|gesellschafterbeschluss|vertritt seit)\b",
-                normalized_candidate,
-                re.I,
-            ):
+            if _looks_like_management_name_noise(cleaned_line):
                 continue
             normalized = canonicalize_name(strip_person_birth_details(strip_person_titles(cleaned_line)))
             if normalized in seen:
