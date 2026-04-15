@@ -63,7 +63,12 @@ from services.relationship_service import (
 from services.ubo_service import build_ubo_analysis
 
 
-def build_identity_response_payload(entities: list[Entity], notes: list[str]) -> dict[str, Any]:
+def build_identity_response_payload(
+    entities: list[Entity],
+    notes: list[str],
+    *,
+    supporting_texts: list[str] | None = None,
+) -> dict[str, Any]:
     """Build a privacy-minimized identity-only payload.
 
     Identity documents need a narrower public shape than ownership graphs. We
@@ -72,11 +77,21 @@ def build_identity_response_payload(entities: list[Entity], notes: list[str]) ->
     """
 
     stable_entity_ids = build_stable_entity_ids(entities)
+    shared_identity_evidence = "\n".join(
+        normalize_whitespace(text)
+        for text in (supporting_texts or [])
+        if normalize_whitespace(text)
+    )
     holders = []
     documents = []
     for entity in entities:
         if entity.entity_type == "person":
-            holder_name = refine_identity_person_name_from_evidence(entity.name, entity.evidence_text) or entity.name
+            holder_evidence = "\n".join(
+                snippet
+                for snippet in [entity.evidence_text, shared_identity_evidence]
+                if normalize_whitespace(snippet)
+            )
+            holder_name = refine_identity_person_name_from_evidence(entity.name, holder_evidence) or entity.name
             holders.append(
                 {
                     "id": stable_entity_ids.get(id(entity), entity.entity_id),

@@ -3244,6 +3244,41 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertEqual(payload["holders"][0]["name"], "EMANUEL KAUSEL")
         self.assertEqual(payload["holders"][0]["canonical_name"], "emanuel kausel")
 
+    def test_build_identity_response_payload_uses_supporting_segment_text_for_clean_holder_name(self):
+        entities = [
+            sample_entity(
+                entity_id="person-1",
+                entity_type="person",
+                name="EMANUEL ESSLEEIESESSELSEE KAUSEL",
+                canonical_name="emanuel essleeiesesselsee kausel",
+                jurisdiction="AUT",
+                page=1,
+                evidence_text="P<AUTKAUSEL<<EMANUEL<ESSLEEIESESSELSEE<<<<<<<<<<<<",
+            ),
+            sample_entity(
+                entity_id="document-1",
+                entity_type="document",
+                name="Austrian Passport U6825315, exp. 30.06.2032",
+                canonical_name="austrian passport u6825315 exp 30 06 2032",
+                jurisdiction="AUT",
+                page=1,
+                registration_number="U6825315",
+                evidence_text="Pass-Nr/Passport No. U 6825315",
+            ),
+        ]
+
+        payload = build_identity_response_payload(
+            entities,
+            [],
+            supporting_texts=[
+                "Pass-Nr/Passport No. U 6825315 EMANUEL KAUSEL OSTERREICH",
+                "MAGISTRAT MBA 18/19 WIEN",
+            ],
+        )
+
+        self.assertEqual(payload["holders"][0]["name"], "EMANUEL KAUSEL")
+        self.assertEqual(payload["holders"][0]["canonical_name"], "emanuel kausel")
+
     def test_prepare_segments_for_llm_minimizes_structured_document_under_privacy_mode(self):
         original_value = main.PRIVACY_STRICT_MINIMIZATION
         main.PRIVACY_STRICT_MINIMIZATION = True

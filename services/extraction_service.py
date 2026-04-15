@@ -1503,7 +1503,11 @@ async def extract_payload_from_uploads(file_payloads: list) -> dict[str, Any]:
             deduplicate_entities([entity for result in identity_results for entity in result.entities])
         )
         identity_notes = [ambiguity for result in identity_results for ambiguity in result.ambiguities]
-        identity_payload = build_identity_response_payload(identity_entities, identity_notes)
+        identity_payload = build_identity_response_payload(
+            identity_entities,
+            identity_notes,
+            supporting_texts=[segment.text for segment in identity_segments if segment.text],
+        )
 
     clear_document_segments(corporate_segments)
     clear_document_segments(other_segments)
