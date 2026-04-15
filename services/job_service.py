@@ -171,6 +171,12 @@ def minimize_payload_for_retention(payload: dict[str, Any] | None) -> dict[str, 
                             if isinstance(document, dict)
                         ],
                         "notes": nested.get("notes", []),
+                        "quality": minimize(nested.get("quality")),
+                        "confidence": nested.get("confidence"),
+                        "degraded_mode": nested.get("degraded_mode"),
+                        "evidence_strength": nested.get("evidence_strength"),
+                        "evidence_coverage": nested.get("evidence_coverage"),
+                        "ambiguity_flags": nested.get("ambiguity_flags", []),
                     }
                     continue
                 if key == "evidence_text" and not RETENTION_INCLUDE_EVIDENCE_TEXT:

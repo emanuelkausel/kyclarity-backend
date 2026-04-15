@@ -3719,6 +3719,64 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertIsNone(minimized["relationships"][0]["source_file"])
         self.assertIsNone(minimized["relationships"][0]["legacy_id"])
 
+    def test_minimize_payload_for_retention_keeps_identity_quality_fields(self):
+        payload = {
+            "document_result_type": "identity",
+            "identity_result": {
+                "holders": [
+                    {
+                        "id": "person_1",
+                        "name": "EMANUEL ESSLEEIESESSELSEE KAUSEL",
+                        "canonical_name": "emanuel essleeiesesselsee kausel",
+                        "jurisdiction": "AUT",
+                        "page": 1,
+                    }
+                ],
+                "documents": [
+                    {
+                        "id": "document_1",
+                        "name": "Austrian Passport U6825315, exp. 30.06.2032",
+                        "jurisdiction": "AUT",
+                        "page": 1,
+                    }
+                ],
+                "notes": [],
+                "quality": {
+                    "confidence": "low",
+                    "degraded_mode": False,
+                    "degraded_reasons": [],
+                    "evidence_strength": "weak",
+                    "evidence_coverage": "partial",
+                    "ambiguity_flags": ["identity_holder_name:ocr_suspected"],
+                },
+                "confidence": "low",
+                "degraded_mode": False,
+                "evidence_strength": "weak",
+                "evidence_coverage": "partial",
+                "ambiguity_flags": ["identity_holder_name:ocr_suspected"],
+            },
+            "quality": {
+                "confidence": "low",
+                "degraded_mode": False,
+                "degraded_reasons": [],
+                "evidence_strength": "weak",
+                "evidence_coverage": "partial",
+                "ambiguity_flags": ["identity_holder_name:ocr_suspected"],
+            },
+            "confidence": "low",
+            "degraded_mode": False,
+            "evidence_strength": "weak",
+            "evidence_coverage": "partial",
+            "ambiguity_flags": ["identity_holder_name:ocr_suspected"],
+        }
+
+        minimized = main.minimize_payload_for_retention(payload)
+
+        self.assertEqual(minimized["identity_result"]["quality"]["confidence"], "low")
+        self.assertEqual(minimized["identity_result"]["evidence_strength"], "weak")
+        self.assertEqual(minimized["identity_result"]["evidence_coverage"], "partial")
+        self.assertIn("identity_holder_name:ocr_suspected", minimized["identity_result"]["ambiguity_flags"])
+
     def test_response_payload_produces_unique_stable_entity_ids(self):
         result = FinalUBOResult.model_validate(
             {
