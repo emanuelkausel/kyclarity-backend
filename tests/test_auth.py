@@ -29,6 +29,7 @@ from config.jurisdictions import JURISDICTIONS_CONFIG
 from parsers import share_capital as share_capital_parser
 from schemas import ChunkExtractionResult, Entity, FinalUBOResult, Relationship, UBOAnalysis
 from services.auth_service import get_auth_observability_snapshot, validate_auth_configuration
+from services import extraction_service as extraction_service_module
 from services.postprocess_service import (
     _condense_organigram_graph,
     _is_organigram_like_document,
@@ -3547,9 +3548,21 @@ class ExtractHardeningTests(unittest.TestCase):
         finally:
             main.PRIVACY_STRICT_MINIMIZATION = original_value
 
-        self.assertGreaterEqual(len(selected), 4)
+        self.assertGreaterEqual(len(selected), 6)
         self.assertTrue(all(page.page == 1 for page in selected))
         self.assertTrue(all(page.data_url.startswith("data:image/") for page in selected))
+
+    def test_build_upstream_task_profile_uses_chart_specific_timeout_profile(self):
+        profile = extraction_service_module._build_upstream_task_profile(
+            pipeline="vision",
+            strategy="single_call",
+            has_visual_pages=True,
+            document_class="organigram_or_structure_chart",
+        )
+
+        self.assertEqual(profile["timeout_profile"], "multimodal_chart_async")
+        self.assertEqual(profile["execution_mode"], "sequential_chart_tiles")
+        self.assertGreaterEqual(profile["timeout_seconds"], 140)
 
     def test_build_single_call_input_excludes_source_metadata_by_default(self):
         original_value = main.OPENAI_INCLUDE_SOURCE_METADATA

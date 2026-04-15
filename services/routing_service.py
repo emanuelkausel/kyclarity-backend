@@ -648,9 +648,12 @@ def prepare_visual_pages_for_llm(
     if chart_like:
         tiled_pages: list = []
         for visual_page in selected_pages[:2]:
-            tiled_pages.extend(build_visual_page_tiles(visual_page))
+            # Dense charts time out most often when each tile still contains too
+            # much of the original page. A 3x2 split keeps labels legible while
+            # reducing the amount of structure each multimodal call must solve.
+            tiled_pages.extend(build_visual_page_tiles(visual_page, rows=3, cols=2, overlap_ratio=0.06))
         if tiled_pages:
-            selected_pages = tiled_pages[:max(len(selected_pages) * 4, 4)]
+            selected_pages = tiled_pages[:max(len(selected_pages) * 6, 6)]
             log_event(
                 logging.INFO,
                 (

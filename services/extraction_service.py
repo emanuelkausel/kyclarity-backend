@@ -102,10 +102,27 @@ from services.routing_service import (
 from services.upload_service import read_upload_bytes, validate_upload
 
 
-def _build_upstream_task_profile(*, pipeline: str, strategy: str, has_visual_pages: bool) -> dict[str, Any]:
+def _build_upstream_task_profile(
+    *,
+    pipeline: str,
+    strategy: str,
+    has_visual_pages: bool,
+    document_class: str | None = None,
+) -> dict[str, Any]:
     """Tune retries/timeouts by task shape instead of one global upstream policy."""
 
     if has_visual_pages:
+        if document_class == "organigram_or_structure_chart":
+            # Dense ownership charts are the one case where a slightly larger
+            # async-only timeout budget is justified. We keep the scope narrow
+            # so ordinary multimodal traffic does not silently slow down.
+            return {
+                "timeout_seconds": max(OPENAI_TIMEOUT_SECONDS, 140),
+                "max_transport_retries": 1,
+                "max_validation_retries": 0,
+                "timeout_profile": "multimodal_chart_async",
+                "execution_mode": "sequential_chart_tiles",
+            }
         return {
             "timeout_seconds": max(OPENAI_TIMEOUT_SECONDS, 90),
             "max_transport_retries": 1,
@@ -793,12 +810,14 @@ async def execute_structured_extraction_call(
     step: str,
     pipeline: str,
     strategy: str,
+    document_class: str | None = None,
 ) -> ChunkExtractionResult:
     """Execute one multimodal extraction call with timeout-risk observability."""
     task_profile = _build_upstream_task_profile(
         pipeline=pipeline,
         strategy=strategy,
         has_visual_pages=bool(visual_pages),
+        document_class=document_class,
     )
     timeout_risk = estimate_multimodal_timeout_risk(
         text_input=input_text,
@@ -858,6 +877,7 @@ async def process_single_document_call(
             step="llm_single",
             pipeline=pipeline,
             strategy=strategy,
+            document_class=document_class,
         )
     else:
         per_call_visual_limit = (
@@ -865,6 +885,11 @@ async def process_single_document_call(
             if pipeline == "vision"
             else MAX_VISUAL_PAGES_PER_CALL
         )
+        if document_class == "organigram_or_structure_chart":
+            # Chart-like documents remain the most timeout-prone multimodal
+            # inputs. Forcing one tile per request trades throughput for a much
+            # more predictable async execution path.
+            per_call_visual_limit = 1
         batch_size = min(
             per_call_visual_limit,
             MAX_VISUAL_PAGES_HYBRID if pipeline == "hybrid" else MAX_VISUAL_PAGES_VISION,
@@ -884,6 +909,7 @@ async def process_single_document_call(
                                 step="llm_single",
                                 pipeline=pipeline,
                                 strategy=strategy,
+                                document_class=document_class,
                             )
                         )
                     except UpstreamServiceError as exc:
@@ -907,6 +933,7 @@ async def process_single_document_call(
                                         step="llm_single",
                                         pipeline=pipeline,
                                         strategy=strategy,
+                                        document_class=document_class,
                                     )
                                 )
                             continue
@@ -960,6 +987,7 @@ async def process_single_document_call(
                             step="llm_single",
                             pipeline="text",
                             strategy="single_call",
+                            document_class=document_class,
                         )
                     break
                 raise
