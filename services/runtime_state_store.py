@@ -24,6 +24,7 @@ from typing import Any
 from config.runtime import (
     AUTH_RATE_LIMIT_WINDOW_SECONDS,
     IS_PRODUCTION_DEFAULT,
+    JOB_CLAIM_TTL_SECONDS,
     JOB_RETENTION_COMPLETED_SECONDS,
     JOB_RETENTION_FAILED_SECONDS,
     JOB_RETENTION_TIMED_OUT_SECONDS,
@@ -154,6 +155,18 @@ class RuntimeStateStore(ABC):
 
     @abstractmethod
     def job_delete(self, job_id: str) -> None:
+        raise NotImplementedError
+
+    @abstractmethod
+    def claim_next_job(self, *, worker_id: str, claim_ttl_seconds: float) -> dict[str, Any] | None:
+        raise NotImplementedError
+
+    @abstractmethod
+    def extend_job_claim(self, *, job_id: str, worker_id: str, claim_ttl_seconds: float) -> bool:
+        raise NotImplementedError
+
+    @abstractmethod
+    def release_job_claim(self, *, job_id: str, worker_id: str) -> None:
         raise NotImplementedError
 
     @abstractmethod
@@ -300,6 +313,62 @@ class SQLiteRuntimeStateStore(RuntimeStateStore):
                     (self._request_index_key(row["client_id"], row["request_id"]),),
                 )
             self._conn.commit()
+
+    def claim_next_job(self, *, worker_id: str, claim_ttl_seconds: float) -> dict[str, Any] | None:
+        self.purge_expired()
+        now = time.time()
+        claim_expires_at = datetime.fromtimestamp(now + claim_ttl_seconds, tz=timezone.utc).replace(microsecond=0).isoformat()
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT payload_json FROM jobs WHERE status IN ('queued', 'processing')"
+            ).fetchall()
+            payloads = sorted((json.loads(row["payload_json"]) for row in rows), key=lambda payload: str(payload.get("created_at") or ""))
+            for payload in payloads:
+                status = str(payload.get("status") or "")
+                current_claim_expiry = payload.get("claim_expires_at")
+                if status == "processing" and current_claim_expiry:
+                    try:
+                        if datetime.fromisoformat(str(current_claim_expiry)).timestamp() > now:
+                            continue
+                    except ValueError:
+                        pass
+                payload["status"] = "processing"
+                payload["claimed_by"] = worker_id
+                payload["claim_expires_at"] = claim_expires_at
+                if not payload.get("started_at"):
+                    payload["started_at"] = datetime.fromtimestamp(now, tz=timezone.utc).replace(microsecond=0).isoformat()
+                payload["updated_at"] = datetime.fromtimestamp(now, tz=timezone.utc).replace(microsecond=0).isoformat()
+                self._write_job(payload)
+                return payload
+        return None
+
+    def extend_job_claim(self, *, job_id: str, worker_id: str, claim_ttl_seconds: float) -> bool:
+        self.purge_expired()
+        now = time.time()
+        with self._lock:
+            row = self._conn.execute("SELECT payload_json FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+            if not row:
+                return False
+            payload = json.loads(row["payload_json"])
+            if payload.get("claimed_by") != worker_id or payload.get("status") != "processing":
+                return False
+            payload["claim_expires_at"] = datetime.fromtimestamp(now + claim_ttl_seconds, tz=timezone.utc).replace(microsecond=0).isoformat()
+            payload["updated_at"] = datetime.fromtimestamp(now, tz=timezone.utc).replace(microsecond=0).isoformat()
+            self._write_job(payload)
+            return True
+
+    def release_job_claim(self, *, job_id: str, worker_id: str) -> None:
+        self.purge_expired()
+        with self._lock:
+            row = self._conn.execute("SELECT payload_json FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+            if not row:
+                return
+            payload = json.loads(row["payload_json"])
+            if payload.get("claimed_by") != worker_id:
+                return
+            payload["claimed_by"] = None
+            payload["claim_expires_at"] = None
+            self._write_job(payload)
 
     def set_request_job_index(self, client_id: str, request_id: str, job_id: str) -> None:
         # The jobs table is the source of truth; the kv entry keeps compatibility
@@ -614,6 +683,112 @@ class RedisRuntimeStateStore(RuntimeStateStore):
         if payload:
             self.delete_request_job_index(payload["client_id"], payload["request_id"])
         self.delete(self._job_key(job_id))
+
+    def claim_next_job(self, *, worker_id: str, claim_ttl_seconds: float) -> dict[str, Any] | None:
+        now = time.time()
+        claim_expires_at = datetime.fromtimestamp(now + claim_ttl_seconds, tz=timezone.utc).replace(microsecond=0).isoformat()
+        try:
+            candidates: list[tuple[str, dict[str, Any]]] = []
+            for key in self.redis.scan_iter(match=f"{self._ns('job')}:*"):
+                raw = self.redis.get(key)
+                if not raw:
+                    continue
+                payload = json.loads(raw)
+                if payload.get("status") not in {"queued", "processing"}:
+                    continue
+                candidates.append((key, payload))
+            candidates.sort(key=lambda item: item[1].get("created_at") or "")
+            for key, payload in candidates:
+                current_status = payload.get("status")
+                current_claim_expiry = payload.get("claim_expires_at")
+                if current_status == "processing" and current_claim_expiry:
+                    try:
+                        if datetime.fromisoformat(str(current_claim_expiry)).timestamp() > now:
+                            continue
+                    except ValueError:
+                        pass
+                with self.redis.pipeline() as pipe:
+                    pipe.watch(key)
+                    latest_raw = pipe.get(key)
+                    if not latest_raw:
+                        pipe.reset()
+                        continue
+                    latest = json.loads(latest_raw)
+                    latest_status = latest.get("status")
+                    latest_claim_expiry = latest.get("claim_expires_at")
+                    if latest_status == "processing" and latest_claim_expiry:
+                        try:
+                            if datetime.fromisoformat(str(latest_claim_expiry)).timestamp() > now:
+                                pipe.reset()
+                                continue
+                        except ValueError:
+                            pass
+                    latest["status"] = "processing"
+                    latest["claimed_by"] = worker_id
+                    latest["claim_expires_at"] = claim_expires_at
+                    latest["updated_at"] = datetime.fromtimestamp(now, tz=timezone.utc).replace(microsecond=0).isoformat()
+                    if not latest.get("started_at"):
+                        latest["started_at"] = latest["updated_at"]
+                    pipe.multi()
+                    ttl = int(self.redis.ttl(key))
+                    pipe.set(key, json.dumps(latest, ensure_ascii=True))
+                    if ttl > 0:
+                        pipe.expire(key, ttl)
+                    pipe.execute()
+                    return latest
+        except (RedisError, WatchError) as exc:  # pragma: no cover
+            raise RuntimeStateUnavailableError("Redis runtime state backend unavailable.") from exc
+        return None
+
+    def extend_job_claim(self, *, job_id: str, worker_id: str, claim_ttl_seconds: float) -> bool:
+        key = self._ns(self._job_key(job_id))
+        now = time.time()
+        try:
+            with self.redis.pipeline() as pipe:
+                pipe.watch(key)
+                raw = pipe.get(key)
+                if not raw:
+                    pipe.reset()
+                    return False
+                payload = json.loads(raw)
+                if payload.get("claimed_by") != worker_id or payload.get("status") != "processing":
+                    pipe.reset()
+                    return False
+                payload["claim_expires_at"] = datetime.fromtimestamp(now + claim_ttl_seconds, tz=timezone.utc).replace(microsecond=0).isoformat()
+                payload["updated_at"] = datetime.fromtimestamp(now, tz=timezone.utc).replace(microsecond=0).isoformat()
+                ttl = int(self.redis.ttl(key))
+                pipe.multi()
+                pipe.set(key, json.dumps(payload, ensure_ascii=True))
+                if ttl > 0:
+                    pipe.expire(key, ttl)
+                pipe.execute()
+                return True
+        except (RedisError, WatchError) as exc:  # pragma: no cover
+            raise RuntimeStateUnavailableError("Redis runtime state backend unavailable.") from exc
+
+    def release_job_claim(self, *, job_id: str, worker_id: str) -> None:
+        key = self._ns(self._job_key(job_id))
+        try:
+            with self.redis.pipeline() as pipe:
+                pipe.watch(key)
+                raw = pipe.get(key)
+                if not raw:
+                    pipe.reset()
+                    return
+                payload = json.loads(raw)
+                if payload.get("claimed_by") != worker_id:
+                    pipe.reset()
+                    return
+                payload["claimed_by"] = None
+                payload["claim_expires_at"] = None
+                ttl = int(self.redis.ttl(key))
+                pipe.multi()
+                pipe.set(key, json.dumps(payload, ensure_ascii=True))
+                if ttl > 0:
+                    pipe.expire(key, ttl)
+                pipe.execute()
+        except (RedisError, WatchError) as exc:  # pragma: no cover
+            raise RuntimeStateUnavailableError("Redis runtime state backend unavailable.") from exc
 
     def set_request_job_index(self, client_id: str, request_id: str, job_id: str) -> None:
         self.set_with_ttl(self._request_index_key(client_id, request_id), job_id, 86400.0)

@@ -1,4 +1,10 @@
-"""Durable async job state and retention helpers."""
+"""Durable async job state and retention helpers.
+
+Jobs remain metadata-only in durable state, but queued job execution now relies
+on a short-lived local spool. That lets the backend resume queued work after a
+restart without storing extraction outputs or raw documents in the DB/runtime
+store itself.
+"""
 
 from __future__ import annotations
 
@@ -80,30 +86,32 @@ def validate_job_transition(current_status: str, next_status: str) -> None:
 
 
 def reconcile_incomplete_jobs() -> int:
-    """Mark active jobs as interrupted on startup.
-
-    The backend intentionally does not persist raw uploads or full extraction
-    context, so restart-safe behavior must be explicit: unfinished jobs are
-    failed honestly instead of being left in a stale running state.
-    """
+    """Requeue interrupted jobs when their short-lived spool is still present."""
 
     reconciled = 0
     for job in list(iter_active_jobs()):
         if job.status not in ACTIVE_JOB_STATUSES:
             continue
-        update_job(
-            job,
-            status=JOB_STATUS_INTERRUPTED,
-            last_error={
-                "code": "processing_interrupted",
-                "message": "Processing was interrupted before completion.",
-                "stage": "pipeline",
-                "type": "interrupted",
-                "details": "The worker stopped before the job completed; resubmit the request if a fresh result is required.",
-                "failure_category": "runtime_interruption",
-                "retryable": True,
-            },
-        )
+        if job.spool_path:
+            job.status = JOB_STATUS_QUEUED
+            job.updated_at = utc_now_iso()
+            job.claimed_by = None
+            job.claim_expires_at = None
+            persist_job(job)
+        else:
+            update_job(
+                job,
+                status=JOB_STATUS_INTERRUPTED,
+                last_error={
+                    "code": "processing_interrupted",
+                    "message": "Processing was interrupted before completion.",
+                    "stage": "pipeline",
+                    "type": "interrupted",
+                    "details": "The worker stopped before the job completed and the job spool was unavailable.",
+                    "failure_category": "runtime_interruption",
+                    "retryable": True,
+                },
+            )
         if job.concurrency_token:
             from services.auth_service import release_concurrent_job_slot
 
@@ -218,6 +226,9 @@ def job_from_payload(payload: dict[str, Any]) -> ExtractionJob:
         result=payload.get("result"),
         last_error=payload.get("last_error"),
         concurrency_token=payload.get("concurrency_token"),
+        spool_path=payload.get("spool_path"),
+        claimed_by=payload.get("claimed_by"),
+        claim_expires_at=payload.get("claim_expires_at"),
     )
 
 
@@ -254,6 +265,19 @@ def create_job(job: ExtractionJob) -> ExtractionJob:
 
 def delete_job(job_id: str) -> None:
     get_runtime_state_store().job_delete(job_id)
+
+
+def claim_next_job(*, worker_id: str, claim_ttl_seconds: float) -> ExtractionJob | None:
+    payload = get_runtime_state_store().claim_next_job(worker_id=worker_id, claim_ttl_seconds=claim_ttl_seconds)
+    return job_from_payload(payload) if payload else None
+
+
+def extend_job_claim(*, job_id: str, worker_id: str, claim_ttl_seconds: float) -> bool:
+    return get_runtime_state_store().extend_job_claim(job_id=job_id, worker_id=worker_id, claim_ttl_seconds=claim_ttl_seconds)
+
+
+def release_job_claim(*, job_id: str, worker_id: str) -> None:
+    get_runtime_state_store().release_job_claim(job_id=job_id, worker_id=worker_id)
 
 
 def update_job(

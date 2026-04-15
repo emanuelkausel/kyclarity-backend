@@ -153,6 +153,56 @@ class RuntimeStateStoreTests(unittest.TestCase):
         self.assertEqual(reloaded.consecutive_failures, 3)
         self.assertEqual(reloaded.last_error_type, "timeout")
 
+    def test_claim_next_job_and_extend_claim(self):
+        store = self._install_store()
+        create_job(
+            ExtractionJob(
+                job_id="job-claim",
+                client_id="client-a",
+                request_id="req-claim",
+                status="queued",
+                created_at="2026-04-15T10:00:00+00:00",
+                updated_at="2026-04-15T10:00:00+00:00",
+                files=["scan.pdf"],
+                spool_path="/tmp/spool/job-claim",
+            )
+        )
+
+        claimed = store.claim_next_job(worker_id="worker-1", claim_ttl_seconds=60.0)
+        self.assertIsNotNone(claimed)
+        self.assertEqual(claimed["status"], "processing")
+        self.assertEqual(claimed["claimed_by"], "worker-1")
+        self.assertTrue(store.extend_job_claim(job_id="job-claim", worker_id="worker-1", claim_ttl_seconds=60.0))
+        store.release_job_claim(job_id="job-claim", worker_id="worker-1")
+        released = get_job("job-claim")
+        self.assertIsNotNone(released)
+        self.assertIsNone(released.claimed_by)
+
+    def test_reconcile_incomplete_jobs_requeues_when_spool_exists(self):
+        self._install_store()
+        create_job(
+            ExtractionJob(
+                job_id="job-requeue",
+                client_id="client-a",
+                request_id="req-requeue",
+                status="processing",
+                created_at="2026-04-15T10:00:00+00:00",
+                updated_at="2026-04-15T10:00:00+00:00",
+                files=["scan.pdf"],
+                spool_path="/tmp/spool/job-requeue",
+                concurrency_token="slot-1",
+                claimed_by="worker-1",
+                claim_expires_at="2026-04-15T10:05:00+00:00",
+            )
+        )
+
+        reconciled = reconcile_incomplete_jobs()
+        self.assertEqual(reconciled, 1)
+        reloaded_job = get_job("job-requeue")
+        self.assertIsNotNone(reloaded_job)
+        self.assertEqual(reloaded_job.status, "queued")
+        self.assertIsNone(reloaded_job.claimed_by)
+
     def test_auth_enforcement_fails_closed_when_state_store_unavailable(self):
         principal = AuthPrincipal(
             client_id="client-a",

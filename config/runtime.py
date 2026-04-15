@@ -80,6 +80,11 @@ AUTH_RATE_LIMIT_WINDOW_SECONDS = float(os.getenv("AUTH_RATE_LIMIT_WINDOW_SECONDS
 UPSTREAM_FAILURE_THRESHOLD = int(os.getenv("UPSTREAM_FAILURE_THRESHOLD", "3"))
 UPSTREAM_CIRCUIT_OPEN_SECONDS = float(os.getenv("UPSTREAM_CIRCUIT_OPEN_SECONDS", "30"))
 JOB_PROCESSING_TIMEOUT_SECONDS = float(os.getenv("JOB_PROCESSING_TIMEOUT_SECONDS", "240"))
+JOB_WORKER_ENABLED = env_flag("JOB_WORKER_ENABLED", True)
+JOB_WORKER_POLL_SECONDS = float(os.getenv("JOB_WORKER_POLL_SECONDS", "0.1"))
+JOB_CLAIM_TTL_SECONDS = float(os.getenv("JOB_CLAIM_TTL_SECONDS", str(max(JOB_PROCESSING_TIMEOUT_SECONDS + 30.0, 300.0))))
+JOB_CLAIM_HEARTBEAT_SECONDS = float(os.getenv("JOB_CLAIM_HEARTBEAT_SECONDS", "30"))
+JOB_SPOOL_DIR = os.getenv("JOB_SPOOL_DIR", os.path.join(str(os.getcwd()), "tmp", "job_spool")).strip()
 PRIVACY_STRICT_MINIMIZATION = env_flag("PRIVACY_STRICT_MINIMIZATION", IS_PRODUCTION_DEFAULT)
 PRIVACY_ENABLE_PSEUDONYMIZATION = env_flag("PRIVACY_ENABLE_PSEUDONYMIZATION", False)
 # Source filenames and local provenance metadata do not materially improve
@@ -494,6 +499,9 @@ class ExtractionJob:
     result: dict[str, Any] | None = None
     last_error: dict[str, Any] | None = None
     concurrency_token: str | None = None
+    spool_path: str | None = None
+    claimed_by: str | None = None
+    claim_expires_at: str | None = None
 
 
 @dataclass

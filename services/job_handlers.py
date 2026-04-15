@@ -2,7 +2,8 @@
 
 The underlying job state lives in ``services.job_service``. This module owns
 request-bound orchestration so API routes can depend on explicit job handlers
-without importing a broader backend facade.
+without importing a broader backend facade. Actual job execution is handled by
+the background worker after the request returns.
 """
 
 from __future__ import annotations
@@ -31,6 +32,9 @@ from services.job_service import (
     utc_now_iso,
 )
 from services.openai_service import UpstreamServiceError
+from services.job_spool_service import create_job_spool
+from services.job_spool_service import purge_job_spool
+from services.job_worker import ensure_job_worker_started
 from services.runtime_state_store import RuntimeStateUnavailableError
 from services.upload_service import read_upload_bytes, validate_upload
 
@@ -134,7 +138,7 @@ async def process_extraction_job(job_id: str, file_payloads: list[UploadedFilePa
 
 
 async def create_job(request: Request, files: list[UploadFile]):
-    """Create one in-memory extraction job for the authenticated client."""
+    """Create one queued extraction job for the authenticated client."""
 
     from services.auth_service import acquire_concurrent_job_slot
 
@@ -147,6 +151,7 @@ async def create_job(request: Request, files: list[UploadFile]):
         raise HTTPException(status_code=500, detail="Authenticated client context missing.")
     concurrency_token = acquire_concurrent_job_slot(principal, request=request)
     file_payloads: list[UploadedFilePayload] = []
+    spool_path: str | None = None
 
     try:
         existing_job = get_job_by_request(principal.client_id, request_id)
@@ -184,7 +189,13 @@ async def create_job(request: Request, files: list[UploadFile]):
             files=filenames,
             concurrency_token=concurrency_token,
         )
+        spool_path = create_job_spool(job_id, file_payloads)
+        job.spool_path = spool_path
         persist_new_job(job)
+        # Some callers, especially tests and lightweight embeddings, do not
+        # drive the FastAPI lifespan hooks. Start the queue worker lazily on the
+        # first queued submission so jobs do not remain stuck in ``queued``.
+        ensure_job_worker_started()
     except RuntimeStateUnavailableError as exc:
         from services.auth_service import release_concurrent_job_slot
 
@@ -194,6 +205,7 @@ async def create_job(request: Request, files: list[UploadFile]):
         from services.auth_service import release_concurrent_job_slot
 
         release_concurrent_job_slot(client_id=principal.client_id, token=concurrency_token)
+        purge_job_spool(spool_path)
         clear_uploaded_file_payloads(file_payloads)
         raise
     log_event(
@@ -205,7 +217,7 @@ async def create_job(request: Request, files: list[UploadFile]):
         client_id=principal.client_id,
         details={"job_id": job_id, "file_count": len(files)},
     )
-    asyncio.create_task(process_extraction_job(job_id, file_payloads, request_id))
+    clear_uploaded_file_payloads(file_payloads)
     return JSONResponse(serialize_job(job), status_code=202, headers={REQUEST_ID_HEADER: request_id})
 
 

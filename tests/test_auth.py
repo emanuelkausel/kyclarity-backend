@@ -207,6 +207,7 @@ class ExtractHardeningTests(unittest.TestCase):
         )
         os.environ.pop("AUTH_LEGACY_SHARED_KEY_ENABLED", None)
         os.environ.pop("KYCLARITY_API_KEY", None)
+        main.reset_job_worker_state()
         main.reset_auth_runtime_state()
         main.reset_runtime_state_store()
         main.upstream_health_state.clear()
@@ -231,11 +232,13 @@ class ExtractHardeningTests(unittest.TestCase):
     def tearDown(self):
         for patcher in reversed(self.default_patches):
             patcher.stop()
+        self.client.close()
         os.environ.pop("KYCLARITY_SERVICE_CREDENTIALS_JSON", None)
         os.environ.pop("AUTH_LEGACY_SHARED_KEY_ENABLED", None)
         os.environ.pop("AUTH_ALLOW_LEGACY_IN_PRODUCTION", None)
         os.environ.pop("KYCLARITY_API_KEY", None)
         os.environ.pop("ENV", None)
+        main.reset_job_worker_state()
         main.reset_auth_runtime_state()
         main.reset_runtime_state_store()
         main.upstream_health_state.clear()

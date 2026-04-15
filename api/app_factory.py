@@ -14,7 +14,8 @@ from api.runtime import RequestContextMiddleware, startup_event
 from api.routes_extract import router as extract_router
 from api.routes_health import router as health_router
 from api.routes_jobs import router as jobs_router
-from config.runtime import ALLOWED_CORS_ORIGINS, CORS_ALLOW_ALL
+from config.runtime import ALLOWED_CORS_ORIGINS, CORS_ALLOW_ALL, JOB_WORKER_ENABLED
+from services.job_worker import start_job_worker, stop_job_worker
 
 
 @asynccontextmanager
@@ -27,7 +28,11 @@ async def app_lifespan(_: FastAPI):
     """
 
     await startup_event()
+    if JOB_WORKER_ENABLED:
+        start_job_worker()
     yield
+    if JOB_WORKER_ENABLED:
+        await stop_job_worker()
 
 
 def create_app() -> FastAPI:
