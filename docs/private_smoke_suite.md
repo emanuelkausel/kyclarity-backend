@@ -78,12 +78,26 @@ Example:
 
 Paths may be absolute or relative to the dataset file location.
 
+Optional case fields:
+
+- `requires_upstream: true`
+  Mark cases that only produce meaningful results with a configured
+  `OPENAI_API_KEY`. These cases are skipped by default in local baseline runs.
+
 ## Running
 
 Run the default private dataset:
 
 ```bash
 ./venv/bin/python scripts/run_private_smoke_suite.py
+```
+
+This default run includes only locally stable baseline cases.
+
+Include cases that require upstream extraction:
+
+```bash
+./venv/bin/python scripts/run_private_smoke_suite.py --include-upstream-required
 ```
 
 Run one case:
@@ -114,8 +128,9 @@ diffs. Keep any written summaries in ignored local directories.
 ## Recommended Workflow
 
 1. Run the public synthetic eval harness for every code change.
-2. Run the private smoke suite for OCR, scan, routing, or production-regression work.
-3. If a real private case fails:
+2. Run the private smoke suite default baseline for parser-first and deterministic regressions.
+3. Run `--include-upstream-required` only when a valid `OPENAI_API_KEY` is configured and you want product-near coverage for harder scan/structure cases.
+4. If a real private case fails:
    - fix the issue
    - add a synthetic regression case to the public eval suite
    - keep the private case as a smoke test outside git

@@ -34,6 +34,7 @@ from services.extraction_service import extract_payload_from_uploads
 class SmokeCaseResult:
     case_id: str
     passed: bool
+    requires_upstream: bool
     issue_categories: list[str]
     entity_expected: int
     entity_found: int
@@ -134,6 +135,7 @@ def evaluate_smoke_case_payload(case: dict[str, Any], payload: dict[str, Any]) -
     return SmokeCaseResult(
         case_id=case["case_id"],
         passed=not issue_categories,
+        requires_upstream=bool(case.get("requires_upstream", False)),
         issue_categories=sorted(set(issue_categories)),
         entity_expected=sum(entity_expected_counter.values()),
         entity_found=entity_found,
@@ -147,13 +149,25 @@ def evaluate_smoke_case_payload(case: dict[str, Any], payload: dict[str, Any]) -
     )
 
 
-def run_smoke_suite(dataset_path: Path, case_id: str | None = None) -> dict[str, Any]:
+def run_smoke_suite(
+    dataset_path: Path,
+    case_id: str | None = None,
+    *,
+    include_upstream_required: bool = False,
+) -> dict[str, Any]:
     dataset = _load_dataset(dataset_path)
     selected_cases = dataset.get("cases", [])
     if case_id is not None:
         selected_cases = [case for case in selected_cases if case["case_id"] == case_id]
+    elif not include_upstream_required:
+        selected_cases = [case for case in selected_cases if not case.get("requires_upstream", False)]
     if not selected_cases:
-        raise SystemExit(f"No private smoke cases matched for dataset {dataset_path} and case {case_id!r}.")
+        if case_id is not None:
+            raise SystemExit(f"No private smoke cases matched for dataset {dataset_path} and case {case_id!r}.")
+        raise SystemExit(
+            f"No private smoke cases matched for dataset {dataset_path}. "
+            "Use --include-upstream-required to include cases that depend on upstream extraction."
+        )
 
     results: list[SmokeCaseResult] = []
     category_counter: Counter[str] = Counter()
@@ -165,6 +179,7 @@ def run_smoke_suite(dataset_path: Path, case_id: str | None = None) -> dict[str,
 
     summary = {
         "dataset_version": dataset.get("version", "private_smoke_v1"),
+        "include_upstream_required": include_upstream_required,
         "cases_total": len(results),
         "cases_passed": sum(1 for result in results if result.passed),
         "cases_failed": sum(1 for result in results if not result.passed),
@@ -184,6 +199,11 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--case", help="Run only one smoke case by case_id.")
     parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON summary.")
     parser.add_argument(
+        "--include-upstream-required",
+        action="store_true",
+        help="Include cases marked requires_upstream=true. Use this only with a configured OPENAI_API_KEY.",
+    )
+    parser.add_argument(
         "--write-summary",
         help="Optional path for a local JSON summary file. Use only ignored local directories.",
     )
@@ -198,7 +218,11 @@ def main(argv: list[str] | None = None) -> int:
     if not dataset_path.is_absolute():
         dataset_path = repo_root / dataset_path
 
-    summary = run_smoke_suite(dataset_path, case_id=args.case)
+    summary = run_smoke_suite(
+        dataset_path,
+        case_id=args.case,
+        include_upstream_required=args.include_upstream_required,
+    )
 
     if args.write_summary:
         output_path = Path(args.write_summary)

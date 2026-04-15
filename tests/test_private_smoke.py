@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import unittest
 
-from evals.private_smoke import evaluate_smoke_case_payload
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from evals.private_smoke import evaluate_smoke_case_payload, run_smoke_suite
 
 
 class PrivateSmokeTests(unittest.TestCase):
@@ -97,6 +100,53 @@ class PrivateSmokeTests(unittest.TestCase):
                 "target_entity_mismatch",
             ],
         )
+
+    def test_run_smoke_suite_skips_upstream_required_cases_by_default(self):
+        dataset = {
+            "version": "private_smoke_v1",
+            "cases": [
+                {
+                    "case_id": "local_case",
+                    "fixtures": [],
+                    "expectations": {},
+                },
+                {
+                    "case_id": "upstream_case",
+                    "fixtures": [],
+                    "expectations": {},
+                    "requires_upstream": True,
+                },
+            ],
+        }
+        with TemporaryDirectory() as tmp_dir:
+            dataset_path = Path(tmp_dir) / "smoke_cases.json"
+            dataset_path.write_text(
+                __import__("json").dumps(dataset),
+                encoding="utf-8",
+            )
+
+            import evals.private_smoke as private_smoke
+
+            original_run_case = private_smoke._run_case
+            private_smoke._run_case = lambda case, _dataset_path: {
+                "graph": {"target_entity_id": None},
+                "entities": [],
+                "relationships": [],
+                "ubo_analysis": {"target_entity": None, "ubo_list": []},
+            }
+            try:
+                summary = run_smoke_suite(dataset_path)
+                self.assertEqual(summary["cases_total"], 1)
+                self.assertEqual(summary["results"][0]["case_id"], "local_case")
+
+                full_summary = run_smoke_suite(dataset_path, include_upstream_required=True)
+                self.assertEqual(full_summary["cases_total"], 2)
+                self.assertEqual(
+                    {result["case_id"] for result in full_summary["results"]},
+                    {"local_case", "upstream_case"},
+                )
+            finally:
+                private_smoke._run_case = original_run_case
 
 
 if __name__ == "__main__":
