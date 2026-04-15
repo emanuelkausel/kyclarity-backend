@@ -505,7 +505,6 @@ def _organigram_filename_tokens(segments: list[Any]) -> set[str]:
         "ownership",
         "owners",
         "partners",
-        "group",
         "struktur",
         "holding",
         "overview",
@@ -759,6 +758,46 @@ def _condense_organigram_graph(
     if not retained_relationships:
         return entities, relationships, focus_target.name
     return retained_entities, retained_relationships, focus_target.name if (use_focus_component or filename_hinted_target) else None
+
+
+def _assess_organigram_graph_quality(
+    entities: list[Entity],
+    relationships: list[Relationship],
+    segments: list[Any],
+    *,
+    focus_target_name: str | None,
+) -> list[str]:
+    """Flag chart reconstructions that remain too thin to look complete.
+
+    Large ownership charts are the easiest place for the backend to return a
+    visually clean but weakly supported graph. We therefore add explicit
+    ambiguity markers when the retained chart component lacks a meaningful
+    ownership chain or when the selected focus target is only weakly anchored.
+    """
+
+    if not _is_organigram_like_document(segments, relationships):
+        return []
+
+    ownership_relationships = [
+        relationship for relationship in relationships if relationship.relationship_type == "owns"
+    ]
+    structural_relationships = [
+        relationship for relationship in relationships if _is_structural_relationship(relationship.relationship_type)
+    ]
+    company_entities = [entity for entity in entities if entity.entity_type in {"company", "foundation", "trust"}]
+    chart_notes: list[str] = []
+
+    if len(structural_relationships) < 2 or len(company_entities) < 2:
+        chart_notes.append("chart:graph_sparse")
+    if len(ownership_relationships) < 2:
+        chart_notes.append("chart:ownership_chain_partial")
+    if focus_target_name:
+        focus_key = canonicalize_name(focus_target_name)
+        if not any(canonicalize_name(relationship.to_entity_name) == focus_key for relationship in structural_relationships):
+            chart_notes.append("chart:focus_target_weakly_supported")
+    elif ownership_relationships:
+        chart_notes.append("chart:focus_target_unresolved")
+    return sorted(set(chart_notes))
 
 
 def build_response_payload(result: FinalUBOResult) -> dict[str, Any]:
@@ -1154,6 +1193,12 @@ def post_process_final_output(
         capital_evidence,
         [*ambiguities, *normalization_notes, *validation_notes, *dedupe_notes, *materialization_notes],
     )
+    chart_quality_notes = _assess_organigram_graph_quality(
+        merged_entities,
+        merged_relationships,
+        segments,
+        focus_target_name=chart_target_name,
+    )
     ubo_notes = list(ubo_analysis.notes)
     ubo_notes.extend(normalization_notes)
     ubo_notes.extend(validation_notes)
@@ -1169,6 +1214,9 @@ def post_process_final_output(
         ubo_analysis = ubo_analysis.model_copy(
             update={"notes": sorted(set(note for note in ubo_notes if note))}
         )
+    if chart_quality_notes:
+        unresolved_ambiguities = sorted(set([*ubo_analysis.unresolved_ambiguities, *chart_quality_notes]))
+        ubo_analysis = ubo_analysis.model_copy(update={"unresolved_ambiguities": unresolved_ambiguities})
     if chart_target_name and ubo_analysis.target_entity != chart_target_name:
         ubo_analysis = ubo_analysis.model_copy(update={"target_entity": chart_target_name})
     return FinalUBOResult(

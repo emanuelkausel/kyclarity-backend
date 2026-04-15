@@ -230,3 +230,52 @@ class UncertaintyContractTests(unittest.TestCase):
         self.assertEqual(payload["quality"]["evidence_strength"], "weak")
         self.assertEqual(payload["quality"]["evidence_coverage"], "partial")
         self.assertIn("ubo:fallback_only", payload["quality"]["ambiguity_flags"])
+
+    def test_post_process_downgrades_sparse_organigram_graph(self):
+        final_output = FinalUBOResult(
+            entities=[
+                sample_entity(entity_id="company-1", name="IMFARR Beteiligungs GmbH"),
+                sample_entity(entity_id="company-2", name="ACF Privatstiftung", entity_type="foundation"),
+                sample_entity(entity_id="person-1", entity_type="person", name="Nemat Farrokhnia"),
+            ],
+            relationships=[
+                sample_relationship(
+                    relationship_id="rel-1",
+                    from_name="Nemat Farrokhnia",
+                    to_name="ACF Privatstiftung",
+                    relationship_type="foundation_board_member_of",
+                    confidence="high",
+                ),
+                sample_relationship(
+                    relationship_id="rel-2",
+                    from_name="ACF Privatstiftung",
+                    to_name="IMFARR Beteiligungs GmbH",
+                    relationship_type="owns",
+                    ownership_percent=100.0,
+                    confidence="high",
+                ),
+            ],
+            ubo_analysis=UBOAnalysis(
+                target_entity=None,
+                ubo_list=[],
+                ownership_ubos=[],
+                foundation_ubos=[],
+                control_ubos=[],
+                fallback_ubos=[],
+                chains=[],
+                notes=[],
+                unresolved_ambiguities=[],
+            ),
+        )
+
+        processed = post_process_final_output(
+            final_output,
+            [type("Segment", (), {"source_file": "Struktur IMFARR Group.pdf", "page": 1, "text": "Group structure organigram"})()],
+            [],
+        )
+        payload = build_response_payload(processed)
+
+        self.assertEqual(payload["quality"]["confidence"], "low")
+        self.assertEqual(payload["quality"]["evidence_strength"], "weak")
+        self.assertEqual(payload["quality"]["evidence_coverage"], "partial")
+        self.assertIn("chart:ownership_chain_partial", payload["quality"]["ambiguity_flags"])
