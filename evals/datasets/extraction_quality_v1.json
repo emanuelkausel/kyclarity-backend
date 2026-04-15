@@ -1,0 +1,734 @@
+{
+  "dataset_id": "synthetic-extraction-quality",
+  "dataset_version": "v2",
+  "description": "Synthetic gold cases for extraction quality evaluation.",
+  "default_ownership_tolerance_pct": 0.01,
+  "cases": [
+    {
+      "case_id": "capital_company_ownership",
+      "description": "Straightforward capital company ownership, target resolution, and UBO derivation.",
+      "fixtures": [
+        {
+          "path": "evals/fixtures/inputs/capital_company_register.txt",
+          "content_type": "text/plain"
+        }
+      ],
+      "metadata": {
+        "jurisdiction": "AT",
+        "document_type": "shareholder_list"
+      },
+      "expectations": {
+        "target_entity": "Sample Holdings GmbH",
+        "entities": [
+          {
+            "type": "address",
+            "name": "Sample Street 1, 1010 Example City",
+            "address": "Sample Street 1, 1010 Example City"
+          },
+          {
+            "type": "company",
+            "name": "Alpha Ventures GmbH"
+          },
+          {
+            "type": "company",
+            "name": "Sample Holdings GmbH",
+            "address": "Sample Street 1, 1010 Example City"
+          },
+          {
+            "type": "person",
+            "name": "Sam Taylor"
+          }
+        ],
+        "relationships": [
+          {
+            "type": "managing_director_of",
+            "from": "Sam Taylor",
+            "to": "Sample Holdings GmbH"
+          },
+          {
+            "type": "owns",
+            "from": "Alpha Ventures GmbH",
+            "to": "Sample Holdings GmbH",
+            "ownership_percent": 66.6667
+          },
+          {
+            "type": "owns",
+            "from": "Sam Taylor",
+            "to": "Sample Holdings GmbH",
+            "ownership_percent": 33.3333
+          },
+          {
+            "type": "registered_at",
+            "from": "Sample Holdings GmbH",
+            "to": "Sample Street 1, 1010 Example City"
+          }
+        ],
+        "ubos": [
+          {
+            "person_name": "Sam Taylor",
+            "total_effective_ownership_percent": 33.3333
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "alias_person_dedupe",
+      "description": "Duplicate/alias handling should merge a fuzzy shareholder name into one person entity and ownership edge.",
+      "fixtures": [
+        {
+          "path": "evals/fixtures/inputs/alias_person_register.txt",
+          "content_type": "text/plain"
+        }
+      ],
+      "metadata": {
+        "jurisdiction": "AT",
+        "document_type": "shareholder_list"
+      },
+      "expectations": {
+        "target_entity": "Northwind Example GmbH",
+        "entities": [
+          {
+            "type": "address",
+            "name": "Example Park 9, 1000 Example City",
+            "address": "Example Park 9, 1000 Example City"
+          },
+          {
+            "type": "company",
+            "name": "Northwind Example GmbH",
+            "address": "Example Park 9, 1000 Example City"
+          },
+          {
+            "type": "person",
+            "name": "Casey Example"
+          }
+        ],
+        "relationships": [
+          {
+            "type": "managing_director_of",
+            "from": "Casey Example",
+            "to": "Northwind Example GmbH"
+          },
+          {
+            "type": "owns",
+            "from": "Casey Example",
+            "to": "Northwind Example GmbH",
+            "ownership_percent": 100.0
+          },
+          {
+            "type": "registered_at",
+            "from": "Northwind Example GmbH",
+            "to": "Example Park 9, 1000 Example City"
+          }
+        ],
+        "ubos": [
+          {
+            "person_name": "Casey Example",
+            "total_effective_ownership_percent": 100.0
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "partnership_register_roles",
+      "description": "Partnership register should preserve role edges and target entity without inventing ownership percentages.",
+      "fixtures": [
+        {
+          "path": "evals/fixtures/inputs/partnership_register.txt",
+          "content_type": "text/plain"
+        }
+      ],
+      "metadata": {
+        "jurisdiction": "DE",
+        "document_type": "partnership_register"
+      },
+      "expectations": {
+        "target_entity": "Sample Trading GmbH & Co KG",
+        "entities": [
+          {
+            "type": "address",
+            "name": "Example Lane 5, 1040 Example City",
+            "address": "Example Lane 5, 1040 Example City"
+          },
+          {
+            "type": "company",
+            "name": "Sample Trading GmbH & Co KG",
+            "address": "Example Lane 5, 1040 Example City"
+          }
+        ],
+        "relationships": [
+          {
+            "type": "general_partner_of",
+            "from": "Compass Verwaltungs GmbH",
+            "to": "Sample Trading GmbH & Co KG"
+          },
+          {
+            "type": "limited_partner_of",
+            "from": "Morgan Reed",
+            "to": "Sample Trading GmbH & Co KG"
+          },
+          {
+            "type": "registered_at",
+            "from": "Sample Trading GmbH & Co KG",
+            "to": "Example Lane 5, 1040 Example City"
+          }
+        ],
+        "ubos": []
+      }
+    },
+    {
+      "case_id": "identity_document_exclusion",
+      "description": "Identity document parsing should stay outside target/UBO extraction while still returning deterministic holder/document facts.",
+      "fixtures": [
+        {
+          "path": "evals/fixtures/inputs/identity_document.txt",
+          "content_type": "text/plain"
+        }
+      ],
+      "metadata": {
+        "jurisdiction": "AUT",
+        "document_type": "identity_document"
+      },
+      "expectations": {
+        "target_entity": null,
+        "entities": [
+          {
+            "type": "document",
+            "name": "Austrian Passport X1234567"
+          },
+          {
+            "type": "person",
+            "name": "JORDAN EXAMPLE"
+          }
+        ],
+        "relationships": [],
+        "ubos": []
+      }
+    },
+    {
+      "case_id": "multilingual_capital_sarl",
+      "description": "French capital label with Luxembourg-style SARL ownership should still produce ownership percentages and the correct UBO.",
+      "fixtures": [
+        {
+          "path": "evals/fixtures/inputs/multilingual_sarl_register.txt",
+          "content_type": "text/plain"
+        }
+      ],
+      "metadata": {
+        "jurisdiction": "LU",
+        "document_type": "shareholder_list"
+      },
+      "ignore_predicted_entity_types": [
+        "address"
+      ],
+      "ignore_predicted_relationship_types": [
+        "registered_at"
+      ],
+      "expectations": {
+        "target_entity": "Example Export SARL",
+        "entities": [
+          {
+            "type": "company",
+            "name": "Example Export SARL"
+          },
+          {
+            "type": "company",
+            "name": "Nord Holding SARL"
+          },
+          {
+            "type": "person",
+            "name": "Claire Example"
+          }
+        ],
+        "relationships": [
+          {
+            "type": "managing_director_of",
+            "from": "Claire Example",
+            "to": "Example Export SARL"
+          },
+          {
+            "type": "owns",
+            "from": "Claire Example",
+            "to": "Example Export SARL",
+            "ownership_percent": 75.0
+          },
+          {
+            "type": "owns",
+            "from": "Nord Holding SARL",
+            "to": "Example Export SARL",
+            "ownership_percent": 25.0
+          }
+        ],
+        "ubos": [
+          {
+            "person_name": "Claire Example",
+            "total_effective_ownership_percent": 75.0
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "alias_manager_shareholder_ocr",
+      "description": "A manager line without birth date should still merge with a shareholder row that contains the same person plus a small OCR surname typo.",
+      "fixtures": [
+        {
+          "path": "evals/fixtures/inputs/alias_manager_register.txt",
+          "content_type": "text/plain"
+        }
+      ],
+      "metadata": {
+        "jurisdiction": "AT",
+        "document_type": "shareholder_list",
+        "categories": ["alias", "dedupe", "ownership", "ubo"]
+      },
+      "expectations": {
+        "target_entity": "Clarity Example GmbH",
+        "entities": [
+          {
+            "type": "address",
+            "name": "Signal Road 12, 1030 Example City",
+            "address": "Signal Road 12, 1030 Example City"
+          },
+          {
+            "type": "company",
+            "name": "Clarity Example GmbH",
+            "address": "Signal Road 12, 1030 Example City"
+          },
+          {
+            "type": "company",
+            "name": "River Holding GmbH"
+          },
+          {
+            "type": "person",
+            "name": "Dana Example"
+          }
+        ],
+        "relationships": [
+          {
+            "type": "managing_director_of",
+            "from": "Dana Example",
+            "to": "Clarity Example GmbH"
+          },
+          {
+            "type": "owns",
+            "from": "Dana Example",
+            "to": "Clarity Example GmbH",
+            "ownership_percent": 50.0
+          },
+          {
+            "type": "owns",
+            "from": "River Holding GmbH",
+            "to": "Clarity Example GmbH",
+            "ownership_percent": 50.0
+          },
+          {
+            "type": "registered_at",
+            "from": "Clarity Example GmbH",
+            "to": "Signal Road 12, 1030 Example City"
+          }
+        ],
+        "ubos": [
+          {
+            "person_name": "Dana Example",
+            "total_effective_ownership_percent": 50.0
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "swiss_ag_address_boundary",
+      "description": "Swiss AG register rows should stop address parsing before board-management headings and still attribute the right percentages.",
+      "fixtures": [
+        {
+          "path": "evals/fixtures/inputs/swiss_ag_register.txt",
+          "content_type": "text/plain"
+        }
+      ],
+      "metadata": {
+        "jurisdiction": "CH",
+        "document_type": "shareholder_list",
+        "categories": ["address", "switzerland", "ownership", "ubo"]
+      },
+      "expectations": {
+        "target_entity": "Alpen AG",
+        "entities": [
+          {
+            "type": "address",
+            "name": "Bahnhofstrasse 10, 8001 Zuerich",
+            "address": "Bahnhofstrasse 10, 8001 Zuerich"
+          },
+          {
+            "type": "company",
+            "name": "Alpen AG",
+            "address": "Bahnhofstrasse 10, 8001 Zuerich"
+          },
+          {
+            "type": "company",
+            "name": "Berg Holding AG"
+          },
+          {
+            "type": "person",
+            "name": "Luca Meier"
+          }
+        ],
+        "relationships": [
+          {
+            "type": "owns",
+            "from": "Berg Holding AG",
+            "to": "Alpen AG",
+            "ownership_percent": 70.0
+          },
+          {
+            "type": "owns",
+            "from": "Luca Meier",
+            "to": "Alpen AG",
+            "ownership_percent": 30.0
+          },
+          {
+            "type": "registered_at",
+            "from": "Alpen AG",
+            "to": "Bahnhofstrasse 10, 8001 Zuerich"
+          }
+        ],
+        "ubos": [
+          {
+            "person_name": "Luca Meier",
+            "total_effective_ownership_percent": 30.0
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "mixed_upload_split",
+      "description": "A mixed upload should keep corporate and identity material separated while still returning one safe wrapper result.",
+      "fixtures": [
+        {
+          "path": "evals/fixtures/inputs/capital_company_register.txt",
+          "content_type": "text/plain"
+        },
+        {
+          "path": "evals/fixtures/inputs/identity_document.txt",
+          "content_type": "text/plain"
+        }
+      ],
+      "metadata": {
+        "jurisdiction": "AT",
+        "document_type": "mixed_upload",
+        "categories": ["mixed", "class_separation", "identity", "ownership"]
+      },
+      "expectations": {
+        "target_entity": "Sample Holdings GmbH",
+        "entities": [
+          {
+            "type": "address",
+            "name": "Sample Street 1, 1010 Example City",
+            "address": "Sample Street 1, 1010 Example City"
+          },
+          {
+            "type": "company",
+            "name": "Alpha Ventures GmbH"
+          },
+          {
+            "type": "company",
+            "name": "Sample Holdings GmbH",
+            "address": "Sample Street 1, 1010 Example City"
+          },
+          {
+            "type": "person",
+            "name": "Sam Taylor"
+          },
+          {
+            "type": "document",
+            "name": "Austrian Passport X1234567"
+          },
+          {
+            "type": "person",
+            "name": "JORDAN EXAMPLE"
+          }
+        ],
+        "relationships": [
+          {
+            "type": "managing_director_of",
+            "from": "Sam Taylor",
+            "to": "Sample Holdings GmbH"
+          },
+          {
+            "type": "owns",
+            "from": "Alpha Ventures GmbH",
+            "to": "Sample Holdings GmbH",
+            "ownership_percent": 66.6667
+          },
+          {
+            "type": "owns",
+            "from": "Sam Taylor",
+            "to": "Sample Holdings GmbH",
+            "ownership_percent": 33.3333
+          },
+          {
+            "type": "registered_at",
+            "from": "Sample Holdings GmbH",
+            "to": "Sample Street 1, 1010 Example City"
+          }
+        ],
+        "ubos": [
+          {
+            "person_name": "Sam Taylor",
+            "total_effective_ownership_percent": 33.3333
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "target_with_parent_note",
+      "description": "Parent-company prose should not steal the target away from the subject company that the ownership table actually describes.",
+      "fixtures": [
+        {
+          "path": "evals/fixtures/inputs/target_with_parent_note.txt",
+          "content_type": "text/plain"
+        }
+      ],
+      "metadata": {
+        "jurisdiction": "AT",
+        "document_type": "shareholder_list",
+        "categories": ["target_resolution", "ownership", "ambiguity"]
+      },
+      "expectations": {
+        "target_entity": "Target Example GmbH",
+        "entities": [
+          {
+            "type": "address",
+            "name": "Example Street 7, 1020 Example City",
+            "address": "Example Street 7, 1020 Example City"
+          },
+          {
+            "type": "company",
+            "name": "Orbit Holding GmbH"
+          },
+          {
+            "type": "company",
+            "name": "Target Example GmbH",
+            "address": "Example Street 7, 1020 Example City"
+          },
+          {
+            "type": "person",
+            "name": "Alex Example"
+          },
+          {
+            "type": "person",
+            "name": "Jamie Example"
+          }
+        ],
+        "relationships": [
+          {
+            "type": "managing_director_of",
+            "from": "Alex Example",
+            "to": "Target Example GmbH"
+          },
+          {
+            "type": "owns",
+            "from": "Orbit Holding GmbH",
+            "to": "Target Example GmbH",
+            "ownership_percent": 60.0
+          },
+          {
+            "type": "owns",
+            "from": "Jamie Example",
+            "to": "Target Example GmbH",
+            "ownership_percent": 40.0
+          },
+          {
+            "type": "registered_at",
+            "from": "Target Example GmbH",
+            "to": "Example Street 7, 1020 Example City"
+          }
+        ],
+        "ubos": [
+          {
+            "person_name": "Jamie Example",
+            "total_effective_ownership_percent": 40.0
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "near_same_shareholder_companies",
+      "description": "Near-same company names should remain separate shareholders when both are explicitly listed with different percentages.",
+      "fixtures": [
+        {
+          "path": "evals/fixtures/inputs/near_same_companies_register.txt",
+          "content_type": "text/plain"
+        }
+      ],
+      "metadata": {
+        "jurisdiction": "AT",
+        "document_type": "shareholder_list",
+        "categories": ["ambiguity", "dedupe", "company_names"]
+      },
+      "expectations": {
+        "target_entity": "Target Example GmbH",
+        "entities": [
+          {
+            "type": "address",
+            "name": "Example Street 7, 1020 Example City",
+            "address": "Example Street 7, 1020 Example City"
+          },
+          {
+            "type": "company",
+            "name": "Example Holding GmbH"
+          },
+          {
+            "type": "company",
+            "name": "Example Holding Service GmbH"
+          },
+          {
+            "type": "company",
+            "name": "Target Example GmbH",
+            "address": "Example Street 7, 1020 Example City"
+          }
+        ],
+        "relationships": [
+          {
+            "type": "owns",
+            "from": "Example Holding GmbH",
+            "to": "Target Example GmbH",
+            "ownership_percent": 60.0
+          },
+          {
+            "type": "owns",
+            "from": "Example Holding Service GmbH",
+            "to": "Target Example GmbH",
+            "ownership_percent": 40.0
+          },
+          {
+            "type": "registered_at",
+            "from": "Target Example GmbH",
+            "to": "Example Street 7, 1020 Example City"
+          }
+        ],
+        "ubos": []
+      }
+    },
+    {
+      "case_id": "noisy_notarial_register_priority",
+      "description": "A register excerpt with incidental passport wording should still stay on the corporate path when strong register headings are present, while preserving the documented fallback-UBO behavior.",
+      "fixtures": [
+        {
+          "path": "evals/fixtures/inputs/noisy_notarial_register.txt",
+          "content_type": "text/plain"
+        }
+      ],
+      "metadata": {
+        "jurisdiction": "AT",
+        "document_type": "shareholder_list",
+        "categories": ["classification", "noise", "ownership"]
+      },
+      "expectations": {
+        "target_entity": "Structured Target GmbH",
+        "entities": [
+          {
+            "type": "address",
+            "name": "Clarity Square 4, 1010 Example City",
+            "address": "Clarity Square 4, 1010 Example City"
+          },
+          {
+            "type": "company",
+            "name": "Clarity Holding GmbH"
+          },
+          {
+            "type": "company",
+            "name": "Structured Target GmbH",
+            "address": "Clarity Square 4, 1010 Example City"
+          },
+          {
+            "type": "person",
+            "name": "Dana Example"
+          }
+        ],
+        "relationships": [
+          {
+            "type": "managing_director_of",
+            "from": "Dana Example",
+            "to": "Structured Target GmbH"
+          },
+          {
+            "type": "owns",
+            "from": "Clarity Holding GmbH",
+            "to": "Structured Target GmbH",
+            "ownership_percent": 80.0
+          },
+          {
+            "type": "owns",
+            "from": "Dana Example",
+            "to": "Structured Target GmbH",
+            "ownership_percent": 20.0
+          },
+          {
+            "type": "registered_at",
+            "from": "Structured Target GmbH",
+            "to": "Clarity Square 4, 1010 Example City"
+          }
+        ],
+        "ubos": [
+          {
+            "person_name": "Dana Example",
+            "total_effective_ownership_percent": null,
+            "is_fallback_ubo": true
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "corporate_excerpt_manager_fallback_ubo",
+      "description": "A plain corporate register excerpt without ownership rows should still return the subject, address, management edge, and the documented fallback UBO behavior.",
+      "fixtures": [
+        {
+          "path": "evals/fixtures/inputs/corporate_excerpt_manager_only.txt",
+          "content_type": "text/plain"
+        }
+      ],
+      "metadata": {
+        "jurisdiction": "AT",
+        "document_type": "corporate_register_excerpt",
+        "categories": ["corporate_register", "fallback_ubo", "subject_address"]
+      },
+      "expectations": {
+        "target_entity": "Registry Example GmbH",
+        "entities": [
+          {
+            "type": "address",
+            "name": "Archive Way 3, 1010 Example City",
+            "address": "Archive Way 3, 1010 Example City"
+          },
+          {
+            "type": "company",
+            "name": "Registry Example GmbH",
+            "address": "Archive Way 3, 1010 Example City",
+            "registration_number": "fn 55555 a"
+          },
+          {
+            "type": "person",
+            "name": "Nina Example"
+          }
+        ],
+        "relationships": [
+          {
+            "type": "managing_director_of",
+            "from": "Nina Example",
+            "to": "Registry Example GmbH"
+          },
+          {
+            "type": "registered_at",
+            "from": "Registry Example GmbH",
+            "to": "Archive Way 3, 1010 Example City"
+          }
+        ],
+        "ubos": [
+          {
+            "person_name": "Nina Example",
+            "total_effective_ownership_percent": null,
+            "is_fallback_ubo": true
+          }
+        ]
+      }
+    }
+  ]
+}

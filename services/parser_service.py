@@ -563,7 +563,7 @@ def parse_register_address(segments: list[DocumentSegment]) -> tuple[str | None,
                 for candidate in lines[index + 1 : index + 4]:
                     normalized_candidate = transliterate_text(candidate)
                     if re.match(
-                        r"^(?:\d+\s+)?(gesellschafter|kapital|vertretungsbefugnis|geschaeftsfuehrer|rechtsform|sitz|geschaeftszweig|geschaftszweig)\b",
+                        r"^(?:\d+\s+)?(gesellschafter|kapital|vertretungsbefugnis|geschaeftsfuehrer|verwaltungsrat|rechtsform|sitz|geschaeftszweig|geschaftszweig|handelsregister|firmenbuch)\b",
                         normalized_candidate,
                         re.I,
                     ):
@@ -593,7 +593,7 @@ def parse_management_names(segments: list[DocumentSegment]) -> list[tuple[str, s
                 in_management_block = True
                 continue
             if in_management_block and re.match(
-                r"^(?:\d+\s+)?(gesellschafter|kapital|rechtsform|sitz|geschaeftsanschrift|gesch[aä]ftsanschrift)\b",
+                r"^(?:\d+\s+)?(gesellschafter|kapital|rechtsform|sitz|geschaeftsanschrift|gesch[aä]ftsanschrift|handelsregister|firmenbuch|fn\b|uid\b)",
                 normalized_line,
                 re.I,
             ):

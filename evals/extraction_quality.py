@@ -105,7 +105,10 @@ def _normalize_entity_record(entity: dict[str, Any]) -> dict[str, Any]:
     return {
         "type": entity_type,
         "name_key": _normalize_entity_name(entity_type, entity.get("name")),
-        "registration_number": normalize_whitespace(entity.get("registration_number") or "").lower() or None,
+        "registration_number": normalize_whitespace(
+            entity.get("registration_number") or entity.get("document_number") or ""
+        ).lower()
+        or None,
         "address_key": _normalize_address(entity.get("address")) if entity.get("address") else None,
     }
 
@@ -115,7 +118,10 @@ def _normalize_expected_entity(entity: dict[str, Any]) -> dict[str, Any]:
     return {
         "type": entity_type,
         "name_key": _normalize_entity_name(entity_type, entity.get("name")),
-        "registration_number": normalize_whitespace(entity.get("registration_number") or "").lower() or None,
+        "registration_number": normalize_whitespace(
+            entity.get("registration_number") or entity.get("document_number") or ""
+        ).lower()
+        or None,
         "address_key": _normalize_address(entity.get("address")) if entity.get("address") else None,
     }
 
@@ -186,6 +192,86 @@ def _load_dataset(dataset_path: Path) -> dict[str, Any]:
     return json.loads(dataset_path.read_text(encoding="utf-8"))
 
 
+def _empty_graph_payload() -> dict[str, Any]:
+    return {
+        "entities": [],
+        "relationships": [],
+        "ubo_analysis": {"target_entity": None, "target_entity_id": None, "ubo_list": []},
+        "graph": {"target_entity_id": None},
+    }
+
+
+def _coerce_payload_for_eval(payload: dict[str, Any]) -> dict[str, Any]:
+    """Flatten class-specific API responses into one comparison view.
+
+    The production API intentionally returns narrower wrappers for identity-only
+    and mixed-class uploads. Evals still compare product-critical correctness in
+    one normalized surface, so we flatten those wrappers here without changing
+    the public API contract.
+    """
+
+    result_type = payload.get("document_result_type")
+    if result_type in {None, "corporate", "other"} and REQUIRED_PAYLOAD_KEYS.issubset(payload):
+        return payload
+    if result_type == "identity":
+        identity = payload.get("identity_result") or {}
+        entities: list[dict[str, Any]] = []
+        for holder in identity.get("holders", []):
+            entities.append(
+                {
+                    "type": "person",
+                    "name": holder.get("name"),
+                    "canonical_name": holder.get("canonical_name"),
+                    "jurisdiction": holder.get("jurisdiction"),
+                }
+            )
+        for document in identity.get("documents", []):
+            entities.append(
+                {
+                    "type": "document",
+                    "name": document.get("name"),
+                    "registration_number": document.get("document_number"),
+                    "document_number": document.get("document_number"),
+                    "address": document.get("issuing_authority"),
+                    "jurisdiction": document.get("jurisdiction"),
+                }
+            )
+        flattened = _empty_graph_payload()
+        flattened["entities"] = entities
+        return flattened
+    if result_type == "mixed":
+        flattened = payload.get("corporate_result") or payload.get("other_result") or _empty_graph_payload()
+        identity = payload.get("identity_result") or {}
+        entities = list(flattened.get("entities", []))
+        for holder in identity.get("holders", []):
+            entities.append(
+                {
+                    "type": "person",
+                    "name": holder.get("name"),
+                    "canonical_name": holder.get("canonical_name"),
+                    "jurisdiction": holder.get("jurisdiction"),
+                }
+            )
+        for document in identity.get("documents", []):
+            entities.append(
+                {
+                    "type": "document",
+                    "name": document.get("name"),
+                    "registration_number": document.get("document_number"),
+                    "document_number": document.get("document_number"),
+                    "address": document.get("issuing_authority"),
+                    "jurisdiction": document.get("jurisdiction"),
+                }
+            )
+        return {
+            "entities": entities,
+            "relationships": list(flattened.get("relationships", [])),
+            "ubo_analysis": dict(flattened.get("ubo_analysis", {})),
+            "graph": dict(flattened.get("graph", {})),
+        }
+    return payload
+
+
 def _resolve_fixture_payloads(case: dict[str, Any], repo_root: Path) -> list[UploadedFilePayload]:
     payloads: list[UploadedFilePayload] = []
     for fixture in case["fixtures"]:
@@ -206,6 +292,7 @@ def _run_extraction(case: dict[str, Any], repo_root: Path) -> dict[str, Any]:
 
 
 def _build_normalized_snapshot(payload: dict[str, Any]) -> dict[str, Any]:
+    payload = _coerce_payload_for_eval(payload)
     entities = [_normalize_entity_record(entity) for entity in payload.get("entities", [])]
     relationships = [_normalize_relationship_record(relationship) for relationship in payload.get("relationships", [])]
     ubos = [_normalize_ubo_record(ubo) for ubo in payload.get("ubo_analysis", {}).get("ubo_list", [])]
@@ -241,6 +328,25 @@ def _build_normalized_snapshot(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def _validate_payload(payload: dict[str, Any]) -> list[str]:
+    result_type = payload.get("document_result_type")
+    if result_type == "identity":
+        identity = payload.get("identity_result")
+        if not isinstance(identity, dict):
+            return ["identity_result wrapper is missing"]
+        issues: list[str] = []
+        if "holders" not in identity:
+            issues.append("identity_result.holders is missing")
+        if "documents" not in identity:
+            issues.append("identity_result.documents is missing")
+        return issues
+    if result_type == "mixed":
+        issues: list[str] = []
+        if "corporate_result" not in payload and "other_result" not in payload:
+            issues.append("mixed payload is missing corporate_result/other_result")
+        if "identity_result" not in payload:
+            issues.append("mixed payload is missing identity_result")
+        return issues
+    payload = _coerce_payload_for_eval(payload)
     issues: list[str] = []
     missing_keys = REQUIRED_PAYLOAD_KEYS - set(payload)
     if missing_keys:
@@ -319,6 +425,8 @@ def _compare_case(
     payload: dict[str, Any],
     stable: bool,
 ) -> tuple[dict[str, Any], CaseMetrics]:
+    raw_payload = payload
+    payload = _coerce_payload_for_eval(payload)
     expectations = case["expectations"]
     tolerance = float(case.get("ownership_tolerance_pct", 0.01))
     ignored_entity_types = set(case.get("ignore_predicted_entity_types", []))
@@ -384,7 +492,7 @@ def _compare_case(
         ],
         tolerance,
     )
-    payload_issues = _validate_payload(payload)
+    payload_issues = _validate_payload(raw_payload)
     passed = not any(
         [
             missing_entities,
@@ -443,9 +551,52 @@ def _compare_case(
             "ubo_extra": extra_ubos,
             "ubo_percent_mismatches": ubo_percent_mismatches,
             "payload_issues": payload_issues,
+            "failure_categories": _categorize_failures(
+                missing_entities=missing_entities,
+                extra_entities=extra_entities,
+                missing_relationships=missing_relationships,
+                extra_relationships=extra_relationships,
+                ownership_mismatches=ownership_mismatches,
+                target_mismatch=(expected_target != actual_target),
+                missing_ubos=missing_ubos,
+                extra_ubos=extra_ubos,
+                ubo_percent_mismatches=ubo_percent_mismatches,
+                payload_issues=payload_issues,
+            ),
         },
         metrics,
     )
+
+
+def _categorize_failures(
+    *,
+    missing_entities: list[Any],
+    extra_entities: list[Any],
+    missing_relationships: list[Any],
+    extra_relationships: list[Any],
+    ownership_mismatches: list[str],
+    target_mismatch: bool,
+    missing_ubos: list[Any],
+    extra_ubos: list[Any],
+    ubo_percent_mismatches: list[str],
+    payload_issues: list[str],
+) -> list[str]:
+    categories: list[str] = []
+    if payload_issues:
+        categories.append("payload_shape")
+    if target_mismatch:
+        categories.append("target_resolution")
+    if ownership_mismatches:
+        categories.append("ownership_percentage")
+    if missing_relationships or extra_relationships:
+        categories.append("relationship_extraction")
+    if missing_entities or extra_entities:
+        categories.append("entity_extraction")
+    if missing_ubos or extra_ubos or ubo_percent_mismatches:
+        categories.append("ubo_derivation")
+    if extra_entities and any(item[0] == "person" for item in extra_entities if isinstance(item, tuple) and item):
+        categories.append("alias_dedupe")
+    return sorted(set(categories))
 
 
 def _format_counter_key(key: Any) -> str:
@@ -517,6 +668,14 @@ def _print_human_summary(dataset: dict[str, Any], results: list[dict[str, Any]],
     print(f"  Stability rate={stability_rate:.4f}")
     print(f"  Case pass rate={pass_rate:.4f}")
 
+    failure_categories: Counter[str] = Counter()
+    for result in results:
+        failure_categories.update(result.get("failure_categories", []))
+    if failure_categories:
+        print("  Failure categories:")
+        for category, count in sorted(failure_categories.items()):
+            print(f"    {category}={count}")
+
 
 def run_dataset(
     *,
@@ -584,6 +743,9 @@ def run_dataset(
         "results": results,
         "totals": totals.__dict__,
         "aggregate_metrics": aggregate,
+        "failure_category_counts": dict(
+            sorted(Counter(category for result in results for category in result.get("failure_categories", [])).items())
+        ),
     }
 
 

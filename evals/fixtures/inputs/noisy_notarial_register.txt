@@ -1,0 +1,16 @@
+NOTARIAL INTRODUCTION
+The appearing person identified with synthetic passport ZZ0000000.
+This notarial draft contains irrelevant ceremony text.
+
+FIRMA
+Structured Target GmbH
+RECHTSFORM
+Gesellschaft mit beschraenkter Haftung
+GESCHAEFTSANSCHRIFT
+Clarity Square 4, 1010 Example City
+GESCHAEFTSFUEHRER/IN
+Dana Example, geb. 07.07.1987
+GESELLSCHAFTER/IN STAMMEINLAGE HIERAUF GELEISTET
+A Clarity Holding GmbH EUR 80.000,00
+B Dana Example, geb. 07.07.1987 EUR 20.000,00
+STAMMKAPITAL EUR 100.000,00

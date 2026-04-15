@@ -103,7 +103,11 @@ def build_ubo_analysis(
         visited = visited | {target_name}
         for relationship in incoming_ownership.get(target_name, []):
             owner_name = relationship.from_entity_name
-            owner_entity = entity_by_name.get(owner_name)
+            owner_entity = resolve_entity_reference(
+                owner_name,
+                alias_index=alias_index,
+                preferred_types=("person", "company", "foundation", "trust"),
+            )
             if not owner_entity:
                 continue
             effective_percent = (
@@ -113,17 +117,19 @@ def build_ubo_analysis(
             )
             next_path = [owner_name, *path]
             if owner_entity.entity_type == "person":
+                person_name = owner_entity.name
+                next_path = [person_name, *path]
                 basis = "direct" if len(next_path) == 2 else "indirect"
                 chains.append(
                     {
-                        "ubo_name": owner_name,
+                        "ubo_name": person_name,
                         "path": next_path,
                         "effective_ownership_percent": effective_percent,
                         "basis": basis,
                     }
                 )
-                ownership_totals[owner_name] += effective_percent
-                ownership_chain_strings[owner_name].append(" -> ".join(next_path))
+                ownership_totals[person_name] += effective_percent
+                ownership_chain_strings[person_name].append(" -> ".join(next_path))
             else:
                 if owner_entity.entity_type in {"foundation", "trust"}:
                     existing = foundation_exposure.get(owner_name)
@@ -284,7 +290,11 @@ def build_ubo_analysis(
                 continue
             if canonicalize_name(normalized.to_entity_name) != canonicalize_name(target_entity.name):
                 continue
-            person = entity_by_name.get(normalized.from_entity_name)
+            person = resolve_entity_reference(
+                normalized.from_entity_name,
+                alias_index=alias_index,
+                preferred_types=("person",),
+            )
             if not person or person.entity_type != "person":
                 continue
             chains.append(

@@ -1,0 +1,15 @@
+FIRMA
+Target Example GmbH
+RECHTSFORM
+Gesellschaft mit beschraenkter Haftung
+GESCHAEFTSANSCHRIFT
+Example Street 7, 1020 Example City
+GESCHAEFTSFUEHRER/IN
+Alex Example
+
+GESELLSCHAFTER/IN STAMMEINLAGE HIERAUF GELEISTET
+A Orbit Holding GmbH EUR 60.000,00
+B Jamie Example, geb. 06.06.1986 EUR 40.000,00
+STAMMKAPITAL EUR 100.000,00
+WEITERE BETEILIGUNG
+Orbit Holding GmbH ist eine Tochter der Summit Group GmbH.

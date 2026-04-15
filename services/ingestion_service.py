@@ -521,10 +521,14 @@ def classify_document_structure(
         reasons.append("no reliable text extracted; multimodal interpretation remains necessary")
         return "generic_unstructured_document", reasons
 
-    if re.search(
-        r"\b(pass[-\s]?nr|passport\s+no|reisepass|passport|identity card|personalausweis|personal[a-z]*ausweis)\b",
-        normalized,
-    ) or re.search(r"\b[pif]<[a-z]{3}[a-z<]{10,}", normalized):
+    identity_markers_present = bool(
+        re.search(
+            r"\b(pass[-\s]?nr|passport\s+no|reisepass|passport|identity card|personalausweis|personal[a-z]*ausweis)\b",
+            normalized,
+        )
+        or re.search(r"\b[pif]<[a-z]{3}[a-z<]{10,}", normalized)
+    )
+    if identity_markers_present and not corporate_register_context:
         reasons.append("identity document markers or MRZ detected")
         return "identity_document", reasons
 

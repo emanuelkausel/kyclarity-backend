@@ -24,6 +24,7 @@ from domain.normalization import (
     normalize_whitespace,
     person_core_name,
     person_name_tokens,
+    tokens_match_loosely,
 )
 from domain.relationship_patterns import partnership_role_from_evidence
 from schemas import Entity, Relationship
@@ -112,21 +113,36 @@ def entity_similarity(a: Entity, b: Entity) -> float:
 
 
 def person_names_conflict(a: Entity, b: Entity) -> bool:
-    a_tokens = person_name_tokens(a.name)
-    b_tokens = person_name_tokens(b.name)
+    a_tokens = person_name_tokens(strip_person_birth_details(a.name))
+    b_tokens = person_name_tokens(strip_person_birth_details(b.name))
     if not a_tokens or not b_tokens:
         return True
     if is_likely_ocr_person_name_variant(a, b):
         return False
     if (a_tokens[-1] in PERSON_SUFFIX_TOKENS) != (b_tokens[-1] in PERSON_SUFFIX_TOKENS):
         return True
-    if a_tokens[-1] != b_tokens[-1] and a_tokens[-1] not in PERSON_SUFFIX_TOKENS and b_tokens[-1] not in PERSON_SUFFIX_TOKENS:
-        return True
     a_base = [token for token in a_tokens if token not in PERSON_SUFFIX_TOKENS]
     b_base = [token for token in b_tokens if token not in PERSON_SUFFIX_TOKENS]
     if not a_base or not b_base:
         return True
-    return a_base[0] != b_base[0] or a_base[-1] != b_base[-1]
+    if a_base[0] != b_base[0]:
+        return True
+    if a_base[-1] == b_base[-1]:
+        return False
+
+    # Register excerpts often omit the birth date in one line but include it in
+    # another. When the same first name recurs with a near-identical surname
+    # and at least one birth token is present, treat that as likely OCR drift
+    # instead of a hard conflict.
+    a_birth = person_birth_token(a)
+    b_birth = person_birth_token(b)
+    if a_birth and b_birth and a_birth != b_birth:
+        return True
+    if (a_birth or b_birth) and tokens_match_loosely(a_base[-1], b_base[-1], min_ratio=0.84):
+        return False
+    if a_base[-1] != b_base[-1]:
+        return True
+    return True
 
 
 def company_names_conflict(a: Entity, b: Entity) -> bool:
@@ -158,11 +174,21 @@ def should_deduplicate_entity_pair(a: Entity, b: Entity) -> bool:
     if a.canonical_name == b.canonical_name:
         return True
     if a.entity_type == "person":
+        a_tokens = [token for token in person_name_tokens(strip_person_birth_details(a.name)) if token not in PERSON_SUFFIX_TOKENS]
+        b_tokens = [token for token in person_name_tokens(strip_person_birth_details(b.name)) if token not in PERSON_SUFFIX_TOKENS]
+        a_birth = person_birth_token(a)
+        b_birth = person_birth_token(b)
         if person_names_conflict(a, b):
             return False
+        same_first_name = bool(a_tokens and b_tokens and a_tokens[0] == b_tokens[0])
+        loose_last_name_match = bool(
+            a_tokens and b_tokens and tokens_match_loosely(a_tokens[-1], b_tokens[-1], min_ratio=0.84)
+        )
+        birth_compatible = not (a_birth and b_birth and a_birth != b_birth)
         return (
             person_core_name(a.name) == person_core_name(b.name)
             or is_likely_ocr_person_name_variant(a, b)
+            or (same_first_name and loose_last_name_match and birth_compatible)
             or entity_similarity(a, b) >= 0.95
             or (
                 a.address
@@ -192,14 +218,40 @@ def merge_semantic_entity_pair(current: Entity, candidate: Entity) -> Entity:
     payload["name"] = choose_preferred_value(payload.get("name"), fallback.name)
     payload["entity_id"] = choose_preferred_value(payload.get("entity_id"), fallback.entity_id)
     payload["canonical_name"] = choose_preferred_value(payload.get("canonical_name"), fallback.canonical_name)
+    if chosen.entity_type == "person" and not person_names_conflict(chosen, fallback):
+        chosen_birth = person_birth_token(chosen)
+        fallback_birth = person_birth_token(fallback)
+        if fallback_birth and not chosen_birth:
+            preferred_person = chosen
+        elif chosen_birth and not fallback_birth:
+            preferred_person = fallback
+        else:
+            preferred_person = min(
+                (chosen, fallback),
+                key=lambda entity: (
+                    len(normalize_whitespace(strip_person_birth_details(entity.name))),
+                    len(normalize_whitespace(entity.name)),
+                ),
+            )
+        preferred_name = normalize_whitespace(strip_person_birth_details(preferred_person.name)) or preferred_person.name
+        payload["name"] = preferred_name
+        payload["canonical_name"] = canonicalize_name(
+            strip_person_birth_details(strip_person_titles(preferred_name))
+        )
     return Entity.model_validate(payload)
 
 
 def base_entity_key(entity: Entity) -> tuple[str, str]:
     if entity.entity_type == "person":
-        tokens = [token for token in person_name_tokens(entity.name) if token not in PERSON_SUFFIX_TOKENS]
-        birth_token = person_birth_token(entity)
-        key = f"{tokens[0]} {birth_token}" if tokens and birth_token else person_core_name(entity.name)
+        tokens = [
+            token
+            for token in person_name_tokens(strip_person_birth_details(entity.name))
+            if token not in PERSON_SUFFIX_TOKENS
+        ]
+        if len(tokens) >= 2:
+            key = f"{tokens[0]} {tokens[-1][:3]}"
+        else:
+            key = person_core_name(entity.name)
     else:
         key = company_core_name(entity.name)
     return entity.entity_type, key[:12]

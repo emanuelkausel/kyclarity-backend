@@ -565,8 +565,8 @@ def build_response_payload(result: FinalUBOResult) -> dict[str, Any]:
         relationships_payload.append(
             {
                 "id": stable_relationship_id(relationship, from_entity_id, to_entity_id),
-                "from": relationship.from_entity_name,
-                "to": relationship.to_entity_name,
+                "from": from_entity.name if from_entity else relationship.from_entity_name,
+                "to": to_entity.name if to_entity else relationship.to_entity_name,
                 "from_entity_id": from_entity_id,
                 "to_entity_id": to_entity_id,
                 "type": relationship.relationship_type,

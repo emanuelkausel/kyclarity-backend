@@ -1,0 +1,10 @@
+FIRMA
+Target Example GmbH
+RECHTSFORM
+Gesellschaft mit beschraenkter Haftung
+GESCHAEFTSANSCHRIFT
+Example Street 7, 1020 Example City
+GESELLSCHAFTER/IN STAMMEINLAGE HIERAUF GELEISTET
+A Example Holding GmbH EUR 60.000,00
+B Example Holding Service GmbH EUR 40.000,00
+STAMMKAPITAL EUR 100.000,00

@@ -73,14 +73,20 @@ The command exits nonzero when one or more cases fail.
 4. Prefer exact expectations over broad snapshots.
 5. Run the harness locally and inspect any failures before updating the gold data.
 
-## Current Limitation
+## Accuracy Workflow
 
-The initial dataset intentionally includes one case that currently fails:
-`alias_person_dedupe`. That case exposes a real deduplication weakness where a
-fuzzy shareholder name variant survives into ownership and UBO output. The
-harness keeps this failure visible rather than encoding the current incorrect
-behavior as gold truth.
+1. Run the full dataset and sort failures by `failure_categories`.
+2. Expand the gold data only with synthetic fixtures that capture a real
+   product-level weakness.
+3. Fix the highest-value deterministic failure first instead of loosening the
+   matcher.
+4. Re-run the full dataset and compare the aggregate metrics before updating
+   the gold expectations.
+5. Only change a gold expectation when the intended product behavior itself was
+   wrong or underspecified.
 
-The multilingual case also uses targeted ignore lists for low-value address
-extras so the eval stays centered on ownership, target resolution, and UBO
-correctness.
+The current `v2` dataset emphasizes alias dedupe, target resolution,
+ownership-percentage attribution, wrapper validity, multilingual legal forms,
+mixed-upload separation, and documented fallback-UBO behavior. The multilingual
+case still uses targeted ignore lists for low-value address extras so the eval
+stays centered on ownership, target resolution, and UBO correctness.
