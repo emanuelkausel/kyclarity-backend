@@ -29,7 +29,11 @@ from config.jurisdictions import JURISDICTIONS_CONFIG
 from parsers import share_capital as share_capital_parser
 from schemas import ChunkExtractionResult, Entity, FinalUBOResult, Relationship, UBOAnalysis
 from services.auth_service import get_auth_observability_snapshot, validate_auth_configuration
-from services.postprocess_service import _condense_organigram_graph, _is_organigram_like_document
+from services.postprocess_service import (
+    _condense_organigram_graph,
+    _is_organigram_like_document,
+    build_identity_response_payload,
+)
 
 
 def make_openai_response(content: str):
@@ -3207,6 +3211,38 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertEqual(len(person_entities), 1)
         self.assertEqual(person_entities[0].name, "EMANUEL KAUSEL")
         self.assertNotIn("ESSLEEIESESSELSEE", person_entities[0].name)
+
+    def test_build_identity_response_payload_prefers_clean_visible_name_over_noisy_identity_entity(self):
+        entities = [
+            sample_entity(
+                entity_id="person-1",
+                entity_type="person",
+                name="EMANUEL ESSLEEIESESSELSEE KAUSEL",
+                canonical_name="emanuel essleeiesesselsee kausel",
+                jurisdiction="AUT",
+                page=1,
+                evidence_text=(
+                    "Pass-Nr/Passport No. U 6825315 EMANUEL KAUSEL OSTERREICH\n"
+                    "P<AUTKAUSEL<<EMANUEL<ESSLEEIESESSELSEE<<<<<<<<<<<<\n"
+                    "U6825315<0AUT9703234M3206308<<<<<<<<<<<<<<08"
+                ),
+            ),
+            sample_entity(
+                entity_id="document-1",
+                entity_type="document",
+                name="Austrian Passport U6825315, exp. 30.06.2032",
+                canonical_name="austrian passport u6825315 exp 30 06 2032",
+                jurisdiction="AUT",
+                page=1,
+                registration_number="U6825315",
+                evidence_text="Pass-Nr/Passport No. U 6825315",
+            ),
+        ]
+
+        payload = build_identity_response_payload(entities, [])
+
+        self.assertEqual(payload["holders"][0]["name"], "EMANUEL KAUSEL")
+        self.assertEqual(payload["holders"][0]["canonical_name"], "emanuel kausel")
 
     def test_prepare_segments_for_llm_minimizes_structured_document_under_privacy_mode(self):
         original_value = main.PRIVACY_STRICT_MINIMIZATION

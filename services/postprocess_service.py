@@ -46,6 +46,7 @@ from services.parser_service import (
     infer_entity_type_from_name,
     normalize_person_entity,
     normalize_ownership_percent,
+    refine_identity_person_name_from_evidence,
     recover_contributions_from_extracted_evidence,
     strip_person_birth_details,
 )
@@ -75,13 +76,14 @@ def build_identity_response_payload(entities: list[Entity], notes: list[str]) ->
     documents = []
     for entity in entities:
         if entity.entity_type == "person":
+            holder_name = refine_identity_person_name_from_evidence(entity.name, entity.evidence_text) or entity.name
             holders.append(
                 {
                     "id": stable_entity_ids.get(id(entity), entity.entity_id),
-                    "name": entity.name,
-                    "canonical_name": entity.canonical_name,
+                    "name": holder_name,
+                    "canonical_name": canonicalize_name(holder_name),
                     "jurisdiction": entity.jurisdiction,
-                    "birth_date": extract_embedded_date(entity.name),
+                    "birth_date": extract_embedded_date(holder_name),
                     "page": entity.page,
                 }
             )

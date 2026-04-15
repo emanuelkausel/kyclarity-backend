@@ -271,6 +271,19 @@ def _extract_identity_visible_name_candidates(segments: list[DocumentSegment]) -
     return candidates
 
 
+def extract_identity_visible_name_candidates_from_text(text: str) -> list[str]:
+    """Recover clean visible passport/ID name lines from OCR text.
+
+    This intentionally avoids broad guessing. We only surface short, plausible
+    all-caps holder names so later payload assembly can prefer those over noisy
+    MRZ-derived strings when both clearly refer to the same person.
+    """
+
+    return _extract_identity_visible_name_candidates(
+        [DocumentSegment(source_file="", page=1, text=text)]
+    )
+
+
 def _choose_identity_person_name(
     *,
     mrz_name: str | None,
@@ -317,6 +330,36 @@ def _choose_identity_person_name(
             return candidate
 
     return mrz_name
+
+
+def refine_identity_person_name_from_evidence(name: str | None, evidence_text: str | None) -> str | None:
+    """Prefer a cleaner visible holder name over a noisier identity-name variant.
+
+    Passport OCR often contains both a human-readable name line and a damaged
+    MRZ-derived version with garbage middle tokens. We only replace the current
+    value when the visible candidate is a shorter compatible subset, so weak
+    evidence cannot silently rewrite identity holder names.
+    """
+
+    current_name = normalize_whitespace(name or "")
+    evidence = evidence_text or ""
+    if not current_name or not evidence:
+        return current_name or None
+
+    current_tokens = canonicalize_name(current_name).split()
+    if len(current_tokens) < 2:
+        return current_name
+
+    for candidate in sorted(
+        extract_identity_visible_name_candidates_from_text(evidence),
+        key=lambda value: (len(value.split()), len(value)),
+    ):
+        candidate_tokens = canonicalize_name(candidate).split()
+        if len(candidate_tokens) < 2 or len(candidate_tokens) >= len(current_tokens):
+            continue
+        if tokens_contained_loosely(candidate_tokens, current_tokens):
+            return candidate
+    return current_name
 
 
 def parse_identity_document_entities(segments: list[DocumentSegment]) -> list[Entity]:
