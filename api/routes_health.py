@@ -24,7 +24,7 @@ def upstream_health_route():
 
 @router.post(
     "/debug/pipeline",
-    dependencies=[Depends(require_debug_scope_access), Depends(require_debug_token_if_enabled)],
+    dependencies=[Depends(require_debug_token_if_enabled), Depends(require_debug_scope_access)],
 )
 async def debug_pipeline_route(stage: str = "ingestion", files: list[UploadFile] = File(...)):
     return await debug_pipeline(stage, files)

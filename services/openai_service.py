@@ -252,4 +252,7 @@ def get_api_key() -> str:
 
 
 def is_production_environment() -> bool:
-    return os.getenv("RENDER", "").strip().lower() == "true" or os.getenv("ENV", "").strip().lower() == "production"
+    return os.getenv("RENDER", "").strip().lower() == "true" or os.getenv("ENV", "").strip().lower() in {
+        "production",
+        "staging",
+    }

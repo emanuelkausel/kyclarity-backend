@@ -20,7 +20,7 @@ from config.jurisdictions import (
 )
 
 RUNTIME_ENV = os.getenv("ENV", "").strip().lower()
-IS_PRODUCTION_DEFAULT = os.getenv("RENDER", "").strip().lower() == "true" or RUNTIME_ENV == "production"
+IS_PRODUCTION_DEFAULT = os.getenv("RENDER", "").strip().lower() == "true" or RUNTIME_ENV in {"production", "staging"}
 
 
 def env_flag(name: str, default: bool) -> bool:
@@ -71,6 +71,7 @@ REQUEST_ID_HEADER = "X-Request-ID"
 AUTH_CREDENTIALS_JSON = os.getenv("KYCLARITY_SERVICE_CREDENTIALS_JSON", "").strip()
 AUTH_CREDENTIALS_FILE = os.getenv("KYCLARITY_SERVICE_CREDENTIALS_FILE", "").strip()
 AUTH_LEGACY_SHARED_KEY_ENABLED = env_flag("AUTH_LEGACY_SHARED_KEY_ENABLED", False)
+AUTH_ALLOW_LEGACY_IN_PRODUCTION = env_flag("AUTH_ALLOW_LEGACY_IN_PRODUCTION", False)
 AUTH_DEFAULT_RATE_LIMIT_PER_MINUTE = int(os.getenv("AUTH_DEFAULT_RATE_LIMIT_PER_MINUTE", "60"))
 AUTH_DEFAULT_BURST_LIMIT = int(os.getenv("AUTH_DEFAULT_BURST_LIMIT", "10"))
 AUTH_DEFAULT_DAILY_QUOTA = int(os.getenv("AUTH_DEFAULT_DAILY_QUOTA", "0"))

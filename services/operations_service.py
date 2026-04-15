@@ -13,6 +13,7 @@ from fastapi import HTTPException, UploadFile
 
 from config.runtime import HEALTH_DETAILS_ENABLED, UPSTREAM_CIRCUIT_OPEN_SECONDS, UPSTREAM_FAILURE_THRESHOLD
 from schemas import FinalUBOResult
+from services.auth_service import get_auth_observability_snapshot
 from services.extraction_service import process_single_document_call
 from services.ingestion_service import route_uploaded_file
 from services.openai_service import upstream_health_state
@@ -50,6 +51,7 @@ def upstream_health() -> dict[str, Any]:
     return {
         "status": "ok" if configured and not circuit_open else "degraded",
         "upstreams": {"openai": public_state},
+        "auth": get_auth_observability_snapshot(),
     }
 
 

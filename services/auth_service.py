@@ -7,6 +7,7 @@ import os
 import secrets
 import sys
 import time
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -20,6 +21,7 @@ from config.runtime import (
     AUTH_DEFAULT_DAILY_QUOTA,
     AUTH_DEFAULT_MAX_CONCURRENT_JOBS,
     AUTH_DEFAULT_RATE_LIMIT_PER_MINUTE,
+    AUTH_ALLOW_LEGACY_IN_PRODUCTION,
     AUTH_LEGACY_SHARED_KEY_ENABLED,
     AUTH_RATE_LIMIT_WINDOW_SECONDS,
     DEBUG_ENDPOINTS_ENABLED,
@@ -72,6 +74,7 @@ class TokenBucketState:
 _credential_cache: list[ServiceCredential] | None = None
 rate_limit_state: dict[tuple[str, str], TokenBucketState] = {}
 daily_quota_state: dict[tuple[str, str], int] = {}
+auth_observability_counters: Counter[str] = Counter()
 
 
 def reset_auth_runtime_state() -> None:
@@ -81,6 +84,14 @@ def reset_auth_runtime_state() -> None:
     _credential_cache = None
     rate_limit_state.clear()
     daily_quota_state.clear()
+    auth_observability_counters.clear()
+
+
+def _is_production_like_runtime() -> bool:
+    env_name = (os.getenv("ENV") or "").strip().lower()
+    if os.getenv("RENDER", "").strip().lower() == "true":
+        return True
+    return env_name in {"production", "prod", "staging"}
 
 
 def _credential_payloads_from_environment() -> list[dict[str, Any]]:
@@ -114,6 +125,13 @@ def _legacy_shared_key_enabled() -> bool:
     return bool(_runtime_override("AUTH_LEGACY_SHARED_KEY_ENABLED", AUTH_LEGACY_SHARED_KEY_ENABLED))
 
 
+def _allow_legacy_in_production() -> bool:
+    raw = os.getenv("AUTH_ALLOW_LEGACY_IN_PRODUCTION")
+    if raw is not None:
+        return raw.strip().lower() in {"1", "true", "yes", "on"}
+    return bool(_runtime_override("AUTH_ALLOW_LEGACY_IN_PRODUCTION", AUTH_ALLOW_LEGACY_IN_PRODUCTION))
+
+
 def _debug_endpoints_enabled() -> bool:
     raw = os.getenv("DEBUG_ENDPOINTS_ENABLED")
     if raw is not None:
@@ -131,9 +149,13 @@ def _debug_endpoints_token() -> str:
 def _build_legacy_credential() -> ServiceCredential | None:
     if not _legacy_shared_key_enabled():
         return None
+    if _is_production_like_runtime() and not _allow_legacy_in_production():
+        raise RuntimeError(
+            "Legacy shared-key auth is disabled in production-like environments. Configure scoped credentials instead."
+        )
     api_key = os.getenv("KYCLARITY_API_KEY", "").strip()
     if not api_key:
-        return None
+        raise RuntimeError("AUTH_LEGACY_SHARED_KEY_ENABLED requires KYCLARITY_API_KEY to be set.")
     return ServiceCredential(
         client_id="legacy-shared-key",
         api_key=api_key,
@@ -172,7 +194,12 @@ def load_service_credentials() -> list[ServiceCredential]:
     if _credential_cache is not None:
         return _credential_cache
 
-    credentials = [_normalize_credential(payload) for payload in _credential_payloads_from_environment()]
+    credential_payloads = _credential_payloads_from_environment()
+    credentials = [_normalize_credential(payload) for payload in credential_payloads]
+    if _is_production_like_runtime() and not credentials:
+        raise RuntimeError(
+            "Production-like environments require scoped credentials via KYCLARITY_SERVICE_CREDENTIALS_JSON or KYCLARITY_SERVICE_CREDENTIALS_FILE."
+        )
     legacy = _build_legacy_credential()
     if legacy is not None:
         credentials.append(legacy)
@@ -190,13 +217,27 @@ def load_service_credentials() -> list[ServiceCredential]:
 
 def validate_auth_configuration() -> None:
     credentials = load_service_credentials()
+    legacy_enabled = any(credential.auth_mode == "legacy_shared_key" for credential in credentials)
     log_event(
         20,
         f"Scoped service auth active for {len(credentials)} credential(s)",
         step="startup",
         status="ready",
-        details={"client_ids": [credential.client_id for credential in credentials]},
+        details={
+            "client_ids": [credential.client_id for credential in credentials],
+            "auth_modes": sorted({credential.auth_mode for credential in credentials}),
+            "legacy_enabled": legacy_enabled,
+            "production_like_runtime": _is_production_like_runtime(),
+        },
     )
+    if legacy_enabled:
+        log_event(
+            30,
+            "Legacy shared-key auth enabled in transitional mode",
+            step="startup",
+            status="degraded",
+            details={"production_like_runtime": _is_production_like_runtime()},
+        )
 
 
 def _extract_presented_token(
@@ -229,6 +270,8 @@ def _record_auth_event(
     response_status: int | None = None,
     details: Any = None,
 ) -> None:
+    auth_mode = details.get("auth_mode") if isinstance(details, dict) else None
+    auth_observability_counters[f"{auth_mode or 'unknown'}.{status}"] += 1
     log_event(
         level,
         message,
@@ -351,6 +394,7 @@ def authenticate_request(
             status="failed",
             client_id=credential.client_id,
             response_status=403,
+            details={"auth_mode": credential.auth_mode},
         )
         raise HTTPException(status_code=403, detail="Credential disabled.")
 
@@ -372,15 +416,19 @@ def authenticate_request(
             status="failed",
             client_id=principal.client_id,
             response_status=403,
-            details={"required_scopes": sorted(required_scopes), "granted_scopes": sorted(principal.scopes)},
+            details={
+                "required_scopes": sorted(required_scopes),
+                "granted_scopes": sorted(principal.scopes),
+                "auth_mode": principal.auth_mode,
+            },
         )
         raise HTTPException(status_code=403, detail="Forbidden: insufficient scope.")
 
     auth_client_ctx.set(principal.client_id)
     request.state.auth_principal = principal
     _record_auth_event(
-        level=20,
-        message="Authenticated request",
+        level=30 if principal.auth_mode == "legacy_shared_key" else 20,
+        message="Authenticated request via legacy shared key" if principal.auth_mode == "legacy_shared_key" else "Authenticated request",
         request=request,
         status="ok",
         client_id=principal.client_id,
@@ -420,3 +468,15 @@ def require_debug_token_if_enabled(x_debug_token: str | None = Header(default=No
     debug_token = _debug_endpoints_token()
     if debug_token and not (x_debug_token and secrets.compare_digest(x_debug_token.strip(), debug_token)):
         raise HTTPException(status_code=403, detail="Invalid or missing debug token.")
+
+
+def get_auth_observability_snapshot() -> dict[str, Any]:
+    credentials = load_service_credentials()
+    return {
+        "production_like_runtime": _is_production_like_runtime(),
+        "legacy_enabled": any(credential.auth_mode == "legacy_shared_key" for credential in credentials),
+        "legacy_allowed_in_production": _allow_legacy_in_production(),
+        "configured_client_ids": [credential.client_id for credential in credentials],
+        "configured_auth_modes": sorted({credential.auth_mode for credential in credentials}),
+        "counters": dict(sorted(auth_observability_counters.items())),
+    }

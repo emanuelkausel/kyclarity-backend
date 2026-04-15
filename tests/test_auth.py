@@ -28,6 +28,7 @@ import main
 from config.jurisdictions import JURISDICTIONS_CONFIG
 from parsers import share_capital as share_capital_parser
 from schemas import ChunkExtractionResult, Entity, FinalUBOResult, Relationship, UBOAnalysis
+from services.auth_service import get_auth_observability_snapshot, validate_auth_configuration
 from services.postprocess_service import _condense_organigram_graph, _is_organigram_like_document
 
 
@@ -231,7 +232,9 @@ class ExtractHardeningTests(unittest.TestCase):
             patcher.stop()
         os.environ.pop("KYCLARITY_SERVICE_CREDENTIALS_JSON", None)
         os.environ.pop("AUTH_LEGACY_SHARED_KEY_ENABLED", None)
+        os.environ.pop("AUTH_ALLOW_LEGACY_IN_PRODUCTION", None)
         os.environ.pop("KYCLARITY_API_KEY", None)
+        os.environ.pop("ENV", None)
         main.reset_auth_runtime_state()
         main.upstream_health_state.clear()
         main.extraction_jobs.clear()
@@ -571,6 +574,9 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertIn("reachable", payload["upstreams"]["openai"])
         self.assertIn("circuit_open", payload["upstreams"]["openai"])
         self.assertNotIn("last_error_message", payload["upstreams"]["openai"])
+        self.assertIn("auth", payload)
+        self.assertIn("configured_auth_modes", payload["auth"])
+        self.assertIn("counters", payload["auth"])
 
     def test_health_endpoint_forbids_non_admin_client(self):
         response = self.client.get("/health/upstreams", headers=self.base_headers)
@@ -719,6 +725,59 @@ class ExtractHardeningTests(unittest.TestCase):
         main.reset_auth_runtime_state()
         response = self.upload(headers={"X-API-Key": "legacy-secret"})
         self.assertEqual(response.status_code, 200)
+
+    def test_production_like_runtime_requires_scoped_credentials(self):
+        os.environ["ENV"] = "production"
+        os.environ.pop("KYCLARITY_SERVICE_CREDENTIALS_JSON", None)
+        main.reset_auth_runtime_state()
+
+        with self.assertRaisesRegex(RuntimeError, "require scoped credentials"):
+            validate_auth_configuration()
+
+    def test_legacy_shared_key_is_rejected_by_default_in_production_like_runtime(self):
+        os.environ["ENV"] = "production"
+        main.reset_auth_runtime_state()
+
+        response = self.upload(headers={"X-API-Key": "legacy-secret"})
+        self.assert_error(response, 401, "unauthorized", "Invalid or missing credential.")
+
+    def test_production_like_runtime_rejects_legacy_mode_enablement(self):
+        os.environ["ENV"] = "production"
+        os.environ["AUTH_LEGACY_SHARED_KEY_ENABLED"] = "true"
+        os.environ["KYCLARITY_API_KEY"] = "legacy-secret"
+        main.reset_auth_runtime_state()
+
+        with self.assertRaisesRegex(RuntimeError, "disabled in production-like environments"):
+            validate_auth_configuration()
+
+    def test_production_like_runtime_allows_explicit_legacy_break_glass_only_when_flagged(self):
+        os.environ["ENV"] = "production"
+        os.environ["AUTH_LEGACY_SHARED_KEY_ENABLED"] = "true"
+        os.environ["AUTH_ALLOW_LEGACY_IN_PRODUCTION"] = "true"
+        os.environ["KYCLARITY_API_KEY"] = "legacy-secret"
+        main.reset_auth_runtime_state()
+
+        validate_auth_configuration()
+        response = self.upload(headers={"X-API-Key": "legacy-secret"})
+        self.assertEqual(response.status_code, 200)
+
+    def test_auth_observability_tracks_scoped_usage(self):
+        scoped = self.upload(headers=self.base_headers)
+        self.assertEqual(scoped.status_code, 200)
+        snapshot = get_auth_observability_snapshot()
+        self.assertIn("scoped_api_key.ok", snapshot["counters"])
+        self.assertFalse(snapshot["legacy_enabled"])
+
+    def test_auth_observability_tracks_legacy_usage_when_explicitly_enabled(self):
+        os.environ["AUTH_LEGACY_SHARED_KEY_ENABLED"] = "true"
+        os.environ["KYCLARITY_API_KEY"] = "legacy-secret"
+        main.reset_auth_runtime_state()
+        legacy = self.upload(headers={"X-API-Key": "legacy-secret"})
+        self.assertEqual(legacy.status_code, 200)
+
+        snapshot = get_auth_observability_snapshot()
+        self.assertIn("legacy_shared_key.ok", snapshot["counters"])
+        self.assertTrue(snapshot["legacy_enabled"])
 
     def test_rate_limiting_is_enforced_per_client(self):
         first = self.upload(headers=self.limited_headers)
