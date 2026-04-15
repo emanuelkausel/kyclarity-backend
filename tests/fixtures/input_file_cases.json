@@ -1,0 +1,29 @@
+[
+  {
+    "file": "capital_company_register.txt",
+    "category": "synthetic_capital_company_register",
+    "kind": "text",
+    "expected_pipeline": "text",
+    "min_text_chars": 337,
+    "min_text_segments": 1,
+    "ownership_expected": true
+  },
+  {
+    "file": "identity_document.txt",
+    "category": "synthetic_identity_document",
+    "kind": "text",
+    "expected_pipeline": "text",
+    "min_text_chars": 148,
+    "min_text_segments": 1,
+    "ownership_expected": false
+  },
+  {
+    "file": "partnership_register.txt",
+    "category": "synthetic_partnership_register",
+    "kind": "text",
+    "expected_pipeline": "text",
+    "min_text_chars": 342,
+    "min_text_segments": 1,
+    "ownership_expected": true
+  }
+]

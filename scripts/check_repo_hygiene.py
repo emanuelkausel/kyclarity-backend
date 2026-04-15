@@ -41,6 +41,7 @@ FORBIDDEN_SUFFIXES = {
 SAFE_TEXT_FIXTURE_ROOT = Path("tests/fixtures/synthetic_inputs")
 SAFE_JSON_ALLOWLIST = {
     Path("tests/fixtures/input_file_cases.json"),
+    Path("evals/datasets/extraction_quality_v1.json"),
 }
 EVIDENCE_JSON_KEYS = {
     "evidence_text",

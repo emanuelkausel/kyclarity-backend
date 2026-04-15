@@ -25,3 +25,10 @@ If private document testing is needed, keep those files outside git in a local d
 - Ignore rules in `.gitignore` block local corpora and generated artifacts.
 - `scripts/check_repo_hygiene.py` fails on forbidden document types, forbidden directories, and evidence-rich JSON files.
 - `.githooks/pre-commit` and the CI workflow both run the hygiene check.
+
+## History Cleanup
+
+If sensitive content ever reaches git history, deleting it from the working tree
+is not enough. Use a repository history rewrite and then follow the operational
+cleanup steps in `docs/git_history_remediation.md`, including force-push,
+local-clone refresh, CI cache cleanup, and secret rotation where applicable.
