@@ -991,6 +991,62 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertIsNone(payload["identity_result"]["documents"][0].get("evidence_text"))
         self.assertEqual(payload["identity_result"]["documents"][0]["document_number"], "P1234567")
 
+    def test_extract_payload_identity_vision_only_uses_identity_schema(self):
+        identity_plan = main.FileIngestionPlan(
+            pipeline="vision",
+            segments=[],
+            relevant_segments=[],
+            visual_pages=[sample_visual_page(source_file="Reisepass EK.pdf", page=1)],
+            document_class="identity_document",
+            decision_trace=["identity document terminology detected in filename"],
+        )
+        file_payload = main.UploadedFilePayload(filename="Reisepass EK.pdf", content_type="application/pdf", raw=b"identity")
+        llm_result = main.ChunkExtractionResult.model_validate(
+            {
+                "entities": [
+                    {
+                        "entity_id": "person-1",
+                        "entity_type": "person",
+                        "name": "KAUSEL EMANUEL",
+                        "canonical_name": "kausel emanuel",
+                        "jurisdiction": "AT",
+                        "registration_number": None,
+                        "address": None,
+                        "source_file": "Reisepass EK.pdf",
+                        "page": 1,
+                        "evidence_text": "KAUSEL EMANUEL",
+                        "confidence": "high",
+                    },
+                    {
+                        "entity_id": "document-1",
+                        "entity_type": "document",
+                        "name": "Pass-Nr/Passport No. U 6825315",
+                        "canonical_name": "pass-nr/passport no. u 6825315",
+                        "jurisdiction": "AT",
+                        "registration_number": "U 6825315",
+                        "address": None,
+                        "source_file": "Reisepass EK.pdf",
+                        "page": 1,
+                        "evidence_text": "Pass-Nr/Passport No. U 6825315",
+                        "confidence": "high",
+                    },
+                ],
+                "relationships": [],
+                "ambiguities": [],
+            }
+        )
+        with patch.dict(
+            main.extract_payload_from_uploads.__globals__,
+            {"route_uploaded_file": lambda *_args, **_kwargs: identity_plan},
+        ):
+            with patch.object(main, "process_single_document_call", AsyncMock(return_value=llm_result)):
+                payload = asyncio.run(main.extract_payload_from_uploads([file_payload]))
+
+        self.assertEqual(payload["document_result_type"], "identity")
+        self.assertIn("identity_result", payload)
+        self.assertNotIn("other_result", payload)
+        self.assertEqual(payload["identity_result"]["holders"][0]["name"], "KAUSEL EMANUEL")
+
     def test_split_plan_for_operational_classes_isolates_unclassified_pages(self):
         plan = main.FileIngestionPlan(
             pipeline="text",
@@ -2922,6 +2978,16 @@ class ExtractHardeningTests(unittest.TestCase):
         )
         self.assertEqual(document_class, "organigram_or_structure_chart")
         self.assertTrue(reasons)
+
+    def test_classify_document_structure_identifies_identity_document_from_filename_without_text(self):
+        document_class, reasons = main.classify_document_structure(
+            filename="Reisepass EK.pdf",
+            pipeline="vision",
+            segments=[],
+            visual_pages=[sample_visual_page(source_file="Reisepass EK.pdf", page=1)],
+        )
+        self.assertEqual(document_class, "identity_document")
+        self.assertIn("identity document terminology detected in filename", reasons)
 
     def test_is_organigram_like_document_uses_relationship_shape_without_chart_text(self):
         relationships = [

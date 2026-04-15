@@ -572,6 +572,13 @@ def classify_document_structure(
         reasons.append("organigram terminology detected in filename")
         return "organigram_or_structure_chart", reasons
 
+    if re.search(
+        r"\b(reisepass|passport|pass[-\s]?nr|identity card|personalausweis|personal[a-z]*ausweis)\b",
+        normalized_filename,
+    ) and not corporate_register_context:
+        reasons.append("identity document terminology detected in filename")
+        return "identity_document", reasons
+
     if not normalized and visual_pages:
         reasons.append("no reliable text extracted; multimodal interpretation remains necessary")
         return "generic_unstructured_document", reasons
