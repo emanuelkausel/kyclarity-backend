@@ -147,7 +147,7 @@ ATTACHED_LEGAL_FORM_SUFFIXES = tuple(
     )
 )
 OCR_LEGAL_FORM_VARIANT_PATTERN = re.compile(
-    r"(?:gmb[hirtl1]|gesmb[hritl1]|mb[hirtl1])$",
+    r"(?:gmb(?:h|i|t|it|l|1|r)|gesmb(?:h|i|t|it|l|1|r)|mb(?:h|i|t|it|l|1|r))$",
     re.I,
 )
 
@@ -175,10 +175,15 @@ def detect_legal_form(text: str | None) -> str | None:
         if part
     ]
     for token in tokens:
-        if len(token) < 6:
+        if len(token) < 4:
             continue
-        if OCR_LEGAL_FORM_VARIANT_PATTERN.search(token):
-            return token[-5:]
+        variant_match = OCR_LEGAL_FORM_VARIANT_PATTERN.search(token)
+        if variant_match:
+            variant = variant_match.group(0).lower()
+            if variant.startswith("gesmb"):
+                return "gesmbh"
+            if variant.startswith("gmb") or variant.startswith("mb"):
+                return "gmbh"
         for suffix in ATTACHED_LEGAL_FORM_SUFFIXES:
             if token.endswith(suffix) and len(token) > len(suffix):
                 return suffix

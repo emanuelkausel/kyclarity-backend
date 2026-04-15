@@ -22,7 +22,13 @@ from domain.deduplication import (
     merge_relationships,
     normalize_entity,
 )
-from domain.entity_utils import derive_share_capital_from_contributions, ensure_address_entities, extract_embedded_date, slugify_identifier
+from domain.entity_utils import (
+    derive_share_capital_from_contributions,
+    ensure_address_entities,
+    extract_embedded_date,
+    person_birth_token,
+    slugify_identifier,
+)
 from domain.logging_utils import log_event
 from domain.normalization import (
     canonicalize_name,
@@ -107,11 +113,7 @@ def stable_entity_id_base(entity: Entity) -> str:
     if entity_type == "person":
         person_name = strip_person_birth_details(strip_person_titles(entity.name))
         person_slug = slugify_identifier(person_name or entity.canonical_name or entity.name)
-        birth_token = (
-            extract_embedded_date(entity.name)
-            or extract_embedded_date(entity.canonical_name)
-            or extract_embedded_date(entity.evidence_text)
-        )
+        birth_token = person_birth_token(entity)
         return f"person_{person_slug}_{birth_token}" if birth_token else f"person_{person_slug}"
     if entity_type == "company":
         return f"company_{slugify_identifier(entity.canonical_name or entity.name)}"
