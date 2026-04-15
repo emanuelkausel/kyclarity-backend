@@ -14,6 +14,33 @@ The private smoke suite covers the gap between:
 It is a release and change-validation tool, not a replacement for the public
 eval corpus.
 
+## Case Taxonomy
+
+Every private case should define a small, stable metadata block:
+
+- `case_id`
+- `category`
+- `tier`
+  - `baseline`: release-blocking if the case regresses
+  - `stretch`: informational or known-hard, visible but not release-blocking by default
+- `requires_upstream`
+  - `true` only when the case needs a configured `OPENAI_API_KEY` to be meaningful
+- `description`
+- `why`
+  - one sentence describing the real failure mode or production risk the case covers
+
+Use categories that reflect real production failure clusters, not ad hoc filenames.
+Examples:
+
+- `clean_register_scan`
+- `noisy_register_scan`
+- `mixed_corporate_identity`
+- `identity_document`
+- `ownership_role_register`
+- `target_entity_ambiguity`
+- `organigram_structure`
+- `residency_or_personal_status`
+
 ## Storage Rules
 
 - Keep private datasets under ignored local paths such as `private_test_data/`.
@@ -42,6 +69,9 @@ Example:
   "cases": [
     {
       "case_id": "fmw_register_scan",
+      "category": "noisy_register_scan",
+      "tier": "baseline",
+      "why": "Catches OCR-driven company/person confusion and broken ownership endpoint resolution.",
       "description": "Scanned Austrian register excerpt",
       "fixtures": [
         {
@@ -50,6 +80,7 @@ Example:
         }
       ],
       "expectations": {
+        "document_result_type": "corporate",
         "target_entity": "Find My Werkstatt GmbH",
         "entities": [
           { "type": "company", "name": "Find My Werkstatt GmbH" },
@@ -83,6 +114,28 @@ Optional case fields:
 - `requires_upstream: true`
   Mark cases that only produce meaningful results with a configured
   `OPENAI_API_KEY`. These cases are skipped by default in local baseline runs.
+- `release_blocker: false`
+  Override the default release-gate behaviour. By default, all `baseline` cases
+  are release-blocking and all `stretch` cases are informational.
+
+## Expectations
+
+Keep expectations explicit but not brittle. Good private smoke checks are:
+
+- `document_result_type`
+- `required_sections`
+  - for example `["corporate_result", "identity_result"]` on mixed uploads
+- `target_entity`
+- key `entities`
+- key `relationships`
+- key `ubos`
+- `minimum_entity_count`
+- `minimum_relationship_count`
+- `minimum_ubo_count`
+- `forbidden_entities`
+- `forbidden_relationships`
+
+Prefer a few meaningful assertions over a full copied payload.
 
 ## Running
 
@@ -93,6 +146,8 @@ Run the default private dataset:
 ```
 
 This default run includes only locally stable baseline cases.
+By default it runs all local non-upstream cases, including `stretch` cases, but
+only `baseline` failures make the suite release-blocking.
 
 Include cases that require upstream extraction:
 
@@ -104,6 +159,19 @@ Run one case:
 
 ```bash
 ./venv/bin/python scripts/run_private_smoke_suite.py --case fmw_register_scan
+```
+
+Run one category or tier:
+
+```bash
+./venv/bin/python scripts/run_private_smoke_suite.py --category noisy_register_scan
+./venv/bin/python scripts/run_private_smoke_suite.py --tier baseline
+```
+
+List case metadata without running extraction:
+
+```bash
+./venv/bin/python scripts/run_private_smoke_suite.py --list-cases
 ```
 
 Write a local machine-readable summary:
@@ -118,8 +186,11 @@ Write a local machine-readable summary:
 The runner intentionally prints only:
 
 - case IDs
+- category / tier / blocking / upstream flags
 - pass/fail
 - failure categories
+- failed check types
+- upstream availability state and coarse failure type
 - aggregate counts
 
 It does not print raw document text, full extracted payloads, or per-entity
@@ -128,9 +199,24 @@ diffs. Keep any written summaries in ignored local directories.
 ## Recommended Workflow
 
 1. Run the public synthetic eval harness for every code change.
-2. Run the private smoke suite default baseline for parser-first and deterministic regressions.
-3. Run `--include-upstream-required` only when a valid `OPENAI_API_KEY` is configured and you want product-near coverage for harder scan/structure cases.
-4. If a real private case fails:
+2. Run the private smoke suite default baseline for parser-first, deterministic, and known local stretch regressions.
+3. Treat `release_ready=true` as the minimum bar for release from the private smoke layer.
+4. Run `--include-upstream-required` only when a valid `OPENAI_API_KEY` is configured and you want product-near coverage for harder scan/structure cases.
+5. If a real private case fails:
    - fix the issue
    - add a synthetic regression case to the public eval suite
    - keep the private case as a smoke test outside git
+
+## Release-Gate Semantics
+
+- `baseline` cases are the required-pass private readiness set.
+- `stretch` cases stay visible and should be improved, but they do not block a
+  release by default.
+- `requires_upstream` cases are excluded from the default local run so missing
+  local API credentials do not make the whole suite unusable.
+- If a case fails because OpenAI could not be reached, the suite reports
+  `upstream_unavailable` separately from content regression checks.
+- A "green enough" private smoke run means:
+  - all selected `baseline` cases passed
+  - no regression in the specific categories you touched
+  - any failing `stretch` cases are understood and accepted explicitly

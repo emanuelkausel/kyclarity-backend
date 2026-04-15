@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import unittest
 
 from pathlib import Path
@@ -62,9 +63,16 @@ class PrivateSmokeTests(unittest.TestCase):
         self.assertEqual(result.relationship_found, 1)
         self.assertEqual(result.ubo_expected, 1)
         self.assertEqual(result.ubo_found, 1)
+        self.assertEqual(result.category, "uncategorized")
+        self.assertEqual(result.tier, "baseline")
+        self.assertTrue(result.release_blocker)
         self.assertTrue(result.target_checked)
         self.assertTrue(result.target_matched)
         self.assertTrue(result.payload_valid)
+        self.assertEqual(result.failed_checks, [])
+        self.assertIsNone(result.document_result_type)
+        self.assertFalse(result.upstream_failure)
+        self.assertEqual(result.upstream_failure_types, [])
 
     def test_smoke_case_flags_missing_and_forbidden_records(self):
         case = {
@@ -100,6 +108,111 @@ class PrivateSmokeTests(unittest.TestCase):
                 "target_entity_mismatch",
             ],
         )
+        self.assertEqual(
+            result.failed_checks,
+            [
+                "entities_presence",
+                "forbidden_entities",
+                "relationships_presence",
+                "target_entity",
+                "ubos_presence",
+            ],
+        )
+
+    def test_smoke_case_reports_upstream_availability_separately(self):
+        case = {
+            "case_id": "upstream_case",
+            "fixtures": [],
+            "expectations": {
+                "document_result_type": "corporate",
+                "required_sections": ["corporate_result"],
+                "minimum_entity_count": 1,
+            },
+        }
+        payload = {
+            "document_result_type": "mixed",
+            "graph": {"target_entity_id": None},
+            "entities": [],
+            "relationships": [],
+            "ubo_analysis": {"target_entity": None, "ubo_list": []},
+            "processing_errors": [
+                {"upstream_service": "openai", "type": "connection", "stage": "entity_extraction"}
+            ],
+            "partial": True,
+        }
+
+        result = evaluate_smoke_case_payload(case, payload)
+
+        self.assertFalse(result.passed)
+        self.assertTrue(result.upstream_failure)
+        self.assertEqual(result.upstream_failure_types, ["connection"])
+        self.assertIn("upstream_unavailable", result.issue_categories)
+        self.assertIn("upstream_availability", result.failed_checks)
+
+    def test_run_smoke_suite_reports_release_gate_by_tier(self):
+        dataset = {
+            "version": "private_smoke_v1",
+            "cases": [
+                {
+                    "case_id": "baseline_case",
+                    "category": "register",
+                    "tier": "baseline",
+                    "fixtures": [],
+                    "expectations": {"minimum_entity_count": 1},
+                },
+                {
+                    "case_id": "stretch_case",
+                    "category": "identity",
+                    "tier": "stretch",
+                    "fixtures": [],
+                    "expectations": {"minimum_entity_count": 1},
+                },
+            ],
+        }
+        with TemporaryDirectory() as tmp_dir:
+            dataset_path = Path(tmp_dir) / "smoke_cases.json"
+            dataset_path.write_text(
+                json.dumps(dataset),
+                encoding="utf-8",
+            )
+
+            import evals.private_smoke as private_smoke
+
+            original_run_case = private_smoke._run_case
+            payloads = {
+                "baseline_case": {
+                    "document_result_type": "corporate",
+                    "graph": {"target_entity_id": None},
+                    "entities": [{"type": "company", "name": "Example GmbH"}],
+                    "relationships": [],
+                    "ubo_analysis": {"target_entity": None, "ubo_list": []},
+                },
+                "stretch_case": {
+                    "document_result_type": "identity",
+                    "graph": {"target_entity_id": None},
+                    "entities": [],
+                    "relationships": [],
+                    "ubo_analysis": {"target_entity": None, "ubo_list": []},
+                },
+            }
+            private_smoke._run_case = lambda case, _dataset_path: payloads[case["case_id"]]
+            try:
+                summary = run_smoke_suite(dataset_path)
+                self.assertEqual(summary["cases_total"], 2)
+                self.assertEqual(summary["cases_passed"], 1)
+                self.assertEqual(summary["cases_failed"], 1)
+                self.assertEqual(summary["blocking_cases_failed"], 0)
+                self.assertTrue(summary["release_ready"])
+                self.assertEqual(summary["tier_summary"]["baseline"]["passed"], 1)
+                self.assertEqual(summary["tier_summary"]["stretch"]["failed"], 1)
+                self.assertEqual(summary["category_summary"]["register"]["passed"], 1)
+                self.assertEqual(summary["category_summary"]["identity"]["failed"], 1)
+
+                baseline_only = run_smoke_suite(dataset_path, tier="baseline")
+                self.assertEqual(baseline_only["cases_total"], 1)
+                self.assertEqual(baseline_only["results"][0]["case_id"], "baseline_case")
+            finally:
+                private_smoke._run_case = original_run_case
 
     def test_run_smoke_suite_skips_upstream_required_cases_by_default(self):
         dataset = {
@@ -107,11 +220,15 @@ class PrivateSmokeTests(unittest.TestCase):
             "cases": [
                 {
                     "case_id": "local_case",
+                    "category": "register",
+                    "tier": "baseline",
                     "fixtures": [],
                     "expectations": {},
                 },
                 {
                     "case_id": "upstream_case",
+                    "category": "organigram",
+                    "tier": "stretch",
                     "fixtures": [],
                     "expectations": {},
                     "requires_upstream": True,
@@ -121,7 +238,7 @@ class PrivateSmokeTests(unittest.TestCase):
         with TemporaryDirectory() as tmp_dir:
             dataset_path = Path(tmp_dir) / "smoke_cases.json"
             dataset_path.write_text(
-                __import__("json").dumps(dataset),
+                json.dumps(dataset),
                 encoding="utf-8",
             )
 
@@ -129,6 +246,7 @@ class PrivateSmokeTests(unittest.TestCase):
 
             original_run_case = private_smoke._run_case
             private_smoke._run_case = lambda case, _dataset_path: {
+                "document_result_type": "corporate",
                 "graph": {"target_entity_id": None},
                 "entities": [],
                 "relationships": [],
