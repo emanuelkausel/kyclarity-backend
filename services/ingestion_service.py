@@ -41,7 +41,11 @@ from config.runtime import (
 )
 from domain.logging_utils import log_event
 from domain.normalization import normalize_whitespace
-from services.parser_service import extract_ownership_row_hints, has_register_ownership_markers
+from services.parser_service import (
+    extract_identity_visible_name_candidates_from_text,
+    extract_ownership_row_hints,
+    has_register_ownership_markers,
+)
 
 
 def detect_input_kind(filename: str, content_type: str) -> str:
@@ -74,6 +78,7 @@ def extract_text_with_ocr(
     pages: list[int],
     dpi: int | None = None,
     lang: str = "deu+eng",
+    identity_hint: bool = False,
 ) -> list[DocumentSegment]:
     """OCR only the low-text PDF pages that are most likely to hold scanned tables.
 
@@ -102,7 +107,11 @@ def extract_text_with_ocr(
         if not images:
             continue
         try:
-            text = pytesseract.image_to_string(images[0].convert("RGB"), lang=lang)
+            text = _extract_image_ocr_text(
+                images[0],
+                lang=lang,
+                identity_hint=identity_hint,
+            )
         except Exception:
             log_event(
                 logging.WARNING,
@@ -131,6 +140,84 @@ def extract_text_with_ocr(
             status="ok",
         )
     return ocr_segments
+
+
+def _extract_identity_anchor_text_from_image(image: Image.Image, *, lang: str) -> str:
+    """Recover short visible holder-name anchors from difficult passport scans.
+
+    OCR on passports often captures MRZ-like garbage more reliably than the
+    human-readable name line. We therefore probe a small set of focused crops
+    and OCR layouts and only keep short plausible visible-name candidates.
+    """
+
+    rgb = image.convert("RGB")
+    width, height = rgb.size
+    candidate_regions = [rgb]
+    if width >= 32 and height >= 32:
+        candidate_regions.append(rgb.crop((0, 0, width, max(1, int(height * 0.6)))))
+        candidate_regions.append(rgb.crop((0, max(0, int(height * 0.12)), width, max(1, int(height * 0.5)))))
+
+    candidate_names: list[str] = []
+    seen: set[str] = set()
+    for region in candidate_regions:
+        for config in (None, "--psm 6", "--psm 11"):
+            try:
+                kwargs: dict[str, Any] = {"lang": lang}
+                if config:
+                    kwargs["config"] = config
+                text = pytesseract.image_to_string(region, **kwargs)
+            except Exception:
+                continue
+            for candidate in extract_identity_visible_name_candidates_from_text(text):
+                if candidate not in seen:
+                    seen.add(candidate)
+                    candidate_names.append(candidate)
+    if not candidate_names:
+        return ""
+    best = min(candidate_names, key=lambda value: (len(value.split()), len(value)))
+    return normalize_whitespace(best)
+
+
+def _extract_image_ocr_text(
+    image: Image.Image,
+    *,
+    lang: str,
+    identity_hint: bool = False,
+) -> str:
+    base_text = pytesseract.image_to_string(image.convert("RGB"), lang=lang)
+    normalized = normalize_whitespace(base_text)
+    if not identity_hint:
+        return normalized
+    anchor = _extract_identity_anchor_text_from_image(image, lang=lang)
+    if anchor and anchor not in normalized:
+        return normalize_whitespace(f"{anchor}\n{normalized}")
+    return normalized or anchor
+
+
+def extract_text_from_identity_image(raw: bytes, filename: str, *, lang: str = "deu+eng") -> list[DocumentSegment]:
+    """Add a narrow OCR segment for image-based identity documents.
+
+    Image uploads normally stay vision-first, but passports and IDs benefit
+    from one short OCR segment so parser-first name/document recovery has a
+    chance before a noisier multimodal holder name takes over.
+    """
+
+    try:
+        with Image.open(io.BytesIO(raw)) as image:
+            normalized = _extract_image_ocr_text(image, lang=lang, identity_hint=True)
+    except Exception:
+        log_event(
+            logging.WARNING,
+            "Identity image OCR anchor extraction failed",
+            step="extract_image",
+            status="fallback",
+            error_type="ImageExtractionError",
+            exc_info=True,
+        )
+        return []
+    if not normalized:
+        return []
+    return [DocumentSegment(source_file=filename or None, page=1, text=normalized)]
 
 
 def merge_pdf_text_segments(
@@ -645,12 +732,13 @@ def route_uploaded_file(raw: bytes, filename: str, content_type: str) -> FileIng
             segments=[],
             visual_pages=[visual_page],
         )
+        ocr_segments = extract_text_from_identity_image(raw, filename) if document_class == "identity_document" else []
         log_event(logging.INFO, "Pipeline selected=vision for uploaded image", step="ingestion_route", status="ok")
         return FileIngestionPlan(
             pipeline="vision",
-            segments=[],
+            segments=ocr_segments,
             visual_pages=[visual_page],
-            relevant_segments=[],
+            relevant_segments=ocr_segments,
             strategy_hint="single_call",
             document_class=document_class,
             decision_trace=decision_trace,
@@ -659,8 +747,19 @@ def route_uploaded_file(raw: bytes, filename: str, content_type: str) -> FileIng
     if input_kind == "pdf":
         inspection = inspect_pdf_character(raw, filename)
         ocr_candidate_pages = inspection.low_text_pages[:MAX_VISUAL_PAGES]
+        identity_filename_hint = bool(
+            re.search(
+                r"\b(reisepass|passport|pass[-\s]?nr|identity card|personalausweis|personal[a-z]*ausweis)\b",
+                normalize_whitespace(filename).lower(),
+            )
+        )
         ocr_segments = (
-            extract_text_with_ocr(raw, filename, pages=ocr_candidate_pages)
+            extract_text_with_ocr(
+                raw,
+                filename,
+                pages=ocr_candidate_pages,
+                identity_hint=identity_filename_hint,
+            )
             if inspection.pipeline != "text" and ocr_candidate_pages
             else []
         )

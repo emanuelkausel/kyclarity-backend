@@ -2787,6 +2787,18 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertEqual(len(plan.visual_pages), 1)
         self.assertTrue(plan.visual_pages[0].data_url.startswith("data:image/png;base64,"))
 
+    def test_route_uploaded_file_adds_identity_ocr_segments_for_image_file(self):
+        def fake_identity_ocr(_image, **kwargs):
+            return "EMANUEL KAUSEL" if kwargs.get("config") else "P<AUTKAUSEL<<EMANUEL<ESSLEEIESESSELSEE<<<<<<<<<<<<"
+
+        with patch("services.ingestion_service.pytesseract.image_to_string", side_effect=fake_identity_ocr):
+            plan = main.route_uploaded_file(make_png_bytes(), "Reisepass EK.png", "image/png")
+
+        self.assertEqual(plan.pipeline, "vision")
+        self.assertEqual(plan.document_class, "identity_document")
+        self.assertTrue(plan.segments)
+        self.assertIn("EMANUEL KAUSEL", plan.segments[0].text)
+
     def test_route_uploaded_file_uses_text_pipeline_for_text_pdf(self):
         inspection = main.PdfInspectionResult(
             text_segments=[main.DocumentSegment(source_file="doc.pdf", page=1, text="Acme GmbH shareholder register")],
@@ -2818,6 +2830,29 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertEqual(plan.pipeline, "vision")
         self.assertEqual(len(plan.visual_pages), 1)
         render_mock.assert_called_once()
+
+    def test_route_uploaded_file_augments_identity_pdf_ocr_with_visible_name_anchor(self):
+        inspection = main.PdfInspectionResult(
+            text_segments=[],
+            total_text_chars=20,
+            page_count=1,
+            low_text_pages=[1],
+            substantial_text_pages=[],
+            pipeline="vision",
+        )
+
+        def fake_identity_ocr(_image, **kwargs):
+            return "EMANUEL KAUSEL" if kwargs.get("config") else "P<AUTKAUSEL<<EMANUEL<ESSLEEIESESSELSEE<<<<<<<<<<<<"
+
+        with patch.object(main, "inspect_pdf_character", return_value=inspection):
+            with patch.object(main, "render_pdf_pages_to_images", return_value=[sample_visual_page(source_file="Reisepass EK.pdf", page=1)]):
+                with patch("services.ingestion_service.convert_from_bytes", return_value=[Image.new("RGB", (1200, 800), color="white")]):
+                    with patch("services.ingestion_service.pytesseract.image_to_string", side_effect=fake_identity_ocr):
+                        plan = main.route_uploaded_file(b"%PDF", "Reisepass EK.pdf", "application/pdf")
+
+        self.assertEqual(plan.document_class, "identity_document")
+        self.assertTrue(plan.segments)
+        self.assertIn("EMANUEL KAUSEL", plan.segments[0].text)
 
     def test_route_uploaded_file_uses_hybrid_pipeline_for_mixed_pdf(self):
         inspection = main.PdfInspectionResult(
