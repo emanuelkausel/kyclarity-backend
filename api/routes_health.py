@@ -30,6 +30,6 @@ async def debug_pipeline_route(stage: str = "ingestion", files: list[UploadFile]
     return await debug_pipeline(stage, files)
 
 
-@router.get("/")
+@router.api_route("/", methods=["GET", "HEAD"])
 def root_route():
     return root()

@@ -17,6 +17,8 @@ class ModuleStructureTests(unittest.TestCase):
         app = create_app()
         route_paths = {route.path for route in app.routes}
         self.assertTrue({"/", "/extract", "/jobs", "/jobs/{job_id}", "/health", "/health/upstreams", "/debug/pipeline"}.issubset(route_paths))
+        root_methods = next(route.methods for route in app.routes if route.path == "/")
+        self.assertTrue({"GET", "HEAD"}.issubset(root_methods))
 
     def test_backend_service_is_explicit_compatibility_shim(self):
         backend_source = Path("services/backend_service.py").read_text(encoding="utf-8")
