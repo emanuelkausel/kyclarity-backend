@@ -181,6 +181,18 @@ Write a local machine-readable summary:
   --write-summary private_smoke_results/latest.json
 ```
 
+Run a stable sequential release check that executes the local baseline first
+and then each upstream-required case one by one:
+
+```bash
+./venv/bin/python scripts/run_private_release_check.py \
+  --include-upstream-required \
+  --write-summary private_smoke_results/release_check.json
+```
+
+This wrapper is the preferred release-readiness command for real private
+documents because it avoids relying on one very long multimodal batch process.
+
 ## Output and Privacy
 
 The runner intentionally prints only:
@@ -220,3 +232,16 @@ diffs. Keep any written summaries in ignored local directories.
   - all selected `baseline` cases passed
   - no regression in the specific categories you touched
   - any failing `stretch` cases are understood and accepted explicitly
+
+## Recommended Release Check
+
+For a practical local release signal:
+
+1. Run the default public synthetic evals.
+2. Run the default private smoke baseline.
+3. Run the sequential private release check with `--include-upstream-required`
+   if your changes touch OCR-heavy or multimodal extraction paths.
+
+Use the sequential release check as the primary operator command because it
+keeps the final result stable even when individual upstream-required cases are
+slow.
