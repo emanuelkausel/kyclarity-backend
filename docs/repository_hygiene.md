@@ -19,6 +19,7 @@ This repository must not contain real or real-looking customer, identity, or cor
 ## Local Private Test Data
 
 If private document testing is needed, keep those files outside git in a local directory such as `private_test_data/`.
+Use the private smoke runner described in [private_smoke_suite.md](/Users/emanuelkausel/kyclarity-backend/docs/private_smoke_suite.md) so real-document checks stay local and privacy-safe.
 
 ## Guardrails
 

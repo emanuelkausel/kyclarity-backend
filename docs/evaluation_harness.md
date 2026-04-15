@@ -64,6 +64,9 @@ Skip the repeated stability pass:
 
 The command exits nonzero when one or more cases fail.
 
+For real-document smoke checks that must stay outside git, use the private
+runner documented in [private_smoke_suite.md](/Users/emanuelkausel/kyclarity-backend/docs/private_smoke_suite.md).
+
 ## Adding a New Case
 
 1. Add a sanitized or synthetic fixture under `evals/fixtures/inputs/`.

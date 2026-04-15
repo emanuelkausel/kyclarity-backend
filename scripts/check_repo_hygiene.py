@@ -21,6 +21,7 @@ FORBIDDEN_DIR_NAMES = {
     "output files",
     "private_test_data",
     "private-fixtures",
+    "private_smoke_results",
     "local_exports",
     "artifacts",
     "debug",
