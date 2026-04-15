@@ -342,6 +342,7 @@ def build_parser_entity(
         normalized_name = normalize_company_display_name(normalized_name)
         canonical_name = canonicalize_name(normalized_name)
     else:
+        normalized_name = strip_person_birth_details(strip_person_titles(normalized_name)) or normalized_name
         canonical_name = canonicalize_name(strip_person_birth_details(strip_person_titles(normalized_name)))
 
     # Person lines in register excerpts routinely sit next to the filing number
@@ -607,7 +608,17 @@ def parse_management_names(segments: list[DocumentSegment]) -> list[tuple[str, s
                 re.I,
             )
             if inline_match:
-                inline_name = normalize_whitespace(inline_match.group("name"))
+                inline_name = strip_registry_enumerator(
+                    strip_person_birth_details(normalize_whitespace(inline_match.group("name"))),
+                    allow_alpha_marker=True,
+                )
+                inline_name_normalized = transliterate_text(inline_name)
+                if re.search(
+                    r"\b(?:die vertretungsbefugnis|vertretungsbefugnis|wird mit|gesellschafterbeschluss|geregelt|vertritt seit)\b",
+                    inline_name_normalized,
+                    re.I,
+                ):
+                    inline_name = ""
                 normalized = canonicalize_name(strip_person_birth_details(strip_person_titles(inline_name)))
                 if normalized and normalized not in seen:
                     recovered.append((inline_name, line, segment.page))
@@ -628,10 +639,18 @@ def parse_management_names(segments: list[DocumentSegment]) -> list[tuple[str, s
                 continue
             if not in_management_block or not looks_like_shareholder_name_line(line):
                 continue
-            normalized = canonicalize_name(strip_person_birth_details(strip_person_titles(line)))
+            cleaned_line = strip_registry_enumerator(line, allow_alpha_marker=True)
+            normalized_candidate = transliterate_text(cleaned_line)
+            if re.search(
+                r"\b(?:die vertretungsbefugnis|vertretungsbefugnis|wird mit|gesellschafterbeschluss|vertritt seit)\b",
+                normalized_candidate,
+                re.I,
+            ):
+                continue
+            normalized = canonicalize_name(strip_person_birth_details(strip_person_titles(cleaned_line)))
             if normalized in seen:
                 continue
-            recovered.append((line, line, segment.page))
+            recovered.append((cleaned_line, line, segment.page))
             seen.add(normalized)
     return recovered
 
