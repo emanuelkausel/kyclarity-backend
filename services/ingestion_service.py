@@ -370,6 +370,61 @@ def build_visual_page_from_image(raw: bytes, filename: str) -> VisualDocumentPag
     return VisualDocumentPage(source_file=filename or None, page=1, mime_type=mime_type, data_url=data_url)
 
 
+def build_visual_page_tiles(
+    visual_page: VisualDocumentPage,
+    *,
+    rows: int = 2,
+    cols: int = 2,
+    overlap_ratio: float = 0.08,
+) -> list[VisualDocumentPage]:
+    """Split dense chart pages into overlapping tiles for safer vision calls.
+
+    Large organigrams routinely time out or return noisy partial answers when
+    sent as one giant page. Tiling keeps each multimodal call narrower while
+    still covering the whole diagram with a small amount of overlap so labels
+    near borders are not lost.
+    """
+
+    if rows <= 1 and cols <= 1:
+        return [visual_page]
+    try:
+        header, encoded = visual_page.data_url.split(",", 1)
+        mime_type = header.split(":", 1)[1].split(";", 1)[0]
+        with Image.open(io.BytesIO(base64.b64decode(encoded))) as image:
+            normalized = _flatten_image_to_rgb(ImageOps.exif_transpose(image))
+            width, height = normalized.size
+            if width < 32 or height < 32:
+                return [visual_page]
+
+            tile_width = max(1, width // cols)
+            tile_height = max(1, height // rows)
+            overlap_x = int(tile_width * overlap_ratio)
+            overlap_y = int(tile_height * overlap_ratio)
+            tiled_pages: list[VisualDocumentPage] = []
+
+            for row in range(rows):
+                for col in range(cols):
+                    left = max(0, col * tile_width - overlap_x)
+                    upper = max(0, row * tile_height - overlap_y)
+                    right = width if col == cols - 1 else min(width, (col + 1) * tile_width + overlap_x)
+                    lower = height if row == rows - 1 else min(height, (row + 1) * tile_height + overlap_y)
+                    cropped = normalized.crop((left, upper, right, lower))
+                    cropped_mime_type, cropped_data_url = image_to_multimodal_data_url(cropped)
+                    tiled_pages.append(
+                        VisualDocumentPage(
+                            source_file=visual_page.source_file,
+                            page=visual_page.page,
+                            mime_type=cropped_mime_type or mime_type,
+                            data_url=cropped_data_url,
+                        )
+                    )
+            return tiled_pages or [visual_page]
+    except Exception:
+        # Failing closed to the original page keeps extraction functional even
+        # when a local tiling step cannot decode one image payload.
+        return [visual_page]
+
+
 def extract_text_from_pdf(raw: bytes, filename: str) -> list[DocumentSegment]:
     """Extract machine-readable PDF text without invoking OCR or vision."""
 

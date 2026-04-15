@@ -1999,6 +1999,71 @@ class ExtractHardeningTests(unittest.TestCase):
             any("Liability amounts were not converted into ownership percentages" in note for note in processed.ubo_analysis.unresolved_ambiguities)
         )
 
+    def test_post_process_materializes_entities_for_relationship_endpoints(self):
+        segments = [
+            main.DocumentSegment(
+                source_file="kg.pdf",
+                page=1,
+                text=(
+                    "FIRMA\n"
+                    "1 MS SPIRIT HANDELS GmbH & Co KG\n"
+                    "UNBESCHRÄNKT HAFTENDE/R GESELLSCHAFTER/IN\n"
+                    "A Three Rocks GmbH\n"
+                    "KOMMANDITIST/IN HAFTSUMME\n"
+                    "B Benedikt-Alexander Kragora, geb. 24.05.1985\n"
+                    "C Michael Hunoldt, geb. 27.05.1984\n"
+                    "D Stefan Hunoldt, geb. 02.02.1982\n"
+                ),
+            )
+        ]
+        result = main.FinalUBOResult(
+            entities=[
+                sample_entity(
+                    entity_id="c1",
+                    name="MS SPIRIT HANDELS GmbH & Co KG",
+                    canonical_name="ms spirit handels gmbh co kg",
+                    registration_number="FN 12345 i",
+                    address="Liechtensteinstraße 130/2, 1090 Wien",
+                    evidence_text="MS SPIRIT HANDELS GmbH & Co KG",
+                )
+            ],
+            relationships=[
+                sample_relationship(
+                    relationship_id="r1",
+                    from_entity_name="Three Rocks GmbH",
+                    to_entity_name="MS SPIRIT HANDELS GmbH & Co KG",
+                    relationship_type="general_partner_of",
+                    ownership_percent=None,
+                    evidence_text="Unbeschränkt haftende/r Gesellschafter/in Three Rocks GmbH",
+                ),
+                sample_relationship(
+                    relationship_id="r2",
+                    from_entity_name="Benedikt-Alexander Kragora, geb. 24.05.1985",
+                    to_entity_name="MS SPIRIT HANDELS GmbH & Co KG",
+                    relationship_type="limited_partner_of",
+                    ownership_percent=None,
+                    evidence_text="Kommanditist/in Benedikt-Alexander Kragora, geb. 24.05.1985",
+                ),
+            ],
+            ubo_analysis=UBOAnalysis(target_entity="MS SPIRIT HANDELS GmbH & Co KG"),
+        )
+
+        processed = main.post_process_final_output(result, segments, [])
+        entity_names = {entity.name for entity in processed.entities}
+
+        self.assertIn("Three Rocks GmbH", entity_names)
+        self.assertIn("Benedikt-Alexander Kragora", entity_names)
+
+        payload = main.build_response_payload(processed)
+        relationship_payloads = {
+            (relationship["from"], relationship["type"], relationship["to"]): relationship
+            for relationship in payload["relationships"]
+        }
+        gp_edge = relationship_payloads[("Three Rocks GmbH", "general_partner_of", "MS SPIRIT HANDELS GmbH & Co KG")]
+        lp_edge = relationship_payloads[("Benedikt-Alexander Kragora", "limited_partner_of", "MS SPIRIT HANDELS GmbH & Co KG")]
+        self.assertIsNotNone(gp_edge["from_entity_id"])
+        self.assertIsNotNone(lp_edge["from_entity_id"])
+
     def test_build_deterministic_document_facts_skips_shareholder_edges_for_partnership_register(self):
         segments = [
             main.DocumentSegment(
@@ -3091,6 +3156,25 @@ class ExtractHardeningTests(unittest.TestCase):
             main.PRIVACY_STRICT_MINIMIZATION = original_value
 
         self.assertEqual([page.page for page in selected], [1, 2])
+
+    def test_prepare_visual_pages_for_llm_tiles_organigram_pages(self):
+        original_value = main.PRIVACY_STRICT_MINIMIZATION
+        main.PRIVACY_STRICT_MINIMIZATION = True
+        try:
+            raw = make_noisy_png_bytes(width=900, height=900)
+            tiled_source = main.build_visual_page_from_image(raw, "organigramm.png")
+            selected = main.prepare_visual_pages_for_llm(
+                visual_pages=[tiled_source],
+                segments=[],
+                llm_segments=[],
+                document_class="organigram_or_structure_chart",
+            )
+        finally:
+            main.PRIVACY_STRICT_MINIMIZATION = original_value
+
+        self.assertGreaterEqual(len(selected), 4)
+        self.assertTrue(all(page.page == 1 for page in selected))
+        self.assertTrue(all(page.data_url.startswith("data:image/") for page in selected))
 
     def test_build_single_call_input_excludes_source_metadata_by_default(self):
         original_value = main.OPENAI_INCLUDE_SOURCE_METADATA

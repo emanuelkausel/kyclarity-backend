@@ -40,7 +40,9 @@ from domain.target_resolution import resolve_target_entity
 from parsers import share_capital as share_capital_parser
 from schemas import Entity, FinalUBOResult, Relationship
 from services.parser_service import (
+    build_parser_entity,
     build_parser_fallback_segments,
+    infer_entity_type_from_name,
     normalize_person_entity,
     normalize_ownership_percent,
     recover_contributions_from_extracted_evidence,
@@ -206,6 +208,69 @@ def maybe_public_field(key: str, value: Any) -> Any:
     if key == "source_file" and not RESPONSE_INCLUDE_SOURCE_FILE:
         return None
     return value
+
+
+def _materialize_missing_relationship_entities(
+    entities: list[Entity],
+    relationships: list[Relationship],
+) -> list[Entity]:
+    """Add minimal endpoint entities only after graph validation has stabilized.
+
+    Some real register/partnership excerpts yield trustworthy role edges before
+    the upstream path emits the matching entity nodes. Materializing those
+    endpoints late keeps the graph internally consistent without widening
+    earlier noisy extraction stages or persisting any extra source content.
+    """
+
+    expanded = list(entities)
+    alias_index = build_entity_alias_index(expanded)
+    synthetic_counter = 0
+
+    def append_entity(candidate_name: str, *, preferred_types: tuple[str, ...], relationship: Relationship) -> None:
+        nonlocal synthetic_counter, alias_index, expanded
+        if resolve_entity_reference(candidate_name, alias_index=alias_index, preferred_types=preferred_types):
+            return
+
+        if preferred_types == ("address",):
+            entity_type = "address"
+        else:
+            inferred_type = infer_entity_type_from_name(candidate_name)
+            entity_type = inferred_type if inferred_type in preferred_types else preferred_types[0]
+
+        synthetic_counter += 1
+        if entity_type == "address":
+            payload = {
+                "entity_id": f"synthetic-address-{synthetic_counter}",
+                "entity_type": "address",
+                "name": normalize_whitespace(candidate_name),
+                "canonical_name": canonicalize_name(candidate_name),
+                "jurisdiction": None,
+                "registration_number": None,
+                "address": normalize_whitespace(candidate_name),
+                "source_file": relationship.source_file,
+                "page": relationship.page,
+                "evidence_text": normalize_whitespace(relationship.evidence_text or candidate_name),
+                "confidence": relationship.confidence,
+            }
+            expanded.append(Entity.model_validate(payload))
+        else:
+            expanded.append(
+                build_parser_entity(
+                    name=candidate_name,
+                    evidence_text=relationship.evidence_text or candidate_name,
+                    source_file=relationship.source_file,
+                    page=relationship.page,
+                    entity_type=entity_type,
+                )
+            )
+        alias_index = build_entity_alias_index(expanded)
+
+    for relationship in relationships:
+        source_types, target_types = relationship_endpoint_type_preferences(relationship.relationship_type)
+        append_entity(relationship.from_entity_name, preferred_types=source_types, relationship=relationship)
+        append_entity(relationship.to_entity_name, preferred_types=target_types, relationship=relationship)
+
+    return expanded
 
 
 def _is_organigram_like_document(segments: list[Any], relationships: list[Relationship]) -> bool:
@@ -762,6 +827,7 @@ def post_process_final_output(
     deduped_relationships = deduplicate_relationships(validated_relationships)
     merged_entities = merge_entities(deduped_entities)
     merged_relationships = merge_relationships(deduped_relationships)
+    merged_entities = _materialize_missing_relationship_entities(merged_entities, merged_relationships)
     merged_entities.sort(
         key=lambda entity: (
             entity.entity_type,

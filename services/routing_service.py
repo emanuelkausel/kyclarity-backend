@@ -41,7 +41,7 @@ from domain.deduplication import (
 from domain.logging_utils import log_event
 from domain.normalization import normalize_whitespace
 from domain.privacy import privacy_transform_text_for_upstream
-from services.ingestion_service import collect_document_text
+from services.ingestion_service import build_visual_page_tiles, collect_document_text
 from services.parser_service import (
     build_parser_entity,
     build_parser_relationship,
@@ -621,6 +621,21 @@ def prepare_visual_pages_for_llm(
                 continue
         allowed.append(visual_page)
     selected_pages = allowed or visual_pages[:1]
+    if document_class == "organigram_or_structure_chart":
+        tiled_pages: list = []
+        for visual_page in selected_pages[:2]:
+            tiled_pages.extend(build_visual_page_tiles(visual_page))
+        if tiled_pages:
+            selected_pages = tiled_pages[:max(len(selected_pages) * 4, 4)]
+            log_event(
+                logging.INFO,
+                (
+                    f"Tiled organigram visual payload into narrower regions "
+                    f"(pages_in={len(allowed or visual_pages[:1])}, tiles_out={len(selected_pages)})"
+                ),
+                step="privacy_minimization_visual",
+                status="fallback",
+            )
     log_event(
         logging.INFO,
         (
