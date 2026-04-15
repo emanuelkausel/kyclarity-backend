@@ -1611,6 +1611,7 @@ async def extract_payload_from_uploads(file_payloads: list) -> dict[str, Any]:
         identity_payload["evidence_coverage"] = identity_payload["quality"]["evidence_coverage"]
         identity_payload["ambiguity_flags"] = identity_payload["quality"]["ambiguity_flags"]
     if identity_payload is not None and not corporate_payload and not other_payload:
+        payload["graph"] = dict(identity_payload.get("graph") or {})
         payload["quality"] = dict(identity_payload["quality"])
         if payload.get("degraded"):
             payload["quality"] = _merge_quality_flags(
@@ -1619,6 +1620,13 @@ async def extract_payload_from_uploads(file_payloads: list) -> dict[str, Any]:
                 processing_errors=processing_errors,
             )
     else:
+        payload["graph"] = payload.get("graph") or {
+            "target_entity_id": None,
+            "target_resolution_status": "unresolved",
+            "graph_type": "mixed" if payload.get("document_result_type") == "mixed" else None,
+            "entity_resolution_confidence": "low" if payload.get("document_result_type") == "mixed" else "high",
+            "relationship_resolution_confidence": "high",
+        }
         payload["quality"] = _merge_quality_flags(
             payload.get("quality"),
             degraded=payload.get("degraded"),

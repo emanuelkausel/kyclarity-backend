@@ -1016,6 +1016,10 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertEqual(payload["document_result_type"], "identity")
         self.assertIn("identity_result", payload)
         self.assertNotIn("entities", payload)
+        self.assertIn("graph", payload)
+        self.assertIn("graph", payload["identity_result"])
+        self.assertIsNone(payload["graph"]["target_entity_id"])
+        self.assertEqual(payload["graph"]["target_resolution_status"], "unresolved")
         self.assertEqual(len(payload["identity_result"]["holders"]), 1)
         self.assertIsNone(payload["identity_result"]["documents"][0].get("evidence_text"))
         self.assertEqual(payload["identity_result"]["documents"][0]["document_number"], "P1234567")
@@ -1074,6 +1078,7 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertEqual(payload["document_result_type"], "identity")
         self.assertIn("identity_result", payload)
         self.assertNotIn("other_result", payload)
+        self.assertEqual(payload["graph"]["target_resolution_status"], "unresolved")
         self.assertEqual(payload["identity_result"]["holders"][0]["name"], "KAUSEL EMANUEL")
 
     def test_extract_payload_identity_only_uses_identity_quality_as_top_level_quality(self):
@@ -3839,11 +3844,106 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertEqual(payload["relationships"][0]["from_entity_id"], "person_alice_example")
         self.assertEqual(payload["relationships"][0]["to_entity_id"], "company_acme_gmbh")
         self.assertEqual(payload["relationships"][0]["type"], "owns")
+        self.assertTrue(payload["relationships"][0]["is_structural"])
+        self.assertEqual(payload["relationships"][0]["resolution_status"], "resolved")
+        self.assertEqual(payload["relationships"][0]["resolution_confidence"], "high")
         self.assertNotIn("relationship_id", payload["relationships"][0])
         self.assertNotIn("from_entity_name", payload["relationships"][0])
         self.assertNotIn("to_entity_name", payload["relationships"][0])
         self.assertNotIn("relationship_type", payload["relationships"][0])
         self.assertEqual(payload["graph"]["target_entity_id"], "company_acme_gmbh")
+        self.assertEqual(payload["graph"]["target_resolution_status"], "resolved")
+        self.assertEqual(payload["graph"]["graph_type"], "ownership")
+        self.assertEqual(payload["graph"]["entity_resolution_confidence"], "high")
+        self.assertEqual(payload["graph"]["relationship_resolution_confidence"], "high")
+
+    def test_response_payload_includes_stable_ubo_entity_ids(self):
+        result = FinalUBOResult.model_validate(
+            {
+                "entities": [
+                    sample_entity(entity_id="company-1", name="Acme GmbH").model_dump(mode="json"),
+                    sample_entity(entity_id="person-1", entity_type="person", name="Alice Example").model_dump(mode="json"),
+                ],
+                "relationships": [
+                    sample_relationship(
+                        relationship_id="rel-1",
+                        from_entity_name="Alice Example",
+                        to_entity_name="Acme GmbH",
+                        relationship_type="owns",
+                        ownership_percent=100.0,
+                    ).model_dump(mode="json")
+                ],
+                "ubo_analysis": {
+                    "target_entity": "Acme GmbH",
+                    "ubo_list": [
+                        {
+                            "person_name": "Alice Example",
+                            "canonical_name": "alice example",
+                            "total_effective_ownership_percent": 100.0,
+                            "control_basis": ["direct_ownership"],
+                            "chains": ["Alice Example -> Acme GmbH"],
+                            "is_fallback_ubo": False,
+                            "confidence": "high",
+                        }
+                    ],
+                    "ownership_ubos": [],
+                    "foundation_ubos": [],
+                    "control_ubos": [],
+                    "fallback_ubos": [],
+                    "chains": [],
+                    "notes": [],
+                    "unresolved_ambiguities": [],
+                },
+            }
+        )
+
+        payload = main.build_response_payload(result)
+        self.assertEqual(payload["ubo_analysis"]["ubo_list"][0]["ubo_entity_id"], "person_alice_example")
+
+    def test_response_payload_marks_non_structural_relationships_explicitly(self):
+        result = FinalUBOResult.model_validate(
+            {
+                "entities": [
+                    sample_entity(entity_id="company-1", name="Acme GmbH").model_dump(mode="json"),
+                    sample_entity(
+                        entity_id="address-1",
+                        entity_type="address",
+                        name="Example Street 1",
+                        canonical_name="example street 1",
+                        evidence_text="Example Street 1",
+                    ).model_dump(mode="json"),
+                ],
+                "relationships": [
+                    sample_relationship(
+                        relationship_id="rel-1",
+                        from_entity_name="Acme GmbH",
+                        to_entity_name="Example Street 1",
+                        relationship_type="registered_at",
+                        ownership_percent=None,
+                    ).model_dump(mode="json")
+                ],
+                "ubo_analysis": {"target_entity": "Acme GmbH"},
+            }
+        )
+
+        payload = main.build_response_payload(result)
+        self.assertFalse(payload["relationships"][0]["is_structural"])
+
+    def test_response_payload_marks_ambiguous_target_explicitly(self):
+        result = FinalUBOResult.model_validate(
+            {
+                "entities": [
+                    sample_entity(entity_id="company-1", name="Acme GmbH", registration_number="FN 1").model_dump(mode="json"),
+                    sample_entity(entity_id="company-2", name="Beta GmbH", registration_number="FN 2").model_dump(mode="json"),
+                ],
+                "relationships": [],
+                "ubo_analysis": {"target_entity": None},
+            }
+        )
+
+        payload = main.build_response_payload(result)
+        self.assertIsNone(payload["graph"]["target_entity_id"])
+        self.assertEqual(payload["graph"]["target_resolution_status"], "ambiguous")
 
     def test_response_payload_can_hide_privacy_sensitive_fields(self):
         with patch.object(main, "RESPONSE_INCLUDE_EVIDENCE_TEXT", False), patch.object(main, "RESPONSE_INCLUDE_LEGACY_IDS", False), patch.object(main, "RESPONSE_INCLUDE_SOURCE_FILE", False):

@@ -33,6 +33,7 @@ from domain.entity_utils import (
 from domain.logging_utils import log_event
 from domain.normalization import (
     canonicalize_name,
+    confidence_rank,
     normalize_relationship_endpoint_name,
     normalize_whitespace,
 )
@@ -61,6 +62,108 @@ from services.relationship_service import (
     validate_relationship_graph,
 )
 from services.ubo_service import build_ubo_analysis
+
+STRUCTURAL_RELATIONSHIP_TYPES = {
+    "owns",
+    "controls",
+    "shareholder_of",
+    "limited_partner_of",
+    "general_partner_of",
+    "foundation_board_member_of",
+    "founder_of_foundation",
+    "beneficiary_of_foundation",
+    "supervisory_board_member_of",
+    "beneficiary_of",
+    "trustee_of",
+    "settlor_of",
+}
+PARTNERSHIP_GRAPH_RELATIONSHIP_TYPES = {"limited_partner_of", "general_partner_of"}
+FOUNDATION_GRAPH_RELATIONSHIP_TYPES = {
+    "foundation_board_member_of",
+    "founder_of_foundation",
+    "beneficiary_of_foundation",
+    "supervisory_board_member_of",
+}
+
+
+def _resolution_confidence_from_statuses(statuses: list[str], confidences: list[str]) -> str:
+    """Collapse per-edge resolution signals into one stable frontend contract value."""
+
+    if any(status in {"ambiguous", "unresolved"} for status in statuses):
+        return "low"
+    if any(status == "low_confidence" for status in statuses):
+        return "medium"
+    if not confidences:
+        return "high"
+    if all(level == "high" for level in confidences):
+        return "high"
+    if any(level == "low" for level in confidences):
+        return "low"
+    return "medium"
+
+
+def _relationship_resolution_status(from_status: str, to_status: str) -> str:
+    """Expose endpoint resolution state explicitly so the frontend never infers it."""
+
+    endpoint_statuses = [from_status, to_status]
+    if any(status == "ambiguous" for status in endpoint_statuses):
+        return "ambiguous"
+    if any(status == "unresolved" for status in endpoint_statuses):
+        return "unresolved"
+    if any(status == "low_confidence" for status in endpoint_statuses):
+        return "low_confidence"
+    return "resolved"
+
+
+def _is_structural_relationship(relationship_type: str) -> bool:
+    """Flag graph-defining edges explicitly instead of forcing UI type-string heuristics."""
+
+    return relationship_type in STRUCTURAL_RELATIONSHIP_TYPES
+
+
+def _infer_graph_type(
+    entities: list[Entity],
+    relationships: list[Relationship],
+    target_entity: Entity | None,
+) -> str | None:
+    """Label the graph conservatively so the UI does not need to reverse-engineer legal form."""
+
+    structural_types = {relationship.relationship_type for relationship in relationships if _is_structural_relationship(relationship.relationship_type)}
+    has_partnership = bool(structural_types & PARTNERSHIP_GRAPH_RELATIONSHIP_TYPES)
+    has_foundation = (
+        (target_entity is not None and target_entity.entity_type == "foundation")
+        or bool(structural_types & FOUNDATION_GRAPH_RELATIONSHIP_TYPES)
+    )
+    has_ownership = bool(structural_types & {"owns", "shareholder_of", "controls"})
+
+    if has_foundation and (has_partnership or has_ownership):
+        return "mixed"
+    if has_foundation:
+        return "foundation"
+    if has_partnership and has_ownership:
+        return "mixed"
+    if has_partnership:
+        return "partnership"
+    if has_ownership or structural_types:
+        return "ownership"
+    return None
+
+
+def _make_graph_payload(
+    *,
+    target_entity_id: str | None,
+    target_resolution_status: str,
+    graph_type: str | None,
+    entity_resolution_confidence: str,
+    relationship_resolution_confidence: str,
+) -> dict[str, Any]:
+    return {
+        "target_entity_id": target_entity_id,
+        "target_resolution_status": target_resolution_status,
+        "graph_type": graph_type,
+        "entity_resolution_confidence": entity_resolution_confidence,
+        "relationship_resolution_confidence": relationship_resolution_confidence,
+    }
 
 
 def build_identity_response_payload(
@@ -148,10 +251,18 @@ def build_identity_response_payload(
         "evidence_coverage": "partial" if identity_ambiguity_flags else "complete",
         "ambiguity_flags": sorted(set(identity_ambiguity_flags)),
     }
+    graph_payload = _make_graph_payload(
+        target_entity_id=None,
+        target_resolution_status="unresolved",
+        graph_type=None,
+        entity_resolution_confidence="high" if holders or documents else "low",
+        relationship_resolution_confidence="high",
+    )
     return {
         "holders": holders,
         "documents": documents,
         "notes": sorted(set(note for note in notes if note)),
+        "graph": graph_payload,
         "quality": quality_payload,
         "confidence": quality_payload["confidence"],
         "degraded_mode": quality_payload["degraded_mode"],
@@ -695,6 +806,8 @@ def build_response_payload(result: FinalUBOResult) -> dict[str, Any]:
     ]
 
     relationships_payload = []
+    relationship_resolution_statuses: list[str] = []
+    relationship_resolution_confidences: list[str] = []
     for relationship in result.relationships:
         source_types, target_types = relationship_endpoint_type_preferences(relationship.relationship_type)
         from_resolution = resolve_entity_reference_detailed(
@@ -716,6 +829,13 @@ def build_response_payload(result: FinalUBOResult) -> dict[str, Any]:
             relationship_ambiguities.append(f"from:{from_resolution.status}")
         if to_resolution.status != "resolved":
             relationship_ambiguities.append(f"to:{to_resolution.status}")
+        resolution_status = _relationship_resolution_status(from_resolution.status, to_resolution.status)
+        resolution_confidence = _resolution_confidence_from_statuses(
+            [from_resolution.status, to_resolution.status],
+            [from_resolution.confidence, to_resolution.confidence],
+        )
+        relationship_resolution_statuses.append(resolution_status)
+        relationship_resolution_confidences.append(resolution_confidence)
         if relationship_ambiguities:
             ambiguity_flags.append(
                 f"relationship:{relationship.relationship_type}:{normalize_relationship_endpoint_name(relationship.from_entity_name)}->{normalize_relationship_endpoint_name(relationship.to_entity_name)}"
@@ -739,6 +859,9 @@ def build_response_payload(result: FinalUBOResult) -> dict[str, Any]:
                 "page": relationship.page,
                 "evidence_text": maybe_public_field("evidence_text", relationship.evidence_text),
                 "confidence": relationship.confidence,
+                "resolution_status": resolution_status,
+                "resolution_confidence": resolution_confidence,
+                "is_structural": _is_structural_relationship(relationship.relationship_type),
                 "provenance": provenance,
                 "ambiguity_flags": relationship_ambiguities,
                 "legacy_id": maybe_public_field("legacy_id", relationship.relationship_id),
@@ -746,9 +869,29 @@ def build_response_payload(result: FinalUBOResult) -> dict[str, Any]:
         )
 
     ubo_analysis_payload = result.ubo_analysis.model_dump(mode="json")
-    ubo_analysis_payload["target_entity_id"] = (
-        stable_entity_ids.get(id(target_entity)) if target_entity is not None else None
-    )
+    resolved_target_entity_id = stable_entity_ids.get(id(target_entity)) if target_entity is not None else None
+    ubo_analysis_payload["target_entity_id"] = resolved_target_entity_id
+
+    def _attach_ubo_entity_id(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        enriched_items: list[dict[str, Any]] = []
+        for item in items:
+            person_name = item.get("person_name") or ""
+            resolution = resolve_entity_reference_detailed(
+                person_name,
+                alias_index=alias_index,
+                preferred_types=("person",),
+            )
+            resolved_entity = resolution.entity
+            enriched_items.append(
+                {
+                    **item,
+                    "ubo_entity_id": stable_entity_ids.get(id(resolved_entity)) if resolved_entity is not None else None,
+                }
+            )
+        return enriched_items
+
+    for list_key in ("ubo_list", "ownership_ubos", "foundation_ubos", "control_ubos", "fallback_ubos"):
+        ubo_analysis_payload[list_key] = _attach_ubo_entity_id(ubo_analysis_payload.get(list_key, []))
 
     high_conf_entities = sum(1 for entity in result.entities if entity.confidence == "high")
     high_conf_relationships = sum(1 for relationship in result.relationships if relationship.confidence == "high")
@@ -786,13 +929,26 @@ def build_response_payload(result: FinalUBOResult) -> dict[str, Any]:
         "evidence_coverage": evidence_coverage,
         "ambiguity_flags": sorted(set([*ambiguity_flags, *result.ubo_analysis.unresolved_ambiguities])),
     }
+    entity_resolution_confidence = _resolution_confidence_from_statuses(
+        [target_resolution.status],
+        [target_entity.confidence] if target_entity is not None else [],
+    )
+    relationship_resolution_confidence = _resolution_confidence_from_statuses(
+        relationship_resolution_statuses,
+        relationship_resolution_confidences,
+    )
+    graph_payload = _make_graph_payload(
+        target_entity_id=resolved_target_entity_id,
+        target_resolution_status=target_resolution.status,
+        graph_type=_infer_graph_type(result.entities, result.relationships, target_entity),
+        entity_resolution_confidence=entity_resolution_confidence,
+        relationship_resolution_confidence=relationship_resolution_confidence,
+    )
     return {
         "entities": entities_payload,
         "relationships": relationships_payload,
         "ubo_analysis": ubo_analysis_payload,
-        "graph": {
-            "target_entity_id": stable_entity_ids.get(id(target_entity)) if target_entity is not None else None,
-        },
+        "graph": graph_payload,
         "quality": quality_payload,
         "confidence": quality_payload["confidence"],
         "degraded_mode": quality_payload["degraded_mode"],
