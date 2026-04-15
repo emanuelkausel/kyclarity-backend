@@ -9,7 +9,14 @@ from typing import Any
 from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse
 
-from config.runtime import LOG_STACKTRACES, PUBLIC_ERROR_INCLUDE_DETAILS, request_id_ctx, request_method_ctx, request_path_ctx
+from config.runtime import (
+    LOG_STACKTRACES,
+    PUBLIC_ERROR_INCLUDE_DETAILS,
+    auth_client_ctx,
+    request_id_ctx,
+    request_method_ctx,
+    request_path_ctx,
+)
 from domain.privacy import sanitize_text_for_logs, sanitize_value_for_logging
 
 
@@ -20,6 +27,7 @@ class JsonFormatter(logging.Formatter):
             "level": record.levelname,
             "logger": record.name,
             "request_id": getattr(record, "request_id", request_id_ctx.get()),
+            "client_id": getattr(record, "client_id", auth_client_ctx.get()),
             "method": getattr(record, "method", request_method_ctx.get()),
             "route": getattr(record, "route", request_path_ctx.get()),
             "step": getattr(record, "step", "app"),
@@ -63,6 +71,7 @@ def log_event(
     request_id: str | None = None,
     method: str | None = None,
     route: str | None = None,
+    client_id: str | None = None,
     error_type: str | None = None,
     duration_ms: float | None = None,
     upstream_service: str | None = None,
@@ -74,6 +83,7 @@ def log_event(
 ) -> None:
     extra = {
         "request_id": request_id or getattr(getattr(request, "state", None), "request_id", None) or request_id_ctx.get(),
+        "client_id": client_id or getattr(getattr(getattr(request, "state", None), "auth_principal", None), "client_id", None) or auth_client_ctx.get(),
         "method": method or getattr(request, "method", None) or request_method_ctx.get(),
         "route": route or getattr(getattr(request, "url", None), "path", None) or request_path_ctx.get(),
         "step": step,

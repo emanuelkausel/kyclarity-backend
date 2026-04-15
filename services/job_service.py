@@ -16,7 +16,7 @@ from config.runtime import (
 )
 
 extraction_jobs: dict[str, ExtractionJob] = {}
-request_id_job_index: dict[str, str] = {}
+request_id_job_index: dict[tuple[str, str], str] = {}
 
 
 def utc_now_iso() -> str:
@@ -48,7 +48,7 @@ def purge_expired_jobs() -> None:
     for job_id in expired_job_ids:
         job = extraction_jobs.pop(job_id, None)
         if job:
-            request_id_job_index.pop(job.request_id, None)
+            request_id_job_index.pop((job.client_id, job.request_id), None)
 
 
 def sanitized_job_error_payload(error_payload: dict[str, Any] | None) -> dict[str, Any] | None:

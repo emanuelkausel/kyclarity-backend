@@ -68,6 +68,14 @@ OPENAI_MAX_BASE64_BYTES = int(os.getenv("OPENAI_MAX_BASE64_BYTES", str(6 * 1024 
 OPENAI_MAX_TOTAL_PAYLOAD_BYTES = int(os.getenv("OPENAI_MAX_TOTAL_PAYLOAD_BYTES", str(8 * 1024 * 1024)))
 MAX_UPLOAD_SIZE_BYTES = int(os.getenv("MAX_UPLOAD_SIZE_BYTES", str(10 * 1024 * 1024)))
 REQUEST_ID_HEADER = "X-Request-ID"
+AUTH_CREDENTIALS_JSON = os.getenv("KYCLARITY_SERVICE_CREDENTIALS_JSON", "").strip()
+AUTH_CREDENTIALS_FILE = os.getenv("KYCLARITY_SERVICE_CREDENTIALS_FILE", "").strip()
+AUTH_LEGACY_SHARED_KEY_ENABLED = env_flag("AUTH_LEGACY_SHARED_KEY_ENABLED", False)
+AUTH_DEFAULT_RATE_LIMIT_PER_MINUTE = int(os.getenv("AUTH_DEFAULT_RATE_LIMIT_PER_MINUTE", "60"))
+AUTH_DEFAULT_BURST_LIMIT = int(os.getenv("AUTH_DEFAULT_BURST_LIMIT", "10"))
+AUTH_DEFAULT_DAILY_QUOTA = int(os.getenv("AUTH_DEFAULT_DAILY_QUOTA", "0"))
+AUTH_DEFAULT_MAX_CONCURRENT_JOBS = int(os.getenv("AUTH_DEFAULT_MAX_CONCURRENT_JOBS", "2"))
+AUTH_RATE_LIMIT_WINDOW_SECONDS = float(os.getenv("AUTH_RATE_LIMIT_WINDOW_SECONDS", "60"))
 UPSTREAM_FAILURE_THRESHOLD = int(os.getenv("UPSTREAM_FAILURE_THRESHOLD", "3"))
 UPSTREAM_CIRCUIT_OPEN_SECONDS = float(os.getenv("UPSTREAM_CIRCUIT_OPEN_SECONDS", "30"))
 JOB_PROCESSING_TIMEOUT_SECONDS = float(os.getenv("JOB_PROCESSING_TIMEOUT_SECONDS", "240"))
@@ -196,6 +204,7 @@ GENERIC_CURRENCY_PATTERN = re.compile(
 request_id_ctx: ContextVar[str] = ContextVar("request_id", default="-")
 request_method_ctx: ContextVar[str] = ContextVar("request_method", default="-")
 request_path_ctx: ContextVar[str] = ContextVar("request_path", default="-")
+auth_client_ctx: ContextVar[str] = ContextVar("auth_client", default="-")
 
 SENSITIVE_LOG_FIELD_NAMES = {
     "evidence_text",
@@ -471,6 +480,7 @@ class ExtractionJob:
     """In-memory async extraction job used to avoid long-lived sync requests."""
 
     job_id: str
+    client_id: str
     request_id: str
     status: str
     created_at: str

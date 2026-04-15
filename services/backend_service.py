@@ -13,7 +13,6 @@ import base64
 import io
 import logging
 import re
-import secrets
 import time
 import uuid
 import zipfile
@@ -22,7 +21,7 @@ from xml.etree import ElementTree as ET
 
 import pdfplumber
 import pytesseract
-from fastapi import File, Header, HTTPException, Request, UploadFile
+from fastapi import File, HTTPException, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pdf2image import convert_from_bytes
@@ -49,6 +48,7 @@ from services.cache_service import *  # noqa: F401,F403 - compatibility facade f
 from services.extraction_service import *  # noqa: F401,F403 - compatibility facade for extraction orchestration
 from services.ingestion_service import *  # noqa: F401,F403 - compatibility facade for ingestion/routing helpers
 from services.job_service import *  # noqa: F401,F403 - compatibility facade for async job state helpers
+from services.auth_service import *  # noqa: F401,F403 - compatibility facade for scoped auth helpers
 from services.openai_service import *  # noqa: F401,F403 - compatibility facade for upstream client helpers
 from services.parser_service import *  # noqa: F401,F403 - compatibility facade for parser-first register extraction helpers
 from services.postprocess_service import *  # noqa: F401,F403 - compatibility facade for final payload assembly
@@ -120,16 +120,15 @@ def privacy_transform_text_for_upstream(text: str) -> str:
 
 
 def validate_runtime_configuration() -> None:
-    api_key = get_api_key()
-    if not api_key:
-        msg = "Missing required environment variable: KYCLARITY_API_KEY"
+    try:
+        validate_auth_configuration()
+    except RuntimeError as exc:
+        msg = str(exc)
         if is_production_environment():
             log_event(logging.CRITICAL, msg, step="startup", status="failed")
             raise RuntimeError(msg)
         log_event(logging.WARNING, msg, step="startup", status="degraded")
-        return
 
-    log_event(logging.INFO, "API key auth is active for /extract endpoint", step="startup", status="ready")
     log_event(
         logging.INFO,
         f"OpenAI request configuration active (model={OPENAI_MODEL}, service_tier={OPENAI_SERVICE_TIER})",
@@ -149,6 +148,7 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
         request_token = request_id_ctx.set(request_id)
         method_token = request_method_ctx.set(request.method)
         path_token = request_path_ctx.set(request.url.path)
+        client_token = auth_client_ctx.set("-")
         started = time.perf_counter()
 
         log_event(logging.INFO, "Request started", step="request", status="started")
@@ -165,6 +165,7 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
             )
             return response
         finally:
+            auth_client_ctx.reset(client_token)
             request_id_ctx.reset(request_token)
             request_method_ctx.reset(method_token)
             request_path_ctx.reset(path_token)
@@ -275,34 +276,6 @@ def build_json_schema(schema_model: type[BaseModel], schema_name: str) -> dict[s
     }
 
 
-def require_api_key(
-    x_api_key: str | None = Header(default=None, alias="X-API-Key"),
-    authorization: str | None = Header(default=None, alias="Authorization"),
-) -> None:
-    api_key = get_api_key()
-    if not api_key:
-        raise HTTPException(status_code=500, detail="Server misconfigured: missing KYCLARITY_API_KEY")
-
-    token = None
-    if x_api_key:
-        token = x_api_key.strip()
-    elif authorization and authorization.lower().startswith("bearer "):
-        token = authorization.split(None, 1)[1].strip()
-
-    if not token or not secrets.compare_digest(token, api_key):
-        log_event(logging.WARNING, "Unauthorized request", step="auth", status="failed")
-        raise HTTPException(status_code=401, detail="Invalid or missing API key")
-
-
-def require_debug_access(x_debug_token: str | None = Header(default=None, alias="X-Debug-Token")) -> None:
-    """Disable high-risk debug surfaces unless operators explicitly opt in."""
-
-    if not DEBUG_ENDPOINTS_ENABLED:
-        raise HTTPException(status_code=404, detail="Not found.")
-    if DEBUG_ENDPOINTS_TOKEN and not (x_debug_token and secrets.compare_digest(x_debug_token.strip(), DEBUG_ENDPOINTS_TOKEN)):
-        raise HTTPException(status_code=403, detail="Invalid or missing debug token.")
-
-
 # ---------------------------------------------------------------------------
 # Async job endpoints
 # ---------------------------------------------------------------------------
@@ -318,6 +291,7 @@ async def process_extraction_job(job_id: str, file_payloads: list[UploadedFilePa
     method_token = request_method_ctx.set("JOB")
     path_token = request_path_ctx.set(f"/jobs/{job_id}")
     job = extraction_jobs[job_id]
+    client_token = auth_client_ctx.set(job.client_id)
     try:
         update_job(job, status="processing")
         payload = await asyncio.wait_for(
@@ -351,6 +325,7 @@ async def process_extraction_job(job_id: str, file_payloads: list[UploadedFilePa
         )
     finally:
         clear_uploaded_file_payloads(file_payloads)
+        auth_client_ctx.reset(client_token)
         request_id_ctx.reset(request_token)
         request_method_ctx.reset(method_token)
         request_path_ctx.reset(path_token)
@@ -362,7 +337,12 @@ async def create_job(request: Request, files: list[UploadFile] = File(...)):
         raise HTTPException(status_code=400, detail="No files uploaded.")
 
     request_id = get_request_id_from_state(request)
-    existing_job_id = request_id_job_index.get(request_id)
+    principal = getattr(request.state, "auth_principal", None)
+    if principal is None:
+        raise HTTPException(status_code=500, detail="Authenticated client context missing.")
+    enforce_concurrent_job_limit(principal, request=request)
+
+    existing_job_id = request_id_job_index.get((principal.client_id, request_id))
     if existing_job_id and existing_job_id in extraction_jobs:
         return JSONResponse(serialize_job(extraction_jobs[existing_job_id]), status_code=200)
 
@@ -385,6 +365,7 @@ async def create_job(request: Request, files: list[UploadFile] = File(...)):
     now = utc_now_iso()
     job = ExtractionJob(
         job_id=job_id,
+        client_id=principal.client_id,
         request_id=request_id,
         status="queued",
         created_at=now,
@@ -392,16 +373,40 @@ async def create_job(request: Request, files: list[UploadFile] = File(...)):
         files=filenames,
     )
     extraction_jobs[job_id] = job
-    request_id_job_index[request_id] = job_id
+    request_id_job_index[(principal.client_id, request_id)] = job_id
+    log_event(
+        logging.INFO,
+        "Extraction job accepted",
+        step="job",
+        status="accepted",
+        request=request,
+        client_id=principal.client_id,
+        details={"job_id": job_id, "file_count": len(files)},
+    )
     asyncio.create_task(process_extraction_job(job_id, file_payloads, request_id))
     return JSONResponse(serialize_job(job), status_code=202, headers={REQUEST_ID_HEADER: request_id})
 
 
-async def get_job(job_id: str):
+async def get_job(request: Request, job_id: str):
     purge_expired_jobs()
     job = extraction_jobs.get(job_id)
     if job is None:
         raise HTTPException(status_code=404, detail="Job not found.")
+    principal = getattr(request.state, "auth_principal", None)
+    if principal is None:
+        raise HTTPException(status_code=500, detail="Authenticated client context missing.")
+    if principal.client_id != job.client_id and AUTH_SCOPE_ADMIN_OPS not in principal.scopes:
+        log_event(
+            logging.WARNING,
+            "Job access forbidden",
+            step="authz",
+            status="failed",
+            request=request,
+            client_id=principal.client_id,
+            response_status=403,
+            details={"job_id": job_id},
+        )
+        raise HTTPException(status_code=403, detail="Forbidden: cannot access another client's job.")
     return JSONResponse(serialize_job(job), headers={REQUEST_ID_HEADER: job.request_id})
 
 

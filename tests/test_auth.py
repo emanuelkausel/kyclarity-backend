@@ -102,6 +102,31 @@ async def fake_process_chunked_document_call(_segments):
     return await fake_llm_process_chunk(None)
 
 
+async def fake_extract_payload_from_uploads(_file_payloads):
+    return {
+        "entities": [
+            {
+                "id": "entity-1",
+                "type": "company",
+                "name": "Acme GmbH",
+                "canonical_name": "acme gmbh",
+            }
+        ],
+        "relationships": [],
+        "ubo_analysis": {
+            "target_entity": None,
+            "ubo_list": [],
+            "ownership_ubos": [],
+            "foundation_ubos": [],
+            "control_ubos": [],
+            "fallback_ubos": [],
+            "chains": [],
+            "notes": [],
+            "unresolved_ambiguities": [],
+        },
+    }
+
+
 def sample_visual_page(**overrides):
     payload = {
         "source_file": "test.png",
@@ -131,13 +156,68 @@ class ExtractHardeningTests(unittest.TestCase):
     def setUp(self):
         # The default patches keep endpoint tests focused on backend orchestration
         # rather than external OpenAI calls or file parsing side effects.
-        os.environ["KYCLARITY_API_KEY"] = "test-secret"
+        os.environ["KYCLARITY_SERVICE_CREDENTIALS_JSON"] = json.dumps(
+            {
+                "credentials": [
+                    {
+                        "client_id": "extract-client",
+                        "api_key": "test-secret",
+                        "scopes": ["extract:run", "jobs:create", "jobs:read"],
+                        "rate_limit_per_minute": 1000,
+                        "burst_limit": 200,
+                        "max_concurrent_jobs": 2,
+                    },
+                    {
+                        "client_id": "admin-client",
+                        "api_key": "admin-secret",
+                        "scopes": ["admin:ops", "jobs:read"],
+                        "rate_limit_per_minute": 1000,
+                        "burst_limit": 200,
+                    },
+                    {
+                        "client_id": "debug-client",
+                        "api_key": "debug-secret",
+                        "scopes": ["debug:read"],
+                        "rate_limit_per_minute": 1000,
+                        "burst_limit": 200,
+                    },
+                    {
+                        "client_id": "partner-client",
+                        "api_key": "partner-secret",
+                        "scopes": ["jobs:read"],
+                        "rate_limit_per_minute": 1000,
+                        "burst_limit": 200,
+                    },
+                    {
+                        "client_id": "disabled-client",
+                        "api_key": "disabled-secret",
+                        "scopes": ["extract:run"],
+                        "enabled": False,
+                    },
+                    {
+                        "client_id": "limited-client",
+                        "api_key": "limited-secret",
+                        "scopes": ["extract:run"],
+                        "rate_limit_per_minute": 1,
+                        "burst_limit": 1,
+                    },
+                ]
+            }
+        )
+        os.environ.pop("AUTH_LEGACY_SHARED_KEY_ENABLED", None)
+        os.environ.pop("KYCLARITY_API_KEY", None)
+        main.reset_auth_runtime_state()
         main.upstream_health_state.clear()
         main.extraction_jobs.clear()
         main.request_id_job_index.clear()
         main.extraction_result_cache.clear()
         self.client = TestClient(main.app, raise_server_exceptions=False)
         self.base_headers = {"X-API-Key": "test-secret"}
+        self.admin_headers = {"X-API-Key": "admin-secret"}
+        self.debug_headers = {"X-API-Key": "debug-secret"}
+        self.partner_headers = {"X-API-Key": "partner-secret"}
+        self.disabled_headers = {"X-API-Key": "disabled-secret"}
+        self.limited_headers = {"X-API-Key": "limited-secret"}
         self.default_patches = [
             patch.object(main, "extract_text_from_generic_bytes", lambda *_: "hello world " * 5),
             patch.object(main, "process_single_document_call", fake_process_single_document_call),
@@ -149,7 +229,10 @@ class ExtractHardeningTests(unittest.TestCase):
     def tearDown(self):
         for patcher in reversed(self.default_patches):
             patcher.stop()
+        os.environ.pop("KYCLARITY_SERVICE_CREDENTIALS_JSON", None)
+        os.environ.pop("AUTH_LEGACY_SHARED_KEY_ENABLED", None)
         os.environ.pop("KYCLARITY_API_KEY", None)
+        main.reset_auth_runtime_state()
         main.upstream_health_state.clear()
         main.extraction_jobs.clear()
         main.request_id_job_index.clear()
@@ -194,11 +277,11 @@ class ExtractHardeningTests(unittest.TestCase):
 
     def test_extract_missing_header_returns_401(self):
         response = self.upload(headers={})
-        self.assert_error(response, 401, "unauthorized", "Invalid or missing API key")
+        self.assert_error(response, 401, "unauthorized", "Invalid or missing credential.")
 
     def test_extract_wrong_key_returns_401(self):
         response = self.upload(headers={"X-API-Key": "wrong-secret"})
-        self.assert_error(response, 401, "unauthorized", "Invalid or missing API key")
+        self.assert_error(response, 401, "unauthorized", "Invalid or missing credential.")
 
     def test_extract_accepts_x_api_key(self):
         response = self.upload(headers={"X-API-Key": "test-secret"})
@@ -480,7 +563,7 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertEqual(create_mock.call_count, 2)
 
     def test_health_endpoint_exposes_openai_state(self):
-        response = self.client.get("/health/upstreams", headers=self.base_headers)
+        response = self.client.get("/health/upstreams", headers=self.admin_headers)
         self.assertEqual(response.status_code, 200)
         payload = response.json()
         self.assertIn("openai", payload["upstreams"])
@@ -489,28 +572,34 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertIn("circuit_open", payload["upstreams"]["openai"])
         self.assertNotIn("last_error_message", payload["upstreams"]["openai"])
 
+    def test_health_endpoint_forbids_non_admin_client(self):
+        response = self.client.get("/health/upstreams", headers=self.base_headers)
+        self.assert_error(response, 403, "http_error", "Forbidden: insufficient scope.")
+
     def test_create_job_returns_202_and_completed_result(self):
-        response = self.create_job(headers={"X-API-Key": "test-secret", "X-Request-ID": "job-req-1"})
-        self.assertEqual(response.status_code, 202)
-        payload = response.json()
-        self.assertEqual(payload["status"], "queued")
-        self.assertEqual(payload["request_id"], "job-req-1")
-        terminal_payload = self.wait_for_job(payload["job_id"])
-        self.assertEqual(terminal_payload["status"], "completed")
-        self.assertIn("result", terminal_payload)
-        self.assertIn("entities", terminal_payload["result"])
-        self.assertEqual(terminal_payload["request_id"], "job-req-1")
+        with patch.object(main, "extract_payload_from_uploads", fake_extract_payload_from_uploads):
+            response = self.create_job(headers={"X-API-Key": "test-secret", "X-Request-ID": "job-req-1"})
+            self.assertEqual(response.status_code, 202)
+            payload = response.json()
+            self.assertEqual(payload["status"], "queued")
+            self.assertEqual(payload["request_id"], "job-req-1")
+            terminal_payload = self.wait_for_job(payload["job_id"])
+            self.assertEqual(terminal_payload["status"], "completed")
+            self.assertIn("result", terminal_payload)
+            self.assertIn("entities", terminal_payload["result"])
+            self.assertEqual(terminal_payload["request_id"], "job-req-1")
 
     def test_create_job_reuses_existing_job_for_same_request_id(self):
         headers = {"X-API-Key": "test-secret", "X-Request-ID": "job-req-idempotent"}
-        first_response = self.create_job(headers=headers)
-        self.assertEqual(first_response.status_code, 202)
-        first_payload = first_response.json()
-        second_response = self.create_job(headers=headers)
-        self.assertEqual(second_response.status_code, 200)
-        second_payload = second_response.json()
-        self.assertEqual(second_payload["job_id"], first_payload["job_id"])
-        self.wait_for_job(first_payload["job_id"], headers=headers)
+        with patch.object(main, "extract_payload_from_uploads", fake_extract_payload_from_uploads):
+            first_response = self.create_job(headers=headers)
+            self.assertEqual(first_response.status_code, 202)
+            first_payload = first_response.json()
+            second_response = self.create_job(headers=headers)
+            self.assertEqual(second_response.status_code, 200)
+            second_payload = second_response.json()
+            self.assertEqual(second_payload["job_id"], first_payload["job_id"])
+            self.wait_for_job(first_payload["job_id"], headers=headers)
 
     def test_get_job_returns_404_for_unknown_job(self):
         response = self.client.get("/jobs/does-not-exist", headers=self.base_headers)
@@ -593,7 +682,7 @@ class ExtractHardeningTests(unittest.TestCase):
         with patch.object(main, "DEBUG_ENDPOINTS_ENABLED", True):
             response = self.client.post(
                 "/debug/pipeline?stage=ingestion",
-                headers=self.base_headers,
+                headers=self.debug_headers,
                 files={"files": ("test.txt", io.BytesIO(b"abc"), "text/plain")},
             )
         self.assertEqual(response.status_code, 200)
@@ -601,10 +690,64 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertEqual(payload["stage"], "ingestion")
         self.assertIn("pipeline", payload)
 
+    def test_debug_pipeline_requires_debug_scope(self):
+        with patch.object(main, "DEBUG_ENDPOINTS_ENABLED", True):
+            response = self.client.post(
+                "/debug/pipeline?stage=ingestion",
+                headers=self.base_headers,
+                files={"files": ("test.txt", io.BytesIO(b"abc"), "text/plain")},
+            )
+        self.assert_error(response, 403, "http_error", "Forbidden: insufficient scope.")
+
+    def test_debug_pipeline_requires_debug_token_when_configured(self):
+        with patch.object(main, "DEBUG_ENDPOINTS_ENABLED", True):
+            with patch.object(main, "DEBUG_ENDPOINTS_TOKEN", "operator-token"):
+                response = self.client.post(
+                    "/debug/pipeline?stage=ingestion",
+                    headers=self.debug_headers,
+                    files={"files": ("test.txt", io.BytesIO(b"abc"), "text/plain")},
+                )
+        self.assert_error(response, 403, "http_error", "Invalid or missing debug token.")
+
+    def test_disabled_credential_is_rejected(self):
+        response = self.upload(headers=self.disabled_headers)
+        self.assert_error(response, 403, "http_error", "Credential disabled.")
+
+    def test_legacy_shared_key_is_transitional_and_opt_in(self):
+        os.environ["AUTH_LEGACY_SHARED_KEY_ENABLED"] = "true"
+        os.environ["KYCLARITY_API_KEY"] = "legacy-secret"
+        main.reset_auth_runtime_state()
+        response = self.upload(headers={"X-API-Key": "legacy-secret"})
+        self.assertEqual(response.status_code, 200)
+
+    def test_rate_limiting_is_enforced_per_client(self):
+        first = self.upload(headers=self.limited_headers)
+        second = self.upload(headers=self.limited_headers)
+        self.assertEqual(first.status_code, 200)
+        self.assert_error(second, 429, "rate_limited", "Rate limit exceeded.")
+
+    def test_jobs_are_isolated_per_client(self):
+        with patch.object(main, "extract_payload_from_uploads", fake_extract_payload_from_uploads):
+            response = self.create_job(headers={"X-API-Key": "test-secret", "X-Request-ID": "job-req-owned"})
+            self.assertEqual(response.status_code, 202)
+            job_id = response.json()["job_id"]
+            terminal_payload = self.wait_for_job(job_id)
+            self.assertEqual(terminal_payload["status"], "completed")
+        forbidden = self.client.get(f"/jobs/{job_id}", headers=self.partner_headers)
+        self.assert_error(forbidden, 403, "http_error", "Forbidden: cannot access another client's job.")
+
+    def test_auth_logs_do_not_expose_secret_values(self):
+        with patch.object(main.logger, "log") as log_mock:
+            response = self.upload(headers={"X-API-Key": "super-secret-token"})
+        self.assertEqual(response.status_code, 401)
+        rendered = " ".join(str(arg) for call in log_mock.call_args_list for arg in (*call.args, *call.kwargs.values()))
+        self.assertNotIn("super-secret-token", rendered)
+
     def test_purge_expired_jobs_removes_terminal_jobs(self):
         old_timestamp = datetime.fromtimestamp(time.time() - 3600, timezone.utc).isoformat()
         job = main.ExtractionJob(
             job_id="job-1",
+            client_id="extract-client",
             request_id="req-1",
             status="completed",
             created_at=old_timestamp,
@@ -614,11 +757,11 @@ class ExtractHardeningTests(unittest.TestCase):
             result={"entities": []},
         )
         main.extraction_jobs["job-1"] = job
-        main.request_id_job_index["req-1"] = "job-1"
+        main.request_id_job_index[("extract-client", "req-1")] = "job-1"
         with patch.object(main, "JOB_RETENTION_COMPLETED_SECONDS", 1):
             main.purge_expired_jobs()
         self.assertNotIn("job-1", main.extraction_jobs)
-        self.assertNotIn("req-1", main.request_id_job_index)
+        self.assertNotIn(("extract-client", "req-1"), main.request_id_job_index)
 
     def test_build_error_response_redacts_sensitive_details(self):
         with patch.object(main, "PUBLIC_ERROR_INCLUDE_DETAILS", False):
