@@ -19,6 +19,7 @@ from config.runtime import (
     RETENTION_INCLUDE_LEGACY_IDS,
     RETENTION_INCLUDE_SOURCE_FILE,
 )
+from services.job_spool_service import job_spool_exists
 from services.runtime_state_store import get_runtime_state_store
 
 JOB_STATUS_QUEUED = "queued"
@@ -92,7 +93,7 @@ def reconcile_incomplete_jobs() -> int:
     for job in list(iter_active_jobs()):
         if job.status not in ACTIVE_JOB_STATUSES:
             continue
-        if job.spool_path:
+        if job.spool_path and job_spool_exists(job.spool_path):
             job.status = JOB_STATUS_QUEUED
             job.updated_at = utc_now_iso()
             job.claimed_by = None

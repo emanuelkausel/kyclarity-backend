@@ -77,6 +77,35 @@ Queued job metadata is durable, but actual execution can run in two modes:
 `external` is the production-safer mode because API availability and job
 execution are no longer coupled to the same process lifecycle.
 
+### Job Spool Backends
+
+Queued jobs still need short-lived access to raw upload bytes. Those bytes live
+in a separate spool layer and are referenced from job metadata via an opaque
+spool reference.
+
+Backends:
+- `JOB_SPOOL_BACKEND=redis`
+  - production-ready option for separated API/worker deployments
+  - uses aggressive TTL and no durable job metadata tables for raw bytes
+- `JOB_SPOOL_BACKEND=filesystem`
+  - simple local default under `JOB_SPOOL_DIR`
+- `JOB_SPOOL_BACKEND=sqlite`
+  - restart-safe local/dev fallback when a filesystem spool is inconvenient
+
+Examples:
+
+```bash
+JOB_SPOOL_BACKEND=redis
+JOB_SPOOL_REDIS_URL=redis://localhost:6379/1
+JOB_WORKER_MODE=external
+```
+
+```bash
+JOB_SPOOL_BACKEND=filesystem
+JOB_SPOOL_DIR=/tmp/kyclarity-job-spool
+JOB_WORKER_MODE=embedded
+```
+
 ### Retention
 
 - terminal job metadata uses the existing job retention TTLs
@@ -105,5 +134,6 @@ configured runtime store is unavailable.
   a multi-instance coordination backend.
 - The local SQLite file is intentionally ignored via `.gitignore`.
 - In `external` mode, jobs remain `queued` until a worker process is running.
-- The short-lived spool in `JOB_SPOOL_DIR` is still local filesystem state; it
-  keeps raw uploads out of Redis/SQLite but is not a shared blob store.
+- Redis spool mode is the preferred option when API and worker do not share a
+  filesystem.
+- Filesystem spool mode remains host-local by design.

@@ -85,7 +85,12 @@ JOB_WORKER_MODE = os.getenv("JOB_WORKER_MODE", "embedded").strip().lower() or "e
 JOB_WORKER_POLL_SECONDS = float(os.getenv("JOB_WORKER_POLL_SECONDS", "0.1"))
 JOB_CLAIM_TTL_SECONDS = float(os.getenv("JOB_CLAIM_TTL_SECONDS", str(max(JOB_PROCESSING_TIMEOUT_SECONDS + 30.0, 300.0))))
 JOB_CLAIM_HEARTBEAT_SECONDS = float(os.getenv("JOB_CLAIM_HEARTBEAT_SECONDS", "30"))
+JOB_SPOOL_BACKEND = os.getenv("JOB_SPOOL_BACKEND", "auto").strip().lower() or "auto"
+JOB_SPOOL_TTL_SECONDS = float(os.getenv("JOB_SPOOL_TTL_SECONDS", str(max(JOB_PROCESSING_TIMEOUT_SECONDS + 600.0, 1800.0))))
 JOB_SPOOL_DIR = os.getenv("JOB_SPOOL_DIR", os.path.join(str(os.getcwd()), "tmp", "job_spool")).strip()
+JOB_SPOOL_SQLITE_PATH = os.getenv("JOB_SPOOL_SQLITE_PATH", str(os.path.join(str(os.getcwd()), ".job_spool.sqlite3"))).strip()
+JOB_SPOOL_REDIS_URL = os.getenv("JOB_SPOOL_REDIS_URL", os.getenv("REDIS_URL", "")).strip()
+JOB_SPOOL_NAMESPACE = os.getenv("JOB_SPOOL_NAMESPACE", f"kyclarity:spool:{RUNTIME_ENV or 'local'}").strip()
 PRIVACY_STRICT_MINIMIZATION = env_flag("PRIVACY_STRICT_MINIMIZATION", IS_PRODUCTION_DEFAULT)
 PRIVACY_ENABLE_PSEUDONYMIZATION = env_flag("PRIVACY_ENABLE_PSEUDONYMIZATION", False)
 # Source filenames and local provenance metadata do not materially improve

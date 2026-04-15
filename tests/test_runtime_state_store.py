@@ -11,7 +11,8 @@ from unittest.mock import patch
 from fastapi import HTTPException
 from starlette.requests import Request
 
-from config.runtime import ExtractionJob
+from config.runtime import ExtractionJob, UploadedFilePayload
+from services import job_spool_service as spool_module
 from services import runtime_state_store as runtime_state_module
 from services.auth_service import AuthPrincipal, enforce_rate_limits
 from services.job_service import create_job, get_job, get_job_by_request, reconcile_incomplete_jobs, update_job
@@ -22,10 +23,13 @@ class RuntimeStateStoreTests(unittest.TestCase):
     def setUp(self):
         self.tmp_dir = TemporaryDirectory()
         self.db_path = str(Path(self.tmp_dir.name) / "runtime-state.sqlite3")
+        self.spool_db_path = str(Path(self.tmp_dir.name) / "job-spool.sqlite3")
         runtime_state_module.reset_runtime_state_store()
+        spool_module.reset_job_spool_store()
 
     def tearDown(self):
         runtime_state_module.reset_runtime_state_store()
+        spool_module.reset_job_spool_store()
         self.tmp_dir.cleanup()
 
     def _install_store(self) -> SQLiteRuntimeStateStore:
@@ -180,28 +184,65 @@ class RuntimeStateStoreTests(unittest.TestCase):
 
     def test_reconcile_incomplete_jobs_requeues_when_spool_exists(self):
         self._install_store()
-        create_job(
-            ExtractionJob(
-                job_id="job-requeue",
-                client_id="client-a",
-                request_id="req-requeue",
-                status="processing",
-                created_at="2026-04-15T10:00:00+00:00",
-                updated_at="2026-04-15T10:00:00+00:00",
-                files=["scan.pdf"],
-                spool_path="/tmp/spool/job-requeue",
-                concurrency_token="slot-1",
-                claimed_by="worker-1",
-                claim_expires_at="2026-04-15T10:05:00+00:00",
+        with patch.dict(
+            os.environ,
+            {
+                "JOB_SPOOL_BACKEND": "sqlite",
+                "JOB_SPOOL_SQLITE_PATH": self.spool_db_path,
+            },
+            clear=False,
+        ):
+            spool_module.reset_job_spool_store()
+            spool_ref = spool_module.create_job_spool(
+                "job-requeue",
+                [UploadedFilePayload(filename="scan.pdf", content_type="application/pdf", raw=b"pdf-bytes")],
             )
-        )
+            create_job(
+                ExtractionJob(
+                    job_id="job-requeue",
+                    client_id="client-a",
+                    request_id="req-requeue",
+                    status="processing",
+                    created_at="2026-04-15T10:00:00+00:00",
+                    updated_at="2026-04-15T10:00:00+00:00",
+                    files=["scan.pdf"],
+                    spool_path=spool_ref,
+                    concurrency_token="slot-1",
+                    claimed_by="worker-1",
+                    claim_expires_at="2026-04-15T10:05:00+00:00",
+                )
+            )
 
-        reconciled = reconcile_incomplete_jobs()
-        self.assertEqual(reconciled, 1)
-        reloaded_job = get_job("job-requeue")
-        self.assertIsNotNone(reloaded_job)
-        self.assertEqual(reloaded_job.status, "queued")
-        self.assertIsNone(reloaded_job.claimed_by)
+            reconciled = reconcile_incomplete_jobs()
+            self.assertEqual(reconciled, 1)
+            reloaded_job = get_job("job-requeue")
+            self.assertIsNotNone(reloaded_job)
+            self.assertEqual(reloaded_job.status, "queued")
+            self.assertIsNone(reloaded_job.claimed_by)
+            self.assertTrue(spool_module.job_spool_exists(spool_ref))
+
+    def test_sqlite_job_spool_roundtrip(self):
+        with patch.dict(
+            os.environ,
+            {
+                "JOB_SPOOL_BACKEND": "sqlite",
+                "JOB_SPOOL_SQLITE_PATH": self.spool_db_path,
+            },
+            clear=False,
+        ):
+            spool_module.reset_job_spool_store()
+            spool_ref = spool_module.create_job_spool(
+                "job-spool",
+                [UploadedFilePayload(filename="doc.txt", content_type="text/plain", raw=b"hello world")],
+            )
+            self.assertTrue(spool_ref.startswith("sqlite:"))
+            self.assertTrue(spool_module.job_spool_exists(spool_ref))
+            payloads = spool_module.load_job_spool(spool_ref)
+            self.assertEqual(len(payloads), 1)
+            self.assertEqual(payloads[0].filename, "doc.txt")
+            self.assertEqual(payloads[0].raw, b"hello world")
+            spool_module.purge_job_spool(spool_ref)
+            self.assertFalse(spool_module.job_spool_exists(spool_ref))
 
     def test_auth_enforcement_fails_closed_when_state_store_unavailable(self):
         principal = AuthPrincipal(

@@ -33,6 +33,7 @@ from services.job_service import (
 )
 from services.openai_service import UpstreamServiceError
 from services.job_spool_service import create_job_spool
+from services.job_spool_service import JobSpoolUnavailableError
 from services.job_spool_service import purge_job_spool
 from services.job_worker import ensure_job_worker_started
 from services.runtime_state_store import RuntimeStateUnavailableError
@@ -196,11 +197,11 @@ async def create_job(request: Request, files: list[UploadFile]):
         # must stay honest and only queue work for a separate worker process.
         if JOB_WORKER_MODE == "embedded":
             ensure_job_worker_started()
-    except RuntimeStateUnavailableError as exc:
+    except (RuntimeStateUnavailableError, JobSpoolUnavailableError) as exc:
         from services.auth_service import release_concurrent_job_slot
 
         release_concurrent_job_slot(client_id=principal.client_id, token=concurrency_token)
-        raise HTTPException(status_code=503, detail="Runtime state backend unavailable.") from exc
+        raise HTTPException(status_code=503, detail="Runtime job backend unavailable.") from exc
     except Exception:
         from services.auth_service import release_concurrent_job_slot
 

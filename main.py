@@ -95,6 +95,7 @@ from services.ingestion_service import (
 )
 from services.job_service import extraction_jobs, minimize_payload_for_retention, purge_expired_jobs, request_id_job_index
 from services.job_worker import reset_job_worker_state
+from services.job_spool_service import reset_job_spool_store
 from services.openai_service import UpstreamServiceError, client, upstream_health_state
 from services.runtime_state_store import reset_runtime_state_store
 from services.parser_service import (
@@ -283,6 +284,7 @@ __all__ = [
     "repair_relationship_targets",
     "request_id_job_index",
     "reset_job_worker_state",
+    "reset_job_spool_store",
     "reset_auth_runtime_state",
     "reset_runtime_state_store",
     "resolve_shareholder_target_entity",

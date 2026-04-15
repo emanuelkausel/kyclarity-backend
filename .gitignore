@@ -26,6 +26,8 @@ debug/
 tmp/
 .runtime_state.sqlite3
 .runtime_state.sqlite3-*
+.job_spool.sqlite3
+.job_spool.sqlite3-*
 
 # Raw document/image formats are never committed to this repository.
 *.pdf
