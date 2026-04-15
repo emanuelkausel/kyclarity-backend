@@ -78,6 +78,32 @@ def minimize_payload_for_retention(payload: dict[str, Any] | None) -> dict[str, 
         if isinstance(value, dict):
             minimized: dict[str, Any] = {}
             for key, nested in value.items():
+                if key == "identity_result" and isinstance(nested, dict):
+                    minimized[key] = {
+                        "holders": [
+                            {
+                                "id": holder.get("id"),
+                                "name": holder.get("name"),
+                                "canonical_name": holder.get("canonical_name"),
+                                "jurisdiction": holder.get("jurisdiction"),
+                                "page": holder.get("page"),
+                            }
+                            for holder in nested.get("holders", [])
+                            if isinstance(holder, dict)
+                        ],
+                        "documents": [
+                            {
+                                "id": document.get("id"),
+                                "name": document.get("name"),
+                                "jurisdiction": document.get("jurisdiction"),
+                                "page": document.get("page"),
+                            }
+                            for document in nested.get("documents", [])
+                            if isinstance(document, dict)
+                        ],
+                        "notes": nested.get("notes", []),
+                    }
+                    continue
                 if key == "evidence_text" and not RETENTION_INCLUDE_EVIDENCE_TEXT:
                     minimized[key] = None
                 elif key == "source_file" and not RETENTION_INCLUDE_SOURCE_FILE:

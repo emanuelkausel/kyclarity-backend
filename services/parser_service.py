@@ -235,7 +235,11 @@ def parse_identity_document_entities(segments: list[DocumentSegment]) -> list[En
     if not person_name:
         return []
 
-    explicit_number_match = re.search(r"\bpass[-\s]?nr/?passport no\.?\s*([A-Z]\s*\d{6,8})\b", full_text, re.I)
+    explicit_number_match = re.search(
+        r"\b(?:pass[-\s]?nr|passport\s+no)\.?\s*([A-Z]\s*\d{6,8})\b",
+        full_text,
+        re.I,
+    )
     document_number = None
     if explicit_number_match:
         document_number = normalize_whitespace(explicit_number_match.group(1)).replace(" ", "")

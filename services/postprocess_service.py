@@ -53,6 +53,53 @@ from services.relationship_service import (
 from services.ubo_service import build_ubo_analysis
 
 
+def build_identity_response_payload(entities: list[Entity], notes: list[str]) -> dict[str, Any]:
+    """Build a privacy-minimized identity-only payload.
+
+    Identity documents need a narrower public shape than ownership graphs. We
+    therefore expose only holder/document records and keep provenance fields out
+    of the default response entirely, regardless of generic response flags.
+    """
+
+    stable_entity_ids = build_stable_entity_ids(entities)
+    holders = []
+    documents = []
+    for entity in entities:
+        if entity.entity_type == "person":
+            holders.append(
+                {
+                    "id": stable_entity_ids.get(id(entity), entity.entity_id),
+                    "name": entity.name,
+                    "canonical_name": entity.canonical_name,
+                    "jurisdiction": entity.jurisdiction,
+                    "birth_date": extract_embedded_date(entity.name),
+                    "page": entity.page,
+                }
+            )
+        elif entity.entity_type == "document":
+            document_number = entity.registration_number
+            if not document_number:
+                number_match = re.search(r"\b([A-Z]\d{6,8})\b", entity.name or "")
+                document_number = number_match.group(1) if number_match else None
+            documents.append(
+                {
+                    "id": stable_entity_ids.get(id(entity), entity.entity_id),
+                    "name": entity.name,
+                    "document_number": document_number,
+                    "jurisdiction": entity.jurisdiction,
+                    "issuing_authority": entity.address,
+                    "page": entity.page,
+                }
+            )
+    holders.sort(key=lambda holder: (canonicalize_name(holder["name"]), holder["id"]))
+    documents.sort(key=lambda document: (canonicalize_name(document["name"]), document["id"]))
+    return {
+        "holders": holders,
+        "documents": documents,
+        "notes": sorted(set(note for note in notes if note)),
+    }
+
+
 def stable_entity_id_base(entity: Entity) -> str:
     """Build a deterministic, human-readable base identifier for response payloads."""
 

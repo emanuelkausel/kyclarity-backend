@@ -29,6 +29,7 @@ from config.runtime import (
     STRICT_LLM_MAX_SEGMENTS,
     DocumentChunk,
     DocumentSegment,
+    FileIngestionPlan,
 )
 from domain.deduplication import (
     choose_preferred_value,
@@ -60,13 +61,16 @@ from schemas import ChunkExtractionResult, Entity
 
 OWNERSHIP_DOCUMENT_CLASSES = {
     "corporate_register_excerpt",
+    "corporate_support_document",
     "shareholder_list",
     "share_capital_table",
     "partnership_register",
     "foundation_or_trust_document",
+    "organigram_or_structure_chart",
 }
 SUBJECT_ADDRESS_DOCUMENT_CLASSES = {
     "corporate_register_excerpt",
+    "corporate_support_document",
     "shareholder_list",
     "share_capital_table",
     "partnership_register",
@@ -107,6 +111,10 @@ SECTION_LABEL_PATTERN = re.compile(
     re.I,
 )
 
+OPERATIONAL_CLASS_CORPORATE = "corporate"
+OPERATIONAL_CLASS_IDENTITY = "identity"
+OPERATIONAL_CLASS_OTHER = "other"
+
 
 def llm_task_for_document_class(document_class: str) -> str:
     if document_class == "identity_document":
@@ -116,6 +124,14 @@ def llm_task_for_document_class(document_class: str) -> str:
     if document_class in SUBJECT_ADDRESS_DOCUMENT_CLASSES:
         return "subject_address"
     return "generic"
+
+
+def operational_class_for_document_class(document_class: str) -> str:
+    if document_class == "identity_document":
+        return OPERATIONAL_CLASS_IDENTITY
+    if document_class in OWNERSHIP_DOCUMENT_CLASSES or document_class in SUBJECT_ADDRESS_DOCUMENT_CLASSES:
+        return OPERATIONAL_CLASS_CORPORATE
+    return OPERATIONAL_CLASS_OTHER
 
 
 def _privacy_strict_minimization_enabled() -> bool:
@@ -153,6 +169,106 @@ def classify_line_signals(text: str) -> set[str]:
     if "kommanditist" in lowered or "komplement" in lowered or "haftende" in lowered:
         signals.add("ownership")
     return signals
+
+
+def classify_operational_bucket_from_signals(signals: set[str], fallback_bucket: str) -> str:
+    corporate_signals = {"ownership", "subject", "address", "management", "foundation"}
+    has_identity = "identity" in signals
+    has_residency = "residency" in signals
+    has_corporate = bool(signals & corporate_signals)
+    if has_identity and has_corporate:
+        return OPERATIONAL_CLASS_OTHER
+    if has_identity or (has_residency and not has_corporate):
+        return OPERATIONAL_CLASS_IDENTITY
+    if has_corporate:
+        return OPERATIONAL_CLASS_CORPORATE
+    return fallback_bucket
+
+
+def classify_segment_operational_bucket(segment: DocumentSegment, *, fallback_bucket: str) -> str:
+    return classify_operational_bucket_from_signals(
+        classify_line_signals(segment.text),
+        fallback_bucket=fallback_bucket,
+    )
+
+
+def document_class_for_operational_bucket(bucket: str, *, original_document_class: str) -> str:
+    if bucket == OPERATIONAL_CLASS_IDENTITY:
+        return "identity_document"
+    if bucket == OPERATIONAL_CLASS_CORPORATE:
+        if operational_class_for_document_class(original_document_class) == OPERATIONAL_CLASS_CORPORATE:
+            return original_document_class
+        return "corporate_support_document"
+    return "generic_unstructured_document"
+
+
+def split_plan_for_operational_classes(plan: FileIngestionPlan) -> list[FileIngestionPlan]:
+    """Split mixed uploads into class-separated subplans before extraction.
+
+    The split happens before payload building so identity/residency content can
+    no longer silently widen corporate ownership prompts.
+    """
+
+    if not plan.segments:
+        return [plan]
+
+    fallback_bucket = operational_class_for_document_class(plan.document_class)
+    page_segments: dict[int | None, list[DocumentSegment]] = {}
+    for segment in plan.segments:
+        page_segments.setdefault(segment.page, []).append(segment)
+
+    page_buckets: dict[int | None, str] = {}
+    for page, bucket_segments in page_segments.items():
+        page_signals: set[str] = set()
+        for segment in bucket_segments:
+            page_signals.update(classify_line_signals(segment.text))
+        page_buckets[page] = classify_operational_bucket_from_signals(page_signals, fallback_bucket=fallback_bucket)
+
+    buckets_present = set(page_buckets.values())
+    if len(buckets_present) <= 1:
+        return [plan]
+
+    split_plans: list[FileIngestionPlan] = []
+    for bucket in (OPERATIONAL_CLASS_CORPORATE, OPERATIONAL_CLASS_IDENTITY, OPERATIONAL_CLASS_OTHER):
+        selected_pages = {page for page, page_bucket in page_buckets.items() if page_bucket == bucket}
+        if not selected_pages:
+            continue
+        bucket_segments = [segment for segment in plan.segments if segment.page in selected_pages]
+        bucket_relevant_segments = [segment for segment in plan.relevant_segments if segment.page in selected_pages]
+        bucket_visual_pages = [visual_page for visual_page in plan.visual_pages if visual_page.page in selected_pages]
+        if not bucket_segments and not bucket_visual_pages:
+            continue
+        split_plans.append(
+            FileIngestionPlan(
+                pipeline=plan.pipeline,
+                segments=bucket_segments,
+                visual_pages=bucket_visual_pages,
+                relevant_segments=bucket_relevant_segments or bucket_segments,
+                strategy_hint=plan.strategy_hint,
+                document_class=document_class_for_operational_bucket(
+                    bucket,
+                    original_document_class=plan.document_class,
+                ),
+                decision_trace=[
+                    *plan.decision_trace,
+                    f"operational_split={bucket}",
+                    f"selected_pages={sorted(page for page in selected_pages if page is not None)}",
+                ],
+            )
+        )
+
+    log_event(
+        logging.INFO,
+        (
+            f"Split mixed upload into operational classes "
+            f"(corporate_pages={sum(1 for bucket in page_buckets.values() if bucket == OPERATIONAL_CLASS_CORPORATE)}, "
+            f"identity_pages={sum(1 for bucket in page_buckets.values() if bucket == OPERATIONAL_CLASS_IDENTITY)}, "
+            f"other_pages={sum(1 for bucket in page_buckets.values() if bucket == OPERATIONAL_CLASS_OTHER)})"
+        ),
+        step="document_class_split",
+        status="ok",
+    )
+    return split_plans or [plan]
 
 
 def line_allowed_for_task(signals: set[str], task: str) -> bool:

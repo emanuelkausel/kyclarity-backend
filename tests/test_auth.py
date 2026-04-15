@@ -743,6 +743,145 @@ class ExtractHardeningTests(unittest.TestCase):
         rendered = " ".join(str(arg) for call in log_mock.call_args_list for arg in (*call.args, *call.kwargs.values()))
         self.assertNotIn("super-secret-token", rendered)
 
+    def test_extract_payload_separates_mixed_identity_and_corporate_plans(self):
+        mixed_plan = main.FileIngestionPlan(
+            pipeline="text",
+            segments=[
+                main.DocumentSegment(
+                    source_file="mixed.txt",
+                    page=1,
+                    text="Firma: Example Holding GmbH\nGesellschafter: Dana Example 100%",
+                ),
+                main.DocumentSegment(
+                    source_file="mixed.txt",
+                    page=2,
+                    text="Passport No P1234567\nP<AUTEXAMPLE<<DANA<<<<<<<<<<<<<<<<<<<<",
+                ),
+                main.DocumentSegment(
+                    source_file="mixed.txt",
+                    page=3,
+                    text="Appendix cover sheet without relevant ownership or identity markers",
+                ),
+            ],
+            relevant_segments=[],
+            visual_pages=[],
+            document_class="generic_unstructured_document",
+            decision_trace=["synthetic mixed document"],
+        )
+        calls: list[tuple[str | None, str]] = []
+
+        async def fake_class_aware_call(segments, _visual_pages=None, *, document_class=None):
+            text = "\n".join(segment.text for segment in segments)
+            calls.append((document_class, text))
+            self.assertFalse(
+                document_class == "corporate_support_document" and "Passport No" in text,
+                "passport content must not enter corporate extraction",
+            )
+            if document_class == "corporate_support_document":
+                return main.ChunkExtractionResult(
+                    entities=[
+                        sample_entity(
+                            entity_id="corp-1",
+                            name="Example Holding GmbH",
+                            canonical_name="example holding gmbh",
+                            evidence_text="Example Holding GmbH",
+                        )
+                    ],
+                    relationships=[],
+                    ambiguities=[],
+                )
+            return main.ChunkExtractionResult(entities=[], relationships=[], ambiguities=["ignored_other"])
+
+        file_payload = main.UploadedFilePayload(filename="mixed.txt", content_type="text/plain", raw=b"mixed")
+        with patch.dict(
+            main.extract_payload_from_uploads.__globals__,
+            {
+                "route_uploaded_file": lambda *_args, **_kwargs: mixed_plan,
+                "process_single_document_call": fake_class_aware_call,
+            },
+        ):
+                payload = asyncio.run(main.extract_payload_from_uploads([file_payload]))
+
+        self.assertEqual(payload["document_result_type"], "mixed")
+        self.assertIn("corporate_result", payload)
+        self.assertIn("identity_result", payload)
+        self.assertIsNotNone(payload["corporate_result"])
+        self.assertIsNotNone(payload["identity_result"])
+        self.assertEqual(payload["routing"]["pages_by_class"]["corporate"], 1)
+        self.assertEqual(payload["routing"]["pages_by_class"]["identity"], 1)
+        self.assertEqual(payload["routing"]["pages_by_class"]["other"], 1)
+        self.assertEqual(payload["identity_result"]["documents"][0]["document_number"], "P1234567")
+        self.assertTrue(any(document_class == "corporate_support_document" for document_class, _ in calls))
+
+    def test_extract_payload_identity_only_uses_identity_schema(self):
+        identity_plan = main.FileIngestionPlan(
+            pipeline="text",
+            segments=[
+                main.DocumentSegment(
+                    source_file="passport.txt",
+                    page=1,
+                    text="Passport No P1234567\nP<AUTEXAMPLE<<DANA<<<<<<<<<<<<<<<<<<<<",
+                )
+            ],
+            relevant_segments=[],
+            visual_pages=[],
+            document_class="identity_document",
+            decision_trace=["synthetic identity document"],
+        )
+        file_payload = main.UploadedFilePayload(filename="passport.txt", content_type="text/plain", raw=b"identity")
+        with patch.dict(
+            main.extract_payload_from_uploads.__globals__,
+            {"route_uploaded_file": lambda *_args, **_kwargs: identity_plan},
+        ):
+            payload = asyncio.run(main.extract_payload_from_uploads([file_payload]))
+
+        self.assertEqual(payload["document_result_type"], "identity")
+        self.assertIn("identity_result", payload)
+        self.assertNotIn("entities", payload)
+        self.assertEqual(len(payload["identity_result"]["holders"]), 1)
+        self.assertIsNone(payload["identity_result"]["documents"][0].get("evidence_text"))
+        self.assertEqual(payload["identity_result"]["documents"][0]["document_number"], "P1234567")
+
+    def test_split_plan_for_operational_classes_isolates_unclassified_pages(self):
+        plan = main.FileIngestionPlan(
+            pipeline="text",
+            segments=[
+                main.DocumentSegment(source_file="mixed.txt", page=1, text="Firma: Example GmbH\nStammkapital EUR 35.000"),
+                main.DocumentSegment(source_file="mixed.txt", page=2, text="Passport No P1234567"),
+                main.DocumentSegment(source_file="mixed.txt", page=3, text="Appendix cover sheet"),
+            ],
+            relevant_segments=[],
+            visual_pages=[],
+            document_class="generic_unstructured_document",
+        )
+        split_plans = main.split_plan_for_operational_classes(plan)
+        classes = {split_plan.document_class for split_plan in split_plans}
+        self.assertIn("corporate_support_document", classes)
+        self.assertIn("identity_document", classes)
+        self.assertIn("generic_unstructured_document", classes)
+        corporate_plan = next(split_plan for split_plan in split_plans if split_plan.document_class == "corporate_support_document")
+        self.assertEqual({segment.page for segment in corporate_plan.segments}, {1})
+
+    def test_debug_pipeline_blocks_identity_extraction_stages_when_split_detected(self):
+        mixed_plan = main.FileIngestionPlan(
+            pipeline="text",
+            segments=[
+                main.DocumentSegment(source_file="mixed.txt", page=1, text="Firma: Example GmbH\nGesellschafter Dana Example 100%"),
+                main.DocumentSegment(source_file="mixed.txt", page=2, text="Passport No P1234567"),
+            ],
+            relevant_segments=[],
+            visual_pages=[],
+            document_class="generic_unstructured_document",
+        )
+        with patch.object(main, "DEBUG_ENDPOINTS_ENABLED", True):
+            with patch.object(main, "route_uploaded_file", return_value=mixed_plan):
+                response = self.client.post(
+                    "/debug/pipeline?stage=llm_extraction",
+                    headers=self.debug_headers,
+                    files={"files": ("mixed.txt", io.BytesIO(b"abc"), "text/plain")},
+                )
+        self.assert_error(response, 403, "http_error", "Identity-document debug extraction stages are disabled.")
+
     def test_purge_expired_jobs_removes_terminal_jobs(self):
         old_timestamp = datetime.fromtimestamp(time.time() - 3600, timezone.utc).isoformat()
         job = main.ExtractionJob(

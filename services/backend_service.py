@@ -454,7 +454,10 @@ async def debug_pipeline(stage: str = "ingestion", files: list[UploadFile] = Fil
     filename = uploaded_file.filename or ""
     content_type = (uploaded_file.content_type or "").lower()
     plan = route_uploaded_file(raw, filename, content_type)
+    split_plans = split_plan_for_operational_classes(plan)
     filtered_segments = plan.relevant_segments or plan.segments
+    if stage != "ingestion" and any(operational_class_for_document_class(split_plan.document_class) == "identity" for split_plan in split_plans):
+        raise HTTPException(status_code=403, detail="Identity-document debug extraction stages are disabled.")
 
     if stage == "ingestion":
         return {
@@ -463,6 +466,7 @@ async def debug_pipeline(stage: str = "ingestion", files: list[UploadFile] = Fil
             "segment_count": len(plan.segments),
             "relevant_segment_count": len(filtered_segments),
             "visual_pages": len(plan.visual_pages),
+            "split_document_classes": [split_plan.document_class for split_plan in split_plans],
         }
     if stage == "llm_extraction":
         result = (

@@ -78,15 +78,18 @@ from services.openai_service import (
     serialize_processing_error,
 )
 from services.postprocess_service import build_response_payload, post_process_final_output
+from services.postprocess_service import build_identity_response_payload
 from services.routing_service import (
     adaptive_chunk_segments,
     build_deterministic_document_facts,
     build_single_call_input,
     choose_processing_strategy,
+    operational_class_for_document_class,
     prepare_segments_for_llm,
     prepare_visual_pages_for_llm,
     should_deescalate_hybrid_to_text,
     single_call_payload_too_large,
+    split_plan_for_operational_classes,
 )
 from services.upload_service import read_upload_bytes, validate_upload
 
@@ -415,6 +418,16 @@ async def retry_openai_call(
     step: str,
     cache_scope: str,
 ) -> BaseModel:
+    if cache_scope.startswith("identity"):
+        raw = await run_in_threadpool(
+            call_openai_structured,
+            instructions=instructions,
+            input_payload=input_payload,
+            schema_model=schema,
+            schema_name=schema_name,
+            step=step,
+        )
+        return validate_structured_payload(raw, schema, step=step)
     cache_key = build_extraction_cache_key(
         cache_scope=cache_scope, schema_name=schema_name, input_payload=input_payload
     )
@@ -808,11 +821,17 @@ async def extract_payload_from_uploads(file_payloads: list) -> dict[str, Any]:
     if not file_payloads:
         raise HTTPException(status_code=400, detail="No files uploaded.")
 
-    extracted_results: list[ChunkExtractionResult] = []
+    corporate_results: list[ChunkExtractionResult] = []
+    other_results: list[ChunkExtractionResult] = []
+    identity_results: list[ChunkExtractionResult] = []
     processing_errors: list[dict[str, Any]] = []
     found_extractable_segments = False
-    all_segments: list = []
+    corporate_segments: list = []
+    other_segments: list = []
+    identity_segments: list = []
     processed_visual_pages: list = []
+    pages_by_operational_class = {"corporate": 0, "identity": 0, "other": 0}
+    pipelines_executed: set[str] = set()
     try:
         for uploaded_file in file_payloads:
             raw = uploaded_file.raw
@@ -828,149 +847,107 @@ async def extract_payload_from_uploads(file_payloads: list) -> dict[str, Any]:
             uploaded_file.raw = b""
             if not plan.segments and not plan.visual_pages:
                 continue
-
+            split_plans = split_plan_for_operational_classes(plan)
             found_extractable_segments = True
-            all_segments.extend(plan.segments)
             processed_visual_pages.extend(plan.visual_pages)
-            filtered_segments = plan.relevant_segments or plan.segments
-            deterministic_result, parser_sufficient, parser_notes = build_deterministic_document_facts(plan)
-            llm_segments = prepare_segments_for_llm(
-                filtered_segments,
-                document_class=plan.document_class,
-            )
-            visual_pages_for_extraction = prepare_visual_pages_for_llm(
-                visual_pages=plan.visual_pages,
-                segments=plan.segments,
-                llm_segments=llm_segments,
-                document_class=plan.document_class,
-            )
-            if plan.pipeline == "hybrid" and should_deescalate_hybrid_to_text(
-                document_class=plan.document_class,
-                segments=llm_segments,
-                visual_pages=visual_pages_for_extraction,
-            ):
-                visual_pages_for_extraction = []
-                log_event(
-                    logging.INFO,
-                    f"De-escalated hybrid extraction to text-only for class={plan.document_class}",
-                    step="strategy_fallback",
-                    status="fallback",
+            for split_plan in split_plans:
+                operational_class = operational_class_for_document_class(split_plan.document_class)
+                pipelines_executed.add(operational_class)
+                page_count = len({segment.page for segment in split_plan.segments if segment.page is not None}) or len(
+                    {visual_page.page for visual_page in split_plan.visual_pages if visual_page.page is not None}
                 )
-            if plan.decision_trace:
-                log_event(
-                    logging.INFO,
-                    (
-                        f"Document class selected={plan.document_class}; "
-                        f"reasons={'; '.join(plan.decision_trace[:4])}"
-                    ),
-                    step="document_class",
-                    status="ok",
+                pages_by_operational_class[operational_class] += page_count
+                filtered_segments = split_plan.relevant_segments or split_plan.segments
+                deterministic_result, parser_sufficient, parser_notes = build_deterministic_document_facts(split_plan)
+                llm_segments = prepare_segments_for_llm(
+                    filtered_segments,
+                    document_class=split_plan.document_class,
                 )
-            if parser_notes:
-                log_event(
-                    logging.INFO,
-                    f"Parser extracted structured facts with {len(parser_notes)} parser notes",
-                    step="parser_first",
-                    status="ok" if parser_sufficient else "partial",
+                visual_pages_for_extraction = prepare_visual_pages_for_llm(
+                    visual_pages=split_plan.visual_pages,
+                    segments=split_plan.segments,
+                    llm_segments=llm_segments,
+                    document_class=split_plan.document_class,
                 )
-
-            if parser_sufficient and deterministic_result is not None:
-                extracted_results.append(deterministic_result)
-                log_event(
-                    logging.INFO,
-                    f"Skipping LLM extraction because parser sufficiency passed for class={plan.document_class}",
-                    step="parser_sufficiency",
-                    status="ok",
-                )
-                continue
-            if deterministic_result is not None and not llm_segments and not visual_pages_for_extraction:
-                extracted_results.append(deterministic_result)
-                log_event(
-                    logging.INFO,
-                    "Skipping LLM extraction because minimization left no safe high-signal text segments",
-                    step="privacy_minimization",
-                    status="fallback",
-                )
-                continue
-
-            if visual_pages_for_extraction:
-                try:
-                    result = await process_single_document_call(
-                        llm_segments,
-                        visual_pages_for_extraction,
-                        document_class=plan.document_class,
-                    )
-                except HTTPException as exc:
-                    if exc.status_code == 502 and exc.detail == "Invalid upstream response." and llm_segments:
-                        log_event(
-                            logging.INFO,
-                            f"{plan.pipeline.capitalize()} extraction failed validation; falling back to chunked text analysis",
-                            step="strategy_fallback",
-                            status="fallback",
-                        )
-                        try:
-                            result = await process_chunked_document_call(llm_segments)
-                        except HTTPException as fallback_exc:
-                            if fallback_exc.status_code in {429, 502, 503, 504}:
-                                processing_errors.append(
-                                    serialize_processing_error(
-                                        fallback_exc, default_stage="entity_extraction"
-                                    )
-                                )
-                                log_event(
-                                    logging.WARNING,
-                                    "Chunked text fallback also failed; returning partial multimodal result",
-                                    step="partial_fallback",
-                                    status="fallback",
-                                    upstream_service=getattr(fallback_exc, "upstream_service", "openai"),
-                                    details=str(fallback_exc.detail),
-                                )
-                                continue
-                            raise
-                    elif exc.status_code in {429, 502, 503, 504}:
-                        processing_errors.append(
-                            serialize_processing_error(exc, default_stage="entity_extraction")
-                        )
-                        log_event(
-                            logging.WARNING,
-                            "Continuing with partial result after multimodal upstream failure",
-                            step="partial_fallback",
-                            status="fallback",
-                            upstream_service=getattr(exc, "upstream_service", "openai"),
-                            details=str(exc.detail),
-                        )
-                        continue
-                    else:
-                        raise
-            else:
-                strategy, metrics = choose_processing_strategy(llm_segments)
-                single_call_input = build_single_call_input(
-                    llm_segments,
-                    document_class=plan.document_class,
-                )
-                if strategy == "single_call" and single_call_payload_too_large(single_call_input):
+                if split_plan.pipeline == "hybrid" and should_deescalate_hybrid_to_text(
+                    document_class=split_plan.document_class,
+                    segments=llm_segments,
+                    visual_pages=visual_pages_for_extraction,
+                ):
+                    visual_pages_for_extraction = []
                     log_event(
                         logging.INFO,
-                        (
-                            f"Single-call input exceeded safe limit; falling back to chunked "
-                            f"(relevant_chars={metrics.relevant_char_count}, segments={metrics.segment_count})"
-                        ),
+                        f"De-escalated hybrid extraction to text-only for class={split_plan.document_class}",
                         step="strategy_fallback",
                         status="fallback",
                     )
-                    strategy = "chunked"
+                if split_plan.decision_trace:
+                    log_event(
+                        logging.INFO,
+                        (
+                            f"Document class selected={split_plan.document_class}; "
+                            f"reasons={'; '.join(split_plan.decision_trace[:4])}"
+                        ),
+                        step="document_class",
+                        status="ok",
+                    )
+                if parser_notes:
+                    log_event(
+                        logging.INFO,
+                        f"Parser extracted structured facts with {len(parser_notes)} parser notes",
+                        step="parser_first",
+                        status="ok" if parser_sufficient else "partial",
+                    )
 
-                if strategy == "single_call":
+                if operational_class == "corporate":
+                    corporate_segments.extend(split_plan.segments)
+                elif operational_class == "other":
+                    other_segments.extend(split_plan.segments)
+                elif operational_class == "identity":
+                    identity_segments.extend(split_plan.segments)
+
+                if parser_sufficient and deterministic_result is not None:
+                    if operational_class == "identity":
+                        identity_results.append(deterministic_result)
+                    elif operational_class == "corporate":
+                        corporate_results.append(deterministic_result)
+                    else:
+                        other_results.append(deterministic_result)
+                    log_event(
+                        logging.INFO,
+                        f"Skipping LLM extraction because parser sufficiency passed for class={split_plan.document_class}",
+                        step="parser_sufficiency",
+                        status="ok",
+                    )
+                    continue
+                if deterministic_result is not None and not llm_segments and not visual_pages_for_extraction:
+                    if operational_class == "identity":
+                        identity_results.append(deterministic_result)
+                    elif operational_class == "corporate":
+                        corporate_results.append(deterministic_result)
+                    else:
+                        other_results.append(deterministic_result)
+                    log_event(
+                        logging.INFO,
+                        "Skipping LLM extraction because minimization left no safe high-signal text segments",
+                        step="privacy_minimization",
+                        status="fallback",
+                    )
+                    continue
+
+                result: ChunkExtractionResult | None = None
+                if visual_pages_for_extraction:
                     try:
                         result = await process_single_document_call(
                             llm_segments,
-                            document_class=plan.document_class,
+                            visual_pages_for_extraction,
+                            document_class=split_plan.document_class,
                         )
                     except HTTPException as exc:
-                        if exc.status_code == 502 and exc.detail == "Invalid upstream response.":
+                        if exc.status_code == 502 and exc.detail == "Invalid upstream response." and llm_segments:
                             log_event(
                                 logging.INFO,
-                                "Single-call extraction failed validation; falling back to chunked",
+                                f"{split_plan.pipeline.capitalize()} extraction failed validation; falling back to chunked text analysis",
                                 step="strategy_fallback",
                                 status="fallback",
                             )
@@ -985,7 +962,7 @@ async def extract_payload_from_uploads(file_payloads: list) -> dict[str, Any]:
                                     )
                                     log_event(
                                         logging.WARNING,
-                                        "Chunked fallback also failed; returning partial text result",
+                                        "Chunked text fallback also failed; returning partial multimodal result",
                                         step="partial_fallback",
                                         status="fallback",
                                         upstream_service=getattr(fallback_exc, "upstream_service", "openai"),
@@ -999,7 +976,7 @@ async def extract_payload_from_uploads(file_payloads: list) -> dict[str, Any]:
                             )
                             log_event(
                                 logging.WARNING,
-                                "Continuing with partial result after text extraction upstream failure",
+                                "Continuing with partial result after multimodal upstream failure",
                                 step="partial_fallback",
                                 status="fallback",
                                 upstream_service=getattr(exc, "upstream_service", "openai"),
@@ -1009,91 +986,214 @@ async def extract_payload_from_uploads(file_payloads: list) -> dict[str, Any]:
                         else:
                             raise
                 else:
-                    try:
-                        result = await process_chunked_document_call(llm_segments)
-                    except HTTPException as exc:
-                        if exc.status_code in {429, 502, 503, 504}:
-                            processing_errors.append(
-                                serialize_processing_error(exc, default_stage="entity_extraction")
-                            )
-                            log_event(
-                                logging.WARNING,
-                                "Continuing with partial result after chunked upstream failure",
-                                step="partial_fallback",
-                                status="fallback",
-                                upstream_service=getattr(exc, "upstream_service", "openai"),
-                                details=str(exc.detail),
-                            )
-                            continue
-                        raise
+                    strategy, metrics = choose_processing_strategy(llm_segments)
+                    single_call_input = build_single_call_input(
+                        llm_segments,
+                        document_class=split_plan.document_class,
+                    )
+                    if strategy == "single_call" and single_call_payload_too_large(single_call_input):
+                        log_event(
+                            logging.INFO,
+                            (
+                                f"Single-call input exceeded safe limit; falling back to chunked "
+                                f"(relevant_chars={metrics.relevant_char_count}, segments={metrics.segment_count})"
+                            ),
+                            step="strategy_fallback",
+                            status="fallback",
+                        )
+                        strategy = "chunked"
 
-            if deterministic_result is not None:
-                result = ChunkExtractionResult.model_validate(
-                    {
-                        "entities": [
-                            *[entity.model_dump(mode="json") for entity in deterministic_result.entities],
-                            *[entity.model_dump(mode="json") for entity in result.entities],
-                        ],
-                        "relationships": [
-                            *[
-                                relationship.model_dump(mode="json")
-                                for relationship in deterministic_result.relationships
+                    if strategy == "single_call":
+                        try:
+                            result = await process_single_document_call(
+                                llm_segments,
+                                document_class=split_plan.document_class,
+                            )
+                        except HTTPException as exc:
+                            if exc.status_code == 502 and exc.detail == "Invalid upstream response.":
+                                log_event(
+                                    logging.INFO,
+                                    "Single-call extraction failed validation; falling back to chunked",
+                                    step="strategy_fallback",
+                                    status="fallback",
+                                )
+                                try:
+                                    result = await process_chunked_document_call(llm_segments)
+                                except HTTPException as fallback_exc:
+                                    if fallback_exc.status_code in {429, 502, 503, 504}:
+                                        processing_errors.append(
+                                            serialize_processing_error(
+                                                fallback_exc, default_stage="entity_extraction"
+                                            )
+                                        )
+                                        log_event(
+                                            logging.WARNING,
+                                            "Chunked fallback also failed; returning partial text result",
+                                            step="partial_fallback",
+                                            status="fallback",
+                                            upstream_service=getattr(fallback_exc, "upstream_service", "openai"),
+                                            details=str(fallback_exc.detail),
+                                        )
+                                        continue
+                                    raise
+                            elif exc.status_code in {429, 502, 503, 504}:
+                                processing_errors.append(
+                                    serialize_processing_error(exc, default_stage="entity_extraction")
+                                )
+                                log_event(
+                                    logging.WARNING,
+                                    "Continuing with partial result after text extraction upstream failure",
+                                    step="partial_fallback",
+                                    status="fallback",
+                                    upstream_service=getattr(exc, "upstream_service", "openai"),
+                                    details=str(exc.detail),
+                                )
+                                continue
+                            else:
+                                raise
+                    else:
+                        try:
+                            result = await process_chunked_document_call(llm_segments)
+                        except HTTPException as exc:
+                            if exc.status_code in {429, 502, 503, 504}:
+                                processing_errors.append(
+                                    serialize_processing_error(exc, default_stage="entity_extraction")
+                                )
+                                log_event(
+                                    logging.WARNING,
+                                    "Continuing with partial result after chunked upstream failure",
+                                    step="partial_fallback",
+                                    status="fallback",
+                                    upstream_service=getattr(exc, "upstream_service", "openai"),
+                                    details=str(exc.detail),
+                                )
+                                continue
+                            raise
+
+                if result is None:
+                    continue
+                if deterministic_result is not None:
+                    result = ChunkExtractionResult.model_validate(
+                        {
+                            "entities": [
+                                *[entity.model_dump(mode="json") for entity in deterministic_result.entities],
+                                *[entity.model_dump(mode="json") for entity in result.entities],
                             ],
-                            *[relationship.model_dump(mode="json") for relationship in result.relationships],
-                        ],
-                        "ambiguities": [*deterministic_result.ambiguities, *result.ambiguities],
-                    }
-                )
-            extracted_results.append(result)
+                            "relationships": [
+                                *[
+                                    relationship.model_dump(mode="json")
+                                    for relationship in deterministic_result.relationships
+                                ],
+                                *[relationship.model_dump(mode="json") for relationship in result.relationships],
+                            ],
+                            "ambiguities": [*deterministic_result.ambiguities, *result.ambiguities],
+                        }
+                    )
+                if operational_class == "identity":
+                    identity_results.append(result)
+                elif operational_class == "corporate":
+                    corporate_results.append(result)
+                else:
+                    other_results.append(result)
     finally:
         clear_uploaded_file_payloads(file_payloads)
         clear_visual_pages(processed_visual_pages)
 
     if not found_extractable_segments:
         raise HTTPException(status_code=400, detail="No extractable content found in uploaded files.")
-    if not extracted_results and not processing_errors:
+    if not corporate_results and not other_results and not identity_results and not processing_errors:
         raise HTTPException(status_code=400, detail="No processable document content found.")
 
-    deduped_entities = (
-        deduplicate_entities([entity for result in extracted_results for entity in result.entities])
-        if extracted_results
-        else []
-    )
-    deduped_relationships = (
-        deduplicate_relationships(
-            [relationship for result in extracted_results for relationship in result.relationships]
+    def build_graph_section(results: list[ChunkExtractionResult], segments: list) -> dict[str, Any] | None:
+        if not results:
+            return None
+        deduped_entities = deduplicate_entities([entity for result in results for entity in result.entities])
+        deduped_relationships = deduplicate_relationships(
+            [relationship for result in results for relationship in result.relationships]
         )
-        if extracted_results
-        else []
-    )
-    merged_entities = merge_entities(deduped_entities) if deduped_entities else []
-    merged_relationships = merge_relationships(deduped_relationships) if deduped_relationships else []
-    ambiguities = [ambiguity for result in extracted_results for ambiguity in result.ambiguities] if extracted_results else []
+        merged_entities = merge_entities(deduped_entities) if deduped_entities else []
+        merged_relationships = merge_relationships(deduped_relationships) if deduped_relationships else []
+        ambiguities = [ambiguity for result in results for ambiguity in result.ambiguities]
+        final_output = post_process_final_output(
+            FinalUBOResult.model_validate(
+                {
+                    "entities": [entity.model_dump(mode="json") for entity in merged_entities],
+                    "relationships": [relationship.model_dump(mode="json") for relationship in merged_relationships],
+                    "ubo_analysis": {
+                        "target_entity": None,
+                        "methodology_version": "python-ubo-engine-v2",
+                        "ubo_list": [],
+                        "ownership_ubos": [],
+                        "foundation_ubos": [],
+                        "control_ubos": [],
+                        "fallback_ubos": [],
+                        "chains": [],
+                        "notes": [],
+                        "unresolved_ambiguities": [],
+                    },
+                }
+            ),
+            segments,
+            ambiguities,
+        )
+        return build_response_payload(final_output)
 
-    final_output = post_process_final_output(
-        FinalUBOResult.model_validate(
-            {
-                "entities": [entity.model_dump(mode="json") for entity in merged_entities],
-                "relationships": [relationship.model_dump(mode="json") for relationship in merged_relationships],
-                "ubo_analysis": {
-                    "target_entity": None,
-                    "methodology_version": "python-ubo-engine-v2",
-                    "ubo_list": [],
-                    "ownership_ubos": [],
-                    "foundation_ubos": [],
-                    "control_ubos": [],
-                    "fallback_ubos": [],
-                    "chains": [],
-                    "notes": [],
-                    "unresolved_ambiguities": [],
-                },
-            }
+    corporate_payload: dict[str, Any] | None = None
+    other_payload: dict[str, Any] | None = None
+    identity_payload: dict[str, Any] | None = None
+    corporate_payload = build_graph_section(corporate_results, corporate_segments)
+    other_payload = build_graph_section(other_results, other_segments)
+    if identity_results:
+        identity_entities = merge_entities(
+            deduplicate_entities([entity for result in identity_results for entity in result.entities])
+        )
+        identity_notes = [ambiguity for result in identity_results for ambiguity in result.ambiguities]
+        identity_payload = build_identity_response_payload(identity_entities, identity_notes)
+
+    clear_document_segments(corporate_segments)
+    clear_document_segments(other_segments)
+    clear_document_segments(identity_segments)
+
+    if corporate_payload and not identity_payload and not other_payload:
+        payload = {
+            **corporate_payload,
+            "document_result_type": "corporate",
+            "corporate_result": corporate_payload,
+        }
+    elif other_payload and not identity_payload and not corporate_payload:
+        payload = {
+            **other_payload,
+            "document_result_type": "other",
+            "other_result": other_payload,
+        }
+    elif identity_payload and not corporate_payload and not other_payload:
+        payload = {
+            "document_result_type": "identity",
+            "identity_result": identity_payload,
+        }
+    else:
+        payload = {
+            "document_result_type": "mixed",
+            "corporate_result": corporate_payload,
+            "identity_result": identity_payload,
+            "other_result": other_payload,
+            "routing": {
+                "pipelines_executed": sorted(pipelines_executed),
+                "pages_by_class": pages_by_operational_class,
+            },
+        }
+    log_event(
+        logging.INFO,
+        (
+            f"Completed class-separated extraction "
+            f"(corporate_pages={pages_by_operational_class['corporate']}, "
+            f"identity_pages={pages_by_operational_class['identity']}, "
+            f"other_pages={pages_by_operational_class['other']}, "
+            f"result_type={payload['document_result_type']})"
         ),
-        all_segments,
-        ambiguities,
+        step="document_class_split",
+        status="ok",
     )
-    payload = build_response_payload(final_output)
-    clear_document_segments(all_segments)
     if processing_errors:
         payload["partial"] = True
         payload["processing_errors"] = processing_errors
