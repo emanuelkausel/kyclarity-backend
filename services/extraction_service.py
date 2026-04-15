@@ -1090,6 +1090,31 @@ def _build_degraded_summary(processing_errors: list[dict[str, Any]]) -> dict[str
     }
 
 
+def _merge_quality_flags(
+    existing: dict[str, Any] | None,
+    *,
+    degraded: dict[str, Any] | None,
+    processing_errors: list[dict[str, Any]],
+) -> dict[str, Any]:
+    quality = dict(existing or {})
+    degraded_reasons = sorted(
+        {
+            str(entry.get("failure_category") or entry.get("type") or "")
+            for entry in processing_errors
+            if entry.get("failure_category") or entry.get("type")
+        }
+    )
+    quality.setdefault("confidence", "low" if degraded_reasons else "high")
+    quality["degraded_mode"] = bool(processing_errors)
+    quality["degraded_reasons"] = degraded_reasons
+    quality.setdefault("evidence_strength", "weak" if degraded_reasons else "strong")
+    quality.setdefault("evidence_coverage", "partial" if degraded_reasons else "complete")
+    quality["ambiguity_flags"] = sorted(set(quality.get("ambiguity_flags") or []))
+    if degraded:
+        quality["failure_categories"] = degraded.get("failure_categories", [])
+    return quality
+
+
 async def extract_payload_from_uploads(file_payloads: list) -> dict[str, Any]:
     """Run the full extraction pipeline on already materialized uploads."""
 
@@ -1138,6 +1163,14 @@ async def extract_payload_from_uploads(file_payloads: list) -> dict[str, Any]:
                     filtered_segments,
                     document_class=split_plan.document_class,
                 )
+                if not llm_segments and filtered_segments:
+                    llm_segments = filtered_segments[: min(len(filtered_segments), 2)]
+                    log_event(
+                        logging.INFO,
+                        "Expanded empty minimized segment set to avoid silent routing starvation",
+                        step="privacy_minimization",
+                        status="fallback",
+                    )
                 visual_pages_for_extraction = prepare_visual_pages_for_llm(
                     visual_pages=split_plan.visual_pages,
                     segments=split_plan.segments,
@@ -1520,6 +1553,49 @@ async def extract_payload_from_uploads(file_payloads: list) -> dict[str, Any]:
         payload["partial"] = True
         payload["processing_errors"] = processing_errors
         payload["degraded"] = _build_degraded_summary(processing_errors)
+    if corporate_payload:
+        corporate_payload["quality"] = _merge_quality_flags(
+            corporate_payload.get("quality"),
+            degraded=payload.get("degraded"),
+            processing_errors=processing_errors,
+        )
+        corporate_payload["confidence"] = corporate_payload["quality"]["confidence"]
+        corporate_payload["degraded_mode"] = corporate_payload["quality"]["degraded_mode"]
+        corporate_payload["evidence_strength"] = corporate_payload["quality"]["evidence_strength"]
+        corporate_payload["evidence_coverage"] = corporate_payload["quality"]["evidence_coverage"]
+        corporate_payload["ambiguity_flags"] = corporate_payload["quality"]["ambiguity_flags"]
+    if other_payload:
+        other_payload["quality"] = _merge_quality_flags(
+            other_payload.get("quality"),
+            degraded=payload.get("degraded"),
+            processing_errors=processing_errors,
+        )
+        other_payload["confidence"] = other_payload["quality"]["confidence"]
+        other_payload["degraded_mode"] = other_payload["quality"]["degraded_mode"]
+        other_payload["evidence_strength"] = other_payload["quality"]["evidence_strength"]
+        other_payload["evidence_coverage"] = other_payload["quality"]["evidence_coverage"]
+        other_payload["ambiguity_flags"] = other_payload["quality"]["ambiguity_flags"]
+    if identity_payload is not None:
+        identity_payload["quality"] = _merge_quality_flags(
+            identity_payload.get("quality"),
+            degraded=payload.get("degraded"),
+            processing_errors=processing_errors,
+        )
+        identity_payload["confidence"] = identity_payload["quality"]["confidence"]
+        identity_payload["degraded_mode"] = identity_payload["quality"]["degraded_mode"]
+        identity_payload["evidence_strength"] = identity_payload["quality"]["evidence_strength"]
+        identity_payload["evidence_coverage"] = identity_payload["quality"]["evidence_coverage"]
+        identity_payload["ambiguity_flags"] = identity_payload["quality"]["ambiguity_flags"]
+    payload["quality"] = _merge_quality_flags(
+        payload.get("quality"),
+        degraded=payload.get("degraded"),
+        processing_errors=processing_errors,
+    )
+    payload["confidence"] = payload["quality"]["confidence"]
+    payload["degraded_mode"] = payload["quality"]["degraded_mode"]
+    payload["evidence_strength"] = payload["quality"]["evidence_strength"]
+    payload["evidence_coverage"] = payload["quality"]["evidence_coverage"]
+    payload["ambiguity_flags"] = payload["quality"]["ambiguity_flags"]
     return payload
 
 

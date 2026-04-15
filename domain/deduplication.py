@@ -202,22 +202,43 @@ def should_deduplicate_entity_pair(a: Entity, b: Entity) -> bool:
         return (
             person_core_name(a.name) == person_core_name(b.name)
             or is_likely_ocr_person_name_variant(a, b)
-            or (same_first_name and loose_last_name_match and birth_compatible)
-            or entity_similarity(a, b) >= 0.95
+            or (same_first_name and loose_last_name_match and birth_compatible and (a_birth or b_birth or (a.address and b.address)))
+            or entity_similarity(a, b) >= 0.97
             or (
                 a.address
                 and b.address
                 and normalize_whitespace(a.address).lower() == normalize_whitespace(b.address).lower()
-                and entity_similarity(a, b) >= 0.93
+                and entity_similarity(a, b) >= 0.95
             )
         )
     if company_names_conflict(a, b):
         return False
     return (
         company_core_name(a.name) == company_core_name(b.name)
-        or entity_similarity(a, b) >= 0.93
+        or entity_similarity(a, b) >= 0.97
         or (a.registration_number and b.registration_number and a.registration_number == b.registration_number)
     )
+
+
+def deduplicate_entities_with_notes(entities: list[Entity]) -> tuple[list[Entity], list[str]]:
+    """Expose near-miss entity collisions instead of hiding them behind forced merges."""
+
+    deduped = deduplicate_entities(entities)
+    normalized = [normalize_entity(entity) for entity in entities]
+    notes: list[str] = []
+    for index, current in enumerate(normalized):
+        for candidate in normalized[index + 1 :]:
+            if current.entity_type != candidate.entity_type:
+                continue
+            if should_deduplicate_entity_pair(current, candidate):
+                continue
+            similarity = entity_similarity(current, candidate)
+            if similarity < 0.94:
+                continue
+            notes.append(
+                f"Ambiguous similar {current.entity_type} entities kept separate: {current.name} / {candidate.name}"
+            )
+    return deduped, sorted(set(notes))
 
 
 def merge_semantic_entity_pair(current: Entity, candidate: Entity) -> Entity:

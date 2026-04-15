@@ -21,7 +21,15 @@ from domain.privacy import clear_uploaded_file_payloads
 from services.extraction_service import extract_payload_from_uploads
 from services.job_service import create_job as persist_new_job
 from services.job_service import get_job as load_job
-from services.job_service import get_job_by_request, serialize_job, update_job, utc_now_iso
+from services.job_service import (
+    JOB_STATUS_PROCESSING,
+    JOB_STATUS_QUEUED,
+    TERMINAL_JOB_STATUSES,
+    get_job_by_request,
+    serialize_job,
+    update_job,
+    utc_now_iso,
+)
 from services.openai_service import UpstreamServiceError
 from services.runtime_state_store import RuntimeStateUnavailableError
 from services.upload_service import read_upload_bytes, validate_upload
@@ -79,7 +87,11 @@ async def process_extraction_job(job_id: str, file_payloads: list[UploadedFilePa
         return
     client_token = auth_client_ctx.set(job.client_id)
     try:
-        update_job(job, status="processing")
+        if job.status not in {JOB_STATUS_QUEUED, JOB_STATUS_PROCESSING}:
+            clear_uploaded_file_payloads(file_payloads)
+            return
+        if job.status == JOB_STATUS_QUEUED:
+            update_job(job, status=JOB_STATUS_PROCESSING)
         payload = await asyncio.wait_for(
             extract_payload_from_uploads(file_payloads),
             timeout=JOB_PROCESSING_TIMEOUT_SECONDS,
@@ -112,7 +124,8 @@ async def process_extraction_job(job_id: str, file_payloads: list[UploadedFilePa
     finally:
         from services.auth_service import release_concurrent_job_slot
 
-        release_concurrent_job_slot(client_id=job.client_id, token=job.concurrency_token)
+        if job.status in TERMINAL_JOB_STATUSES:
+            release_concurrent_job_slot(client_id=job.client_id, token=job.concurrency_token)
         clear_uploaded_file_payloads(file_payloads)
         auth_client_ctx.reset(client_token)
         request_id_ctx.reset(request_token)

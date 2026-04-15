@@ -17,6 +17,7 @@ from config.jurisdictions import strip_person_titles
 from config.runtime import RESPONSE_INCLUDE_EVIDENCE_TEXT, RESPONSE_INCLUDE_LEGACY_IDS, RESPONSE_INCLUDE_SOURCE_FILE
 from domain.deduplication import (
     deduplicate_entities,
+    deduplicate_entities_with_notes,
     deduplicate_relationships,
     merge_entities,
     merge_relationships,
@@ -35,8 +36,8 @@ from domain.normalization import (
     normalize_relationship_endpoint_name,
     normalize_whitespace,
 )
-from domain.reference_resolution import build_entity_alias_index, resolve_entity_reference
-from domain.target_resolution import resolve_target_entity
+from domain.reference_resolution import build_entity_alias_index, resolve_entity_reference, resolve_entity_reference_detailed
+from domain.target_resolution import resolve_target_entity, resolve_target_entity_detailed
 from parsers import share_capital as share_capital_parser
 from schemas import Entity, FinalUBOResult, Relationship
 from services.parser_service import (
@@ -213,7 +214,7 @@ def maybe_public_field(key: str, value: Any) -> Any:
 def _materialize_missing_relationship_entities(
     entities: list[Entity],
     relationships: list[Relationship],
-) -> list[Entity]:
+) -> tuple[list[Entity], list[str]]:
     """Add minimal endpoint entities only after graph validation has stabilized.
 
     Some real register/partnership excerpts yield trustworthy role edges before
@@ -225,10 +226,28 @@ def _materialize_missing_relationship_entities(
     expanded = list(entities)
     alias_index = build_entity_alias_index(expanded)
     synthetic_counter = 0
+    notes: list[str] = []
+
+    def safe_materialization_candidate(name: str, relationship: Relationship) -> bool:
+        compact = normalize_whitespace(name)
+        if not compact or len(compact) > 100:
+            return False
+        if relationship.confidence == "low":
+            return False
+        if re.search(r"\b(?:wird mit|vertritt|eingetragen|geschäftsfall|geschaeftsfall|seite)\b", compact, re.I):
+            return False
+        if compact.count(" ") > 10:
+            return False
+        if relationship.relationship_type == "registered_at":
+            return bool(re.search(r"\d", compact))
+        return bool(re.search(r"[A-Za-zÄÖÜäöü]", compact))
 
     def append_entity(candidate_name: str, *, preferred_types: tuple[str, ...], relationship: Relationship) -> None:
         nonlocal synthetic_counter, alias_index, expanded
         if resolve_entity_reference(candidate_name, alias_index=alias_index, preferred_types=preferred_types):
+            return
+        if not safe_materialization_candidate(candidate_name, relationship):
+            notes.append(f"Skipped weak endpoint materialization for '{normalize_whitespace(candidate_name)}'")
             return
 
         if preferred_types == ("address",):
@@ -270,7 +289,7 @@ def _materialize_missing_relationship_entities(
         append_entity(relationship.from_entity_name, preferred_types=source_types, relationship=relationship)
         append_entity(relationship.to_entity_name, preferred_types=target_types, relationship=relationship)
 
-    return expanded
+    return expanded, sorted(set(notes))
 
 
 def _is_organigram_like_document(segments: list[Any], relationships: list[Relationship]) -> bool:
@@ -584,16 +603,23 @@ def build_response_payload(result: FinalUBOResult) -> dict[str, Any]:
 
     stable_entity_ids = build_stable_entity_ids(result.entities)
     alias_index = build_entity_alias_index(result.entities)
-    target_entity = resolve_target_entity(result.entities, result.relationships)
+    target_resolution = resolve_target_entity_detailed(result.entities, result.relationships)
+    target_entity = target_resolution.entity
     if result.ubo_analysis.target_entity:
-        target_entity = (
-            resolve_entity_reference(
-                result.ubo_analysis.target_entity,
-                alias_index=alias_index,
-                preferred_types=("company", "foundation", "trust"),
-            )
-            or target_entity
+        explicit_target = resolve_entity_reference_detailed(
+            result.ubo_analysis.target_entity,
+            alias_index=alias_index,
+            preferred_types=("company", "foundation", "trust"),
         )
+        target_entity = explicit_target.entity or target_entity
+    ambiguity_flags: list[str] = []
+    if target_resolution.status != "resolved":
+        ambiguity_flags.append(f"target_entity:{target_resolution.status}")
+
+    def entity_provenance(entity: Entity) -> str:
+        if str(entity.entity_id).startswith("synthetic-"):
+            return "repaired"
+        return "source"
 
     entities_payload = [
         {
@@ -609,6 +635,8 @@ def build_response_payload(result: FinalUBOResult) -> dict[str, Any]:
             "page": entity.page,
             "evidence_text": maybe_public_field("evidence_text", entity.evidence_text),
             "confidence": entity.confidence,
+            "provenance": entity_provenance(entity),
+            "ambiguity_flags": [],
             "legacy_id": maybe_public_field("legacy_id", entity.entity_id),
         }
         for entity in result.entities
@@ -617,18 +645,34 @@ def build_response_payload(result: FinalUBOResult) -> dict[str, Any]:
     relationships_payload = []
     for relationship in result.relationships:
         source_types, target_types = relationship_endpoint_type_preferences(relationship.relationship_type)
-        from_entity = resolve_entity_reference(
+        from_resolution = resolve_entity_reference_detailed(
             relationship.from_entity_name,
             alias_index=alias_index,
             preferred_types=source_types,
         )
-        to_entity = resolve_entity_reference(
+        to_resolution = resolve_entity_reference_detailed(
             relationship.to_entity_name,
             alias_index=alias_index,
             preferred_types=target_types,
         )
+        from_entity = from_resolution.entity
+        to_entity = to_resolution.entity
         from_entity_id = stable_entity_ids.get(id(from_entity)) if from_entity else None
         to_entity_id = stable_entity_ids.get(id(to_entity)) if to_entity else None
+        relationship_ambiguities: list[str] = []
+        if from_resolution.status != "resolved":
+            relationship_ambiguities.append(f"from:{from_resolution.status}")
+        if to_resolution.status != "resolved":
+            relationship_ambiguities.append(f"to:{to_resolution.status}")
+        if relationship_ambiguities:
+            ambiguity_flags.append(
+                f"relationship:{relationship.relationship_type}:{normalize_relationship_endpoint_name(relationship.from_entity_name)}->{normalize_relationship_endpoint_name(relationship.to_entity_name)}"
+            )
+        provenance = "source"
+        if relationship.ownership_percent is not None and "%" not in (relationship.evidence_text or ""):
+            provenance = "inferred"
+        elif from_entity is None or to_entity is None:
+            provenance = "repaired"
         relationships_payload.append(
             {
                 "id": stable_relationship_id(relationship, from_entity_id, to_entity_id),
@@ -643,6 +687,8 @@ def build_response_payload(result: FinalUBOResult) -> dict[str, Any]:
                 "page": relationship.page,
                 "evidence_text": maybe_public_field("evidence_text", relationship.evidence_text),
                 "confidence": relationship.confidence,
+                "provenance": provenance,
+                "ambiguity_flags": relationship_ambiguities,
                 "legacy_id": maybe_public_field("legacy_id", relationship.relationship_id),
             }
         )
@@ -652,6 +698,31 @@ def build_response_payload(result: FinalUBOResult) -> dict[str, Any]:
         stable_entity_ids.get(id(target_entity)) if target_entity is not None else None
     )
 
+    high_conf_entities = sum(1 for entity in result.entities if entity.confidence == "high")
+    high_conf_relationships = sum(1 for relationship in result.relationships if relationship.confidence == "high")
+    confidence = "high"
+    evidence_strength = "strong"
+    evidence_coverage = "complete"
+    if ambiguity_flags or result.ubo_analysis.unresolved_ambiguities:
+        confidence = "low"
+        evidence_strength = "weak"
+        evidence_coverage = "partial" if (result.entities or result.relationships) else "minimal"
+    elif not result.relationships or not high_conf_relationships:
+        confidence = "medium"
+        evidence_strength = "moderate"
+        evidence_coverage = "partial"
+    elif high_conf_entities < max(1, len(result.entities) // 2):
+        confidence = "medium"
+        evidence_strength = "moderate"
+
+    quality_payload = {
+        "confidence": confidence,
+        "degraded_mode": False,
+        "degraded_reasons": [],
+        "evidence_strength": evidence_strength,
+        "evidence_coverage": evidence_coverage,
+        "ambiguity_flags": sorted(set([*ambiguity_flags, *result.ubo_analysis.unresolved_ambiguities])),
+    }
     return {
         "entities": entities_payload,
         "relationships": relationships_payload,
@@ -659,6 +730,12 @@ def build_response_payload(result: FinalUBOResult) -> dict[str, Any]:
         "graph": {
             "target_entity_id": stable_entity_ids.get(id(target_entity)) if target_entity is not None else None,
         },
+        "quality": quality_payload,
+        "confidence": quality_payload["confidence"],
+        "degraded_mode": quality_payload["degraded_mode"],
+        "evidence_strength": quality_payload["evidence_strength"],
+        "evidence_coverage": quality_payload["evidence_coverage"],
+        "ambiguity_flags": quality_payload["ambiguity_flags"],
     }
 
 
@@ -823,11 +900,11 @@ def post_process_final_output(
         normalized_entities,
         normalized_relationships,
     )
-    deduped_entities = deduplicate_entities(normalized_entities)
+    deduped_entities, dedupe_notes = deduplicate_entities_with_notes(normalized_entities)
     deduped_relationships = deduplicate_relationships(validated_relationships)
     merged_entities = merge_entities(deduped_entities)
     merged_relationships = merge_relationships(deduped_relationships)
-    merged_entities = _materialize_missing_relationship_entities(merged_entities, merged_relationships)
+    merged_entities, materialization_notes = _materialize_missing_relationship_entities(merged_entities, merged_relationships)
     merged_entities.sort(
         key=lambda entity: (
             entity.entity_type,
@@ -856,7 +933,7 @@ def post_process_final_output(
         merged_relationships,
         share_capital,
         capital_evidence,
-        [*ambiguities, *normalization_notes, *validation_notes],
+        [*ambiguities, *normalization_notes, *validation_notes, *dedupe_notes, *materialization_notes],
     )
     ubo_notes = list(ubo_analysis.notes)
     ubo_notes.extend(normalization_notes)

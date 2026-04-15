@@ -477,7 +477,7 @@ class SQLiteRuntimeStateStore(RuntimeStateStore):
 
     def _write_job(self, job_payload: dict[str, Any]) -> None:
         expires_at = None
-        if job_payload.get("status") in {"completed", "failed", "timed_out"}:
+        if job_payload.get("status") in {"completed", "failed", "timed_out", "interrupted"}:
             expires_at = _terminal_timestamp_from_job_payload(job_payload) + _retention_seconds_for_status(str(job_payload.get("status")))
         with self._lock:
             self._conn.execute(
@@ -762,7 +762,7 @@ class RedisRuntimeStateStore(RuntimeStateStore):
 
     def _write_job(self, job_payload: dict[str, Any]) -> None:
         ttl = 86400.0
-        if job_payload.get("status") in {"completed", "failed", "timed_out"}:
+        if job_payload.get("status") in {"completed", "failed", "timed_out", "interrupted"}:
             terminal_at = _terminal_timestamp_from_job_payload(job_payload)
             ttl = max(1.0, (terminal_at + _retention_seconds_for_status(str(job_payload.get("status")))) - time.time())
         self.set_with_ttl(self._job_key(job_payload["job_id"]), job_payload, ttl)

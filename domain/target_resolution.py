@@ -7,12 +7,21 @@ the document without depending on the backend orchestration facade.
 from __future__ import annotations
 
 from collections import defaultdict
+from dataclasses import dataclass
 
 from domain.deduplication import normalize_relationship
 from domain.normalization import canonicalize_name, confidence_rank, normalize_relationship_endpoint_name
 from domain.relationship_patterns import PARTNERSHIP_LEGAL_FORM_PATTERN
 from schemas import Entity, Relationship
 from services.parser_service import normalize_ownership_percent
+
+
+@dataclass
+class TargetResolutionResult:
+    entity: Entity | None
+    status: str
+    candidates: list[str]
+    reason: str | None = None
 
 
 def resolve_company_entity(entities: list[Entity]) -> Entity | None:
@@ -65,7 +74,7 @@ def resolve_shareholder_target_entity(
     return resolve_company_entity(entities)
 
 
-def resolve_target_entity(entities: list[Entity], relationships: list[Relationship]) -> Entity | None:
+def resolve_target_entity_detailed(entities: list[Entity], relationships: list[Relationship]) -> TargetResolutionResult:
     """Resolve the primary subject company/foundation described by the document."""
 
     preferred_types = {"company", "foundation", "trust"}
@@ -159,11 +168,32 @@ def resolve_target_entity(entities: list[Entity], relationships: list[Relationsh
             ),
             reverse=True,
         )
-        return entity_by_name[ranked_candidates[0][0]]
+        top_key, top_score = ranked_candidates[0]
+        if len(ranked_candidates) > 1:
+            second_key, second_score = ranked_candidates[1]
+            top_entity = entity_by_name[top_key]
+            second_entity = entity_by_name[second_key]
+            if (
+                top_entity.entity_type == second_entity.entity_type
+                and abs(top_score - second_score) <= 2
+                and abs(confidence_rank(top_entity.confidence) - confidence_rank(second_entity.confidence)) <= 1
+                and bool(top_entity.registration_number) == bool(second_entity.registration_number)
+            ):
+                return TargetResolutionResult(
+                    entity=None,
+                    status="ambiguous",
+                    candidates=[top_entity.name, second_entity.name],
+                    reason="multiple_plausible_targets",
+                )
+        return TargetResolutionResult(
+            entity=entity_by_name[top_key],
+            status="resolved",
+            candidates=[entity_by_name[top_key].name],
+        )
 
     candidates = list(entity_by_name.values())
     if not candidates:
-        return None
+        return TargetResolutionResult(entity=None, status="unresolved", candidates=[], reason="no_target_candidate")
     candidates.sort(
         key=lambda entity: (
             entity.entity_type == "company",
@@ -173,4 +203,21 @@ def resolve_target_entity(entities: list[Entity], relationships: list[Relationsh
         ),
         reverse=True,
     )
-    return candidates[0]
+    if len(candidates) > 1:
+        first, second = candidates[0], candidates[1]
+        if (
+            first.entity_type == second.entity_type
+            and bool(first.registration_number) == bool(second.registration_number)
+            and abs(confidence_rank(first.confidence) - confidence_rank(second.confidence)) <= 1
+        ):
+            return TargetResolutionResult(
+                entity=None,
+                status="ambiguous",
+                candidates=[first.name, second.name],
+                reason="fallback_target_ambiguous",
+            )
+    return TargetResolutionResult(entity=candidates[0], status="resolved", candidates=[candidates[0].name])
+
+
+def resolve_target_entity(entities: list[Entity], relationships: list[Relationship]) -> Entity | None:
+    return resolve_target_entity_detailed(entities, relationships).entity

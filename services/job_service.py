@@ -15,6 +15,38 @@ from config.runtime import (
 )
 from services.runtime_state_store import get_runtime_state_store
 
+JOB_STATUS_QUEUED = "queued"
+JOB_STATUS_PROCESSING = "processing"
+JOB_STATUS_COMPLETED = "completed"
+JOB_STATUS_FAILED = "failed"
+JOB_STATUS_TIMED_OUT = "timed_out"
+JOB_STATUS_INTERRUPTED = "interrupted"
+
+TERMINAL_JOB_STATUSES = {
+    JOB_STATUS_COMPLETED,
+    JOB_STATUS_FAILED,
+    JOB_STATUS_TIMED_OUT,
+    JOB_STATUS_INTERRUPTED,
+}
+ACTIVE_JOB_STATUSES = {
+    JOB_STATUS_QUEUED,
+    JOB_STATUS_PROCESSING,
+}
+ALLOWED_JOB_TRANSITIONS = {
+    JOB_STATUS_QUEUED: {
+        JOB_STATUS_PROCESSING,
+        JOB_STATUS_COMPLETED,
+        JOB_STATUS_FAILED,
+        JOB_STATUS_TIMED_OUT,
+        JOB_STATUS_INTERRUPTED,
+    },
+    JOB_STATUS_PROCESSING: {JOB_STATUS_COMPLETED, JOB_STATUS_FAILED, JOB_STATUS_TIMED_OUT, JOB_STATUS_INTERRUPTED},
+    JOB_STATUS_COMPLETED: set(),
+    JOB_STATUS_FAILED: set(),
+    JOB_STATUS_TIMED_OUT: set(),
+    JOB_STATUS_INTERRUPTED: set(),
+}
+
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
@@ -22,6 +54,62 @@ def utc_now_iso() -> str:
 
 def purge_expired_jobs() -> None:
     get_runtime_state_store().purge_expired()
+
+
+def _list_known_clients() -> list[str]:
+    store = get_runtime_state_store()
+    keys = store.get("__job_clients__") or []
+    return list(keys)
+
+
+def list_jobs_by_client(client_id: str, *, statuses: set[str] | None = None) -> list[ExtractionJob]:
+    return [job_from_payload(row) for row in get_runtime_state_store().job_list_by_client(client_id, statuses=statuses)]
+
+
+def iter_active_jobs() -> Iterator[ExtractionJob]:
+    for client_id in _list_known_clients():
+        yield from list_jobs_by_client(client_id, statuses=ACTIVE_JOB_STATUSES)
+
+
+def validate_job_transition(current_status: str, next_status: str) -> None:
+    if current_status == next_status:
+        return
+    allowed = ALLOWED_JOB_TRANSITIONS.get(current_status, set())
+    if next_status not in allowed:
+        raise ValueError(f"Invalid job state transition: {current_status} -> {next_status}")
+
+
+def reconcile_incomplete_jobs() -> int:
+    """Mark active jobs as interrupted on startup.
+
+    The backend intentionally does not persist raw uploads or full extraction
+    context, so restart-safe behavior must be explicit: unfinished jobs are
+    failed honestly instead of being left in a stale running state.
+    """
+
+    reconciled = 0
+    for job in list(iter_active_jobs()):
+        if job.status not in ACTIVE_JOB_STATUSES:
+            continue
+        update_job(
+            job,
+            status=JOB_STATUS_INTERRUPTED,
+            last_error={
+                "code": "processing_interrupted",
+                "message": "Processing was interrupted before completion.",
+                "stage": "pipeline",
+                "type": "interrupted",
+                "details": "The worker stopped before the job completed; resubmit the request if a fresh result is required.",
+                "failure_category": "runtime_interruption",
+                "retryable": True,
+            },
+        )
+        if job.concurrency_token:
+            from services.auth_service import release_concurrent_job_slot
+
+            release_concurrent_job_slot(client_id=job.client_id, token=job.concurrency_token)
+        reconciled += 1
+    return reconciled
 
 
 def sanitized_job_error_payload(error_payload: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -179,6 +267,7 @@ def update_job(
 ) -> ExtractionJob:
     now_iso = utc_now_iso()
     if status:
+        validate_job_transition(job.status, status)
         job.status = status
     job.updated_at = now_iso
     if result is not None:
@@ -188,11 +277,11 @@ def update_job(
         job.last_error = sanitized_job_error_payload(effective_error)
     if retry_count is not None:
         job.retry_count = retry_count
-    if job.status == "processing" and job.started_at is None:
+    if job.status == JOB_STATUS_PROCESSING and job.started_at is None:
         job.started_at = now_iso
-    if job.status == "completed":
+    if job.status == JOB_STATUS_COMPLETED:
         job.completed_at = now_iso
-    elif job.status in {"failed", "timed_out"}:
+    elif job.status in {JOB_STATUS_FAILED, JOB_STATUS_TIMED_OUT, JOB_STATUS_INTERRUPTED}:
         job.failed_at = now_iso
     return persist_job(job)
 
@@ -249,9 +338,7 @@ class _JobStateView(MutableMapping[str, ExtractionJob]):
         return [(job.job_id, job) for job in self.values()]
 
     def _list_known_clients(self) -> list[str]:
-        store = get_runtime_state_store()
-        keys = store.get("__job_clients__") or []
-        return list(keys)
+        return _list_known_clients()
 
 
 class _RequestIdIndexView(MutableMapping[tuple[str, str], str]):

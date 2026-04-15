@@ -16,7 +16,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from config.runtime import OPENAI_MODEL, OPENAI_SERVICE_TIER, REQUEST_ID_HEADER, auth_client_ctx, request_id_ctx, request_method_ctx, request_path_ctx
 from domain.logging_utils import log_event
 from services.auth_service import validate_auth_configuration
-from services.job_service import purge_expired_jobs
+from services.job_service import purge_expired_jobs, reconcile_incomplete_jobs
 from services.openai_service import is_production_environment
 from services.runtime_state_store import RuntimeStateUnavailableError, get_runtime_state_store
 
@@ -90,3 +90,11 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
 
 async def startup_event() -> None:
     validate_runtime_configuration()
+    reconciled = reconcile_incomplete_jobs()
+    if reconciled:
+        log_event(
+            logging.WARNING,
+            f"Reconciled {reconciled} interrupted jobs after startup",
+            step="startup",
+            status="recovered",
+        )

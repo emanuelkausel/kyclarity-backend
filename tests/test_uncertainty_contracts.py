@@ -1,0 +1,150 @@
+from __future__ import annotations
+
+import unittest
+
+from domain.reference_resolution import build_entity_alias_index, resolve_entity_reference_detailed
+from domain.target_resolution import resolve_target_entity_detailed
+from schemas import Entity, FinalUBOResult, Relationship, UBOAnalysis
+from services.postprocess_service import build_response_payload, post_process_final_output
+
+
+def sample_entity(
+    *,
+    entity_id: str,
+    entity_type: str = "company",
+    name: str,
+    canonical_name: str | None = None,
+    registration_number: str | None = None,
+    confidence: str = "high",
+    evidence_text: str | None = None,
+) -> Entity:
+    return Entity.model_validate(
+        {
+            "entity_id": entity_id,
+            "entity_type": entity_type,
+            "name": name,
+            "canonical_name": canonical_name or name.lower(),
+            "jurisdiction": "AT",
+            "registration_number": registration_number,
+            "address": None,
+            "source_file": "scan.pdf",
+            "page": 1,
+            "evidence_text": evidence_text or name,
+            "confidence": confidence,
+        }
+    )
+
+
+def sample_relationship(
+    *,
+    relationship_id: str,
+    from_name: str,
+    to_name: str,
+    relationship_type: str = "owns",
+    confidence: str = "high",
+    evidence_text: str = "",
+    ownership_percent: float | None = None,
+) -> Relationship:
+    return Relationship.model_validate(
+        {
+            "relationship_id": relationship_id,
+            "from_entity_name": from_name,
+            "to_entity_name": to_name,
+            "relationship_type": relationship_type,
+            "ownership_percent": ownership_percent,
+            "ownership_basis": "unknown" if ownership_percent is None else "direct",
+            "source_file": "scan.pdf",
+            "page": 1,
+            "evidence_text": evidence_text or f"{from_name} -> {to_name}",
+            "confidence": confidence,
+        }
+    )
+
+
+class UncertaintyContractTests(unittest.TestCase):
+    def test_reference_resolution_returns_ambiguous_for_multiple_plausible_company_matches(self):
+        entities = [
+            sample_entity(entity_id="a", name="Acme GmbH", registration_number="FN 1"),
+            sample_entity(entity_id="b", name="Acme GmbH", registration_number="FN 2"),
+        ]
+        result = resolve_entity_reference_detailed("Acme GmbH", alias_index=build_entity_alias_index(entities), preferred_types=("company",))
+        self.assertIsNone(result.entity)
+        self.assertEqual(result.status, "ambiguous")
+
+    def test_target_resolution_returns_ambiguous_when_fallback_candidates_are_tied(self):
+        entities = [
+            sample_entity(entity_id="a", name="Acme Holding GmbH", confidence="medium"),
+            sample_entity(entity_id="b", name="Acme Beteiligungs GmbH", confidence="medium"),
+        ]
+        result = resolve_target_entity_detailed(entities, [])
+        self.assertIsNone(result.entity)
+        self.assertEqual(result.status, "ambiguous")
+
+    def test_build_response_payload_exposes_quality_and_ambiguity_flags(self):
+        entities = [
+            sample_entity(entity_id="a", name="Acme GmbH", registration_number="FN 1", confidence="medium"),
+            sample_entity(entity_id="synthetic-person-1", entity_type="person", name="Max Mustermann", canonical_name="max mustermann", confidence="low"),
+        ]
+        relationships = [
+            sample_relationship(
+                relationship_id="rel-1",
+                from_name="Unknown Owner",
+                to_name="Acme GmbH",
+                confidence="low",
+                evidence_text="unclear chart arrow",
+            )
+        ]
+        result = FinalUBOResult(
+            entities=entities,
+            relationships=relationships,
+            ubo_analysis=UBOAnalysis(
+                target_entity=None,
+                ubo_list=[],
+                ownership_ubos=[],
+                foundation_ubos=[],
+                control_ubos=[],
+                fallback_ubos=[],
+                chains=[],
+                notes=[],
+                unresolved_ambiguities=["target unresolved"],
+            ),
+        )
+        payload = build_response_payload(result)
+        self.assertEqual(payload["quality"]["confidence"], "low")
+        self.assertTrue(payload["ambiguity_flags"])
+        synthetic_person = next(entity for entity in payload["entities"] if entity["name"] == "Max Mustermann")
+        self.assertEqual(synthetic_person["provenance"], "repaired")
+        rel_payload = payload["relationships"][0]
+        self.assertEqual(rel_payload["provenance"], "repaired")
+        self.assertTrue(rel_payload["ambiguity_flags"])
+
+    def test_post_process_skips_weak_endpoint_materialization(self):
+        final_output = FinalUBOResult(
+            entities=[sample_entity(entity_id="company-1", name="Acme KG", canonical_name="acme kg")],
+            relationships=[
+                sample_relationship(
+                    relationship_id="rel-1",
+                    from_name="wird mit",
+                    to_name="Acme KG",
+                    relationship_type="general_partner_of",
+                    confidence="low",
+                    evidence_text="wird mit Komplementaer",
+                )
+            ],
+            ubo_analysis=UBOAnalysis(
+                target_entity=None,
+                ubo_list=[],
+                ownership_ubos=[],
+                foundation_ubos=[],
+                control_ubos=[],
+                fallback_ubos=[],
+                chains=[],
+                notes=[],
+                unresolved_ambiguities=[],
+            ),
+        )
+        processed = post_process_final_output(final_output, [], [])
+        self.assertFalse(any(entity.name == "wird mit" for entity in processed.entities))
+        self.assertTrue(
+            any("Skipped weak endpoint materialization" in note for note in processed.ubo_analysis.unresolved_ambiguities)
+        )

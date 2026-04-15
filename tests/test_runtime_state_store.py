@@ -14,7 +14,7 @@ from starlette.requests import Request
 from config.runtime import ExtractionJob
 from services import runtime_state_store as runtime_state_module
 from services.auth_service import AuthPrincipal, enforce_rate_limits
-from services.job_service import create_job, get_job, get_job_by_request, update_job
+from services.job_service import create_job, get_job, get_job_by_request, reconcile_incomplete_jobs, update_job
 from services.runtime_state_store import SQLiteRuntimeStateStore, RuntimeStateUnavailableError
 
 
@@ -171,3 +171,28 @@ class RuntimeStateStoreTests(unittest.TestCase):
 
         self.assertEqual(exc_info.exception.status_code, 503)
         self.assertEqual(exc_info.exception.detail, "Runtime state backend unavailable.")
+
+    def test_reconcile_incomplete_jobs_marks_active_jobs_interrupted_after_reload(self):
+        self._install_store()
+        create_job(
+            ExtractionJob(
+                job_id="job-active",
+                client_id="client-a",
+                request_id="req-active",
+                status="queued",
+                created_at="2026-04-15T10:00:00+00:00",
+                updated_at="2026-04-15T10:00:00+00:00",
+                files=["scan.pdf"],
+                concurrency_token="slot-1",
+            )
+        )
+
+        runtime_state_module.reset_runtime_state_store()
+        self._install_store()
+
+        reconciled = reconcile_incomplete_jobs()
+        self.assertEqual(reconciled, 1)
+        reloaded_job = get_job("job-active")
+        self.assertIsNotNone(reloaded_job)
+        self.assertEqual(reloaded_job.status, "interrupted")
+        self.assertEqual(reloaded_job.last_error["type"], "interrupted")

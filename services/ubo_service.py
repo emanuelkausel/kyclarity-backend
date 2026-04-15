@@ -148,7 +148,7 @@ def build_ubo_analysis(
             if all(len(chain.split(" -> ")) == 2 for chain in ownership_chain_strings[person_name])
             else "indirect_ownership"
         )
-        confidence = "high" if share_capital is not None else "medium"
+        confidence = "high" if share_capital is not None and not ambiguities else ("medium" if not ambiguities else "low")
         ownership_ubos.append(
             make_ubo_item(
                 person_name=person_name,
@@ -210,7 +210,7 @@ def build_ubo_analysis(
                     percent=None,
                     control_basis="foundation_control",
                     chains=[chain_str],
-                    confidence="high",
+                    confidence="medium" if ambiguities else "high",
                 )
             )
 
@@ -241,7 +241,7 @@ def build_ubo_analysis(
                 percent=None,
                 control_basis="other_control",
                 chains=[chain_str],
-                confidence="medium",
+                confidence="low" if ambiguities else "medium",
             )
         )
 
@@ -277,13 +277,13 @@ def build_ubo_analysis(
                         percent=None,
                         control_basis="other_control",
                         chains=[chain_str],
-                        confidence="medium",
+                        confidence="low" if ambiguities else "medium",
                     )
                 )
 
     seen_ubo_keys = {canonicalize_name(item["person_name"]) for item in ownership_ubos + foundation_ubos + control_ubos}
     fallback_ubos: list[dict[str, Any]] = []
-    if not seen_ubo_keys and target_entity:
+    if not seen_ubo_keys and target_entity and not ambiguities:
         for relationship in relationships:
             normalized = normalize_relationship(relationship)
             if normalized.relationship_type != "managing_director_of":
@@ -311,7 +311,7 @@ def build_ubo_analysis(
                     percent=None,
                     control_basis="senior_managing_official",
                     chains=[f"{person.name} -> {target_entity.name}"],
-                    confidence="medium",
+                    confidence="low",
                     is_fallback_ubo=True,
                 )
             )

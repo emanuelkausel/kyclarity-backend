@@ -572,6 +572,26 @@ def prepare_segments_for_llm(
         total_chars += segment_chars
 
     minimized = selected or ranked[:1]
+    chars_sent = sum(len(segment.text or "") for segment in minimized)
+    if document_class in OWNERSHIP_DOCUMENT_CLASSES and chars_sent < 240 and ranked:
+        expanded: list = []
+        expanded_chars = 0
+        for segment in ranked:
+            expanded.append(segment)
+            expanded_chars += len(segment.text or "")
+            if len(expanded) >= min(3, len(ranked)) or expanded_chars >= min(max_chars, 900):
+                break
+        if len(expanded) > len(minimized):
+            minimized = expanded
+            log_event(
+                logging.INFO,
+                (
+                    f"Expanded low-signal minimized payload for class={document_class} "
+                    f"(segments_sent={len(minimized)}, chars_sent={sum(len(segment.text or '') for segment in minimized)})"
+                ),
+                step="privacy_minimization",
+                status="fallback",
+            )
     pages_in = len({segment.page for segment in segments if segment.page is not None})
     pages_sent = len({segment.page for segment in minimized if segment.page is not None})
     chars_in = sum(len(segment.text or "") for segment in segments)
@@ -621,7 +641,11 @@ def prepare_visual_pages_for_llm(
                 continue
         allowed.append(visual_page)
     selected_pages = allowed or visual_pages[:1]
-    if document_class == "organigram_or_structure_chart":
+    chart_like = document_class == "organigram_or_structure_chart" or any(
+        bool(re.search(r"organigram|group structure|struktur|ownership structure", getattr(segment, "text", ""), re.I))
+        for segment in segments
+    )
+    if chart_like:
         tiled_pages: list = []
         for visual_page in selected_pages[:2]:
             tiled_pages.extend(build_visual_page_tiles(visual_page))

@@ -7,6 +7,7 @@ post-processing, relationship repair, and target resolution modules.
 from __future__ import annotations
 
 from collections import defaultdict
+from dataclasses import dataclass
 
 from config.jurisdictions import strip_person_titles
 from domain.normalization import (
@@ -19,6 +20,15 @@ from domain.normalization import (
 )
 from schemas import Entity
 from services.parser_service import extract_registration_number, strip_person_birth_details
+
+
+@dataclass
+class EntityResolutionResult:
+    entity: Entity | None
+    status: str
+    confidence: str
+    candidates: list[str]
+    reason: str | None = None
 
 
 def entity_resolution_aliases(entity: Entity) -> set[str]:
@@ -56,12 +66,12 @@ def build_entity_alias_index(entities: list[Entity]) -> dict[str, list[Entity]]:
     return dict(alias_index)
 
 
-def resolve_entity_reference(
+def resolve_entity_reference_detailed(
     name: str,
     *,
     alias_index: dict[str, list[Entity]],
     preferred_types: tuple[str, ...] = (),
-) -> Entity | None:
+) -> EntityResolutionResult:
     candidates: list[Entity] = []
     seen_keys: set[int] = set()
     normalized_name = canonicalize_name(name)
@@ -77,6 +87,7 @@ def resolve_entity_reference(
         normalized_company_name,
         canonicalize_name(reference_registration or ""),
     ]
+    matched_by = "exact"
     for key in lookup_keys:
         if not key:
             continue
@@ -98,8 +109,9 @@ def resolve_entity_reference(
                     continue
                 seen_keys.add(dedupe_key)
                 candidates.append(entity)
+        matched_by = "fuzzy"
     if not candidates:
-        return None
+        return EntityResolutionResult(entity=None, status="unresolved", confidence="low", candidates=[], reason="no_candidate")
 
     preferred_rank = {entity_type: index for index, entity_type in enumerate(preferred_types)}
     candidates.sort(
@@ -115,4 +127,60 @@ def resolve_entity_reference(
             entity.registration_number is None,
         )
     )
-    return candidates[0]
+    top_candidate = candidates[0]
+    candidate_names = [entity.name for entity in candidates[:3]]
+    if len(candidates) > 1:
+        runner_up = candidates[1]
+        top_exact = canonicalize_name(top_candidate.name) == normalized_name or canonicalize_name(top_candidate.canonical_name) == normalized_name
+        runner_exact = canonicalize_name(runner_up.name) == normalized_name or canonicalize_name(runner_up.canonical_name) == normalized_name
+        exact_company_match = (
+            normalize_company_suffixes(canonicalize_name(top_candidate.name)) == normalized_company_name
+            and normalize_company_suffixes(canonicalize_name(runner_up.name)) == normalized_company_name
+        )
+        exact_person_match = (
+            canonicalize_name(strip_person_birth_details(strip_person_titles(top_candidate.name))) == stripped_name
+            and canonicalize_name(strip_person_birth_details(strip_person_titles(runner_up.name))) == stripped_name
+        )
+        if top_candidate.entity_type == runner_up.entity_type and (
+            (top_exact and runner_exact)
+            or exact_company_match
+            or exact_person_match
+            or (
+                matched_by == "fuzzy"
+                and abs(confidence_rank(top_candidate.confidence) - confidence_rank(runner_up.confidence)) <= 1
+            )
+        ):
+            return EntityResolutionResult(
+                entity=None,
+                status="ambiguous",
+                confidence="low",
+                candidates=candidate_names,
+                reason=f"multiple_plausible_{matched_by}_matches",
+            )
+    if matched_by == "fuzzy" and confidence_rank(top_candidate.confidence) < confidence_rank("high"):
+        return EntityResolutionResult(
+            entity=None,
+            status="low_confidence",
+            confidence="low",
+            candidates=candidate_names,
+            reason="fuzzy_match_not_strong_enough",
+        )
+    return EntityResolutionResult(
+        entity=top_candidate,
+        status="resolved",
+        confidence=top_candidate.confidence,
+        candidates=candidate_names,
+    )
+
+
+def resolve_entity_reference(
+    name: str,
+    *,
+    alias_index: dict[str, list[Entity]],
+    preferred_types: tuple[str, ...] = (),
+) -> Entity | None:
+    return resolve_entity_reference_detailed(
+        name,
+        alias_index=alias_index,
+        preferred_types=preferred_types,
+    ).entity
