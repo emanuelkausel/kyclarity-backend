@@ -3279,6 +3279,36 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertEqual(payload["holders"][0]["name"], "EMANUEL KAUSEL")
         self.assertEqual(payload["holders"][0]["canonical_name"], "emanuel kausel")
 
+    def test_build_identity_response_payload_downgrades_quality_for_suspected_ocr_name_noise(self):
+        entities = [
+            sample_entity(
+                entity_id="person-1",
+                entity_type="person",
+                name="EMANUEL ESSLEEIESESSELSEE KAUSEL",
+                canonical_name="emanuel essleeiesesselsee kausel",
+                jurisdiction="AUT",
+                page=1,
+                evidence_text="P<AUTKAUSEL<<EMANUEL<ESSLEEIESESSELSEE<<<<<<<<<<<<",
+            ),
+            sample_entity(
+                entity_id="document-1",
+                entity_type="document",
+                name="Austrian Passport U6825315, exp. 30.06.2032",
+                canonical_name="austrian passport u6825315 exp 30 06 2032",
+                jurisdiction="AUT",
+                page=1,
+                registration_number="U6825315",
+                evidence_text="Pass-Nr/Passport No. U 6825315",
+            ),
+        ]
+
+        payload = build_identity_response_payload(entities, [])
+
+        self.assertEqual(payload["confidence"], "low")
+        self.assertEqual(payload["evidence_strength"], "weak")
+        self.assertEqual(payload["evidence_coverage"], "partial")
+        self.assertIn("identity_holder_name:ocr_suspected", payload["ambiguity_flags"])
+
     def test_prepare_segments_for_llm_minimizes_structured_document_under_privacy_mode(self):
         original_value = main.PRIVACY_STRICT_MINIMIZATION
         main.PRIVACY_STRICT_MINIMIZATION = True

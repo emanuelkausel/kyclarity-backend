@@ -82,6 +82,25 @@ def build_identity_response_payload(
         for text in (supporting_texts or [])
         if normalize_whitespace(text)
     )
+    identity_ambiguity_flags: list[str] = []
+
+    def _has_suspected_identity_name_noise(value: str) -> bool:
+        tokens = [token for token in normalize_whitespace(value).split() if token]
+        if len(tokens) < 3:
+            return False
+        for token in tokens[1:-1]:
+            upper = token.upper()
+            if len(upper) < 8:
+                continue
+            if any(char.isdigit() for char in upper):
+                return True
+            unique_chars = {char for char in upper if char.isalpha()}
+            if len(unique_chars) <= 5:
+                return True
+            if re.search(r"([A-Z]{2,4}).*\1.*\1", upper):
+                return True
+        return False
+
     holders = []
     documents = []
     for entity in entities:
@@ -92,6 +111,8 @@ def build_identity_response_payload(
                 if normalize_whitespace(snippet)
             )
             holder_name = refine_identity_person_name_from_evidence(entity.name, holder_evidence) or entity.name
+            if _has_suspected_identity_name_noise(holder_name):
+                identity_ambiguity_flags.append("identity_holder_name:ocr_suspected")
             holders.append(
                 {
                     "id": stable_entity_ids.get(id(entity), entity.entity_id),
@@ -119,10 +140,24 @@ def build_identity_response_payload(
             )
     holders.sort(key=lambda holder: (canonicalize_name(holder["name"]), holder["id"]))
     documents.sort(key=lambda document: (canonicalize_name(document["name"]), document["id"]))
+    quality_payload = {
+        "confidence": "low" if identity_ambiguity_flags else "high",
+        "degraded_mode": False,
+        "degraded_reasons": [],
+        "evidence_strength": "weak" if identity_ambiguity_flags else "strong",
+        "evidence_coverage": "partial" if identity_ambiguity_flags else "complete",
+        "ambiguity_flags": sorted(set(identity_ambiguity_flags)),
+    }
     return {
         "holders": holders,
         "documents": documents,
         "notes": sorted(set(note for note in notes if note)),
+        "quality": quality_payload,
+        "confidence": quality_payload["confidence"],
+        "degraded_mode": quality_payload["degraded_mode"],
+        "evidence_strength": quality_payload["evidence_strength"],
+        "evidence_coverage": quality_payload["evidence_coverage"],
+        "ambiguity_flags": quality_payload["ambiguity_flags"],
     }
 
 
