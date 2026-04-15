@@ -151,6 +151,7 @@ def error_code_for_status(status_code: int) -> str:
     return {
         400: "bad_request",
         401: "unauthorized",
+        409: "conflict",
         413: "payload_too_large",
         415: "unsupported_media_type",
         422: "validation_error",

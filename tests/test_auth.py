@@ -365,6 +365,25 @@ class ExtractHardeningTests(unittest.TestCase):
             "Uploaded file exceeds the maximum allowed size.",
         )
 
+    def test_extract_rejects_chart_documents_and_requires_async_jobs(self):
+        chart_plan = main.FileIngestionPlan(
+            pipeline="vision",
+            segments=[],
+            relevant_segments=[],
+            visual_pages=[sample_visual_page(source_file="IMFARR.png", page=1)],
+            document_class="organigram_or_structure_chart",
+            decision_trace=["organigram terminology detected"],
+        )
+        with patch.object(main, "route_uploaded_file", return_value=chart_plan):
+            response = self.upload(files={"files": ("IMFARR.png", io.BytesIO(make_png_bytes()), "image/png")})
+
+        self.assert_error(
+            response,
+            409,
+            "conflict",
+            "This document (IMFARR.png) requires asynchronous processing via /jobs. Large chart or organigram files are not supported in the synchronous /extract path.",
+        )
+
     def test_upstream_timeout_returns_504(self):
         request = httpx.Request("POST", "https://api.openai.com/v1/responses")
         for patcher in reversed(self.default_patches):
@@ -668,6 +687,12 @@ class ExtractHardeningTests(unittest.TestCase):
             self.assertIn("result", terminal_payload)
             self.assertIn("entities", terminal_payload["result"])
             self.assertEqual(terminal_payload["request_id"], "job-req-1")
+
+    def test_create_job_accepts_chart_documents_for_async_processing(self):
+        response = self.create_job(files={"files": ("IMFARR.png", io.BytesIO(make_png_bytes()), "image/png")})
+        self.assertEqual(response.status_code, 202)
+        payload = response.json()
+        self.assertEqual(payload["status"], "queued")
 
     def test_create_job_reuses_existing_job_for_same_request_id(self):
         headers = {"X-API-Key": "test-secret", "X-Request-ID": "job-req-idempotent"}

@@ -1115,6 +1115,26 @@ def _merge_quality_flags(
     return quality
 
 
+def _requires_async_job_processing(file_payloads: list[UploadedFilePayload]) -> tuple[bool, str | None]:
+    """Reject known hard chart cases from the synchronous extract endpoint.
+
+    Large organigrams and dense structure charts are currently not reliable in
+    the blocking `/extract` flow. Failing fast with an explicit `/jobs`
+    recommendation is more honest than predictably timing out after a long
+    multimodal request.
+    """
+
+    for uploaded_file in file_payloads:
+        plan = route_uploaded_file(
+            uploaded_file.raw,
+            uploaded_file.filename,
+            uploaded_file.content_type,
+        )
+        if plan.document_class == "organigram_or_structure_chart":
+            return True, uploaded_file.filename or None
+    return False, None
+
+
 async def extract_payload_from_uploads(file_payloads: list) -> dict[str, Any]:
     """Run the full extraction pipeline on already materialized uploads."""
 
@@ -1625,6 +1645,16 @@ async def extract(files: list[UploadFile]):
                     content_type=(uploaded_file.content_type or "").lower(),
                     raw=raw,
                 )
+            )
+        requires_async, blocking_filename = _requires_async_job_processing(file_payloads)
+        if requires_async:
+            filename_hint = f" ({blocking_filename})" if blocking_filename else ""
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"This document{filename_hint} requires asynchronous processing via /jobs. "
+                    "Large chart or organigram files are not supported in the synchronous /extract path."
+                ),
             )
         payload = await extract_payload_from_uploads(file_payloads)
         log_event(logging.INFO, "Extraction completed", step="response", status="ok")
