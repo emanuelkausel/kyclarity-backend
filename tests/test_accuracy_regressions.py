@@ -5,7 +5,7 @@ from __future__ import annotations
 import unittest
 
 from config.runtime import DocumentSegment, FileIngestionPlan
-from domain.deduplication import deduplicate_entities
+from domain.deduplication import deduplicate_entities, normalize_entity
 from schemas import Entity, Relationship
 from services.postprocess_service import build_response_payload, post_process_final_output
 from services.routing_service import build_deterministic_document_facts
@@ -147,6 +147,10 @@ class AccuracyRegressionTests(unittest.TestCase):
 
         person_names = {entity.name for entity in final_output.entities if entity.entity_type == "person"}
         self.assertEqual(person_names, {"Jordan Example"})
+        person_registration_numbers = {
+            entity.name: entity.registration_number for entity in final_output.entities if entity.entity_type == "person"
+        }
+        self.assertEqual(person_registration_numbers, {"Jordan Example": None})
 
         ubo_names = {item.person_name for item in final_output.ubo_analysis.ubo_list}
         self.assertEqual(ubo_names, {"Jordan Example"})
@@ -156,6 +160,50 @@ class AccuracyRegressionTests(unittest.TestCase):
         payload = build_response_payload(final_output)
         payload_relationship_types = {(rel["from"], rel["type"]) for rel in payload["relationships"]}
         self.assertIn(("Jordan Example", "owns"), payload_relationship_types)
+
+    def test_normalize_entity_repairs_company_ocr_suffixes_and_keeps_company_fn_off_people(self):
+        company = normalize_entity(
+            Entity.model_validate(
+                {
+                    "entity_id": "company",
+                    "entity_type": "company",
+                    "name": "Find My Werkstatt. GmbH",
+                    "canonical_name": "Find My Werkstatt. GmbH",
+                    "evidence_text": "FN 619122z Find My Werkstatt. GmbH",
+                    "confidence": "high",
+                }
+            )
+        )
+        ocr_company = normalize_entity(
+            Entity.model_validate(
+                {
+                    "entity_id": "ocr-company",
+                    "entity_type": "company",
+                    "name": "W1 Omnichannel Marketing Gmbi",
+                    "canonical_name": "W1 Omnichannel Marketing Gmbi",
+                    "evidence_text": "W1 Omnichannel Marketing Gmbi",
+                    "confidence": "high",
+                }
+            )
+        )
+        person = normalize_entity(
+            Entity.model_validate(
+                {
+                    "entity_id": "person",
+                    "entity_type": "person",
+                    "name": "Matthäus Offner, geb. 30.06.1997",
+                    "canonical_name": "Matthäus Offner, geb. 30.06.1997",
+                    "evidence_text": "FN 619122z Matthäus Offner, geb. 30.06.1997",
+                    "confidence": "high",
+                }
+            )
+        )
+
+        self.assertEqual(company.name, "Find My Werkstatt GmbH")
+        self.assertEqual(company.canonical_name, "find my werkstatt gmbh")
+        self.assertEqual(ocr_company.name, "W1 Omnichannel Marketing GmbH")
+        self.assertEqual(ocr_company.canonical_name, "w1 omnichannel marketing gmbh")
+        self.assertIsNone(person.registration_number)
 
 
 if __name__ == "__main__":

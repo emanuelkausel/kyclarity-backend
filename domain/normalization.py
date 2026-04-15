@@ -47,6 +47,30 @@ def normalize_company_suffixes(name: str) -> str:
     return " ".join(tokens)
 
 
+def normalize_company_display_name(name: str) -> str:
+    """Repair common OCR company-suffix drift without guessing the company stem.
+
+    Register scans frequently preserve the company stem but damage only the
+    legal-form suffix or insert punctuation right before it. We normalize only
+    these narrow end-of-name artifacts so the public payload keeps the original
+    company wording while remaining stable enough for UI display and matching.
+    """
+
+    normalized = normalize_whitespace(name)
+    if not normalized:
+        return normalized
+
+    normalized = re.sub(
+        r"(?i)(?<=\w)\.\s+(?=(gmbh|gesmbh|ag|kg|og|ohg|mbh)\b)",
+        " ",
+        normalized,
+    )
+    normalized = re.sub(r"(?i)\bGmb(?:i|it|t|l|1|r)\b", "GmbH", normalized)
+    normalized = re.sub(r"(?i)\bGesmb(?:i|it|t|l|1|r)\b", "GesmbH", normalized)
+    normalized = re.sub(r"(?i)\bMB(?:i|it|t|l|1|r)\b", "MBH", normalized)
+    return normalize_whitespace(normalized)
+
+
 def normalize_person_name(name: str) -> str:
     normalized = transliterate_text(strip_person_titles(name))
     normalized = re.sub(r"[^\w\s]", " ", normalized)

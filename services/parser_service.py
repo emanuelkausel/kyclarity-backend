@@ -20,6 +20,7 @@ from config.jurisdictions import (
 from config.runtime import DocumentSegment, ParsedMoneyAmount
 from domain.normalization import (
     canonicalize_name,
+    normalize_company_display_name,
     normalize_whitespace,
     tokens_contained_loosely,
     transliterate_text,
@@ -336,8 +337,21 @@ def build_parser_entity(
     jurisdiction: str | None = None,
 ) -> Entity:
     resolved_type = entity_type or infer_entity_type_from_name(name)
-    canonical_name = canonicalize_name(strip_person_birth_details(strip_person_titles(name)))
-    registration = registration_number or extract_registration_number(evidence_text)
+    normalized_name = normalize_whitespace(name)
+    if resolved_type == "company":
+        normalized_name = normalize_company_display_name(normalized_name)
+        canonical_name = canonicalize_name(normalized_name)
+    else:
+        canonical_name = canonicalize_name(strip_person_birth_details(strip_person_titles(normalized_name)))
+
+    # Person lines in register excerpts routinely sit next to the filing number
+    # of the target company. Carrying that number onto people pollutes later
+    # IDs and response payloads, so only non-person entities may infer a
+    # registration number from broad line evidence.
+    if resolved_type == "person":
+        registration = registration_number
+    else:
+        registration = registration_number or extract_registration_number(evidence_text)
     legal_form = detect_legal_form(name) if resolved_type == "company" else None
     if jurisdiction is None:
         jurisdiction = infer_jurisdiction(registration, name, evidence_text) or ("AT" if legal_form else None)
@@ -345,7 +359,7 @@ def build_parser_entity(
         {
             "entity_id": f"parser-{uuid.uuid4()}",
             "entity_type": resolved_type,
-            "name": normalize_whitespace(name),
+            "name": normalized_name,
             "canonical_name": canonical_name,
             "jurisdiction": jurisdiction,
             "registration_number": registration,

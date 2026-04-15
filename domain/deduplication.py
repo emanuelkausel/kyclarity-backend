@@ -20,6 +20,7 @@ from domain.normalization import (
     canonicalize_name,
     company_core_name,
     confidence_rank,
+    normalize_company_display_name,
     normalize_relationship_endpoint_name,
     normalize_whitespace,
     person_core_name,
@@ -42,11 +43,24 @@ def normalize_entity(entity: Entity) -> Entity:
     normalized_name = re.sub(r"\s+", " ", entity.name).strip()
     if entity.entity_type == "person":
         normalized_name = strip_person_birth_details(strip_person_titles(normalized_name)) or normalized_name
+    elif entity.entity_type == "company":
+        normalized_name = normalize_company_display_name(normalized_name)
     payload["name"] = normalized_name
-    payload["canonical_name"] = canonicalize_name(
-        strip_person_birth_details(strip_person_titles(entity.canonical_name or normalized_name))
-    )
-    payload["registration_number"] = payload.get("registration_number") or extract_registration_number(entity.evidence_text)
+    if entity.entity_type == "person":
+        payload["canonical_name"] = canonicalize_name(
+            strip_person_birth_details(strip_person_titles(entity.canonical_name or normalized_name))
+        )
+    else:
+        payload["canonical_name"] = canonicalize_name(normalized_name)
+
+    # Corporate register excerpts often repeat the filing number on every line.
+    # Reattaching that value to people creates false identifiers and leaks
+    # company metadata into personal records, so only non-person entities may
+    # backfill a registration number from broad evidence text.
+    if entity.entity_type == "person":
+        payload["registration_number"] = payload.get("registration_number")
+    else:
+        payload["registration_number"] = payload.get("registration_number") or extract_registration_number(entity.evidence_text)
     payload["jurisdiction"] = detect_entity_jurisdiction(entity)
     return Entity.model_validate(payload)
 
