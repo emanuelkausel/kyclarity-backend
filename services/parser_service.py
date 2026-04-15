@@ -209,6 +209,116 @@ def _clean_identity_name_component(value: str | None) -> str:
     return normalize_whitespace(" ".join(long_tokens or tokens))
 
 
+IDENTITY_NAME_STOPWORDS = {
+    "PASSPORT",
+    "REISEPASS",
+    "PASS",
+    "PASSPORTNO",
+    "PASSPORTNR",
+    "PASSNR",
+    "NO",
+    "NR",
+    "IDENTITY",
+    "CARD",
+    "PERSONALAUSWEIS",
+    "AUSTRIA",
+    "AUT",
+    "OSTERREICH",
+    "OESTERREICH",
+    "REPUBLIC",
+    "OF",
+    "MAGISTRAT",
+    "WIEN",
+}
+
+
+def _is_plausible_identity_visible_name(candidate: str) -> bool:
+    tokens = [token for token in normalize_whitespace(candidate).split() if token]
+    if len(tokens) < 2 or len(tokens) > 4:
+        return False
+    if any(any(char.isdigit() for char in token) for token in tokens):
+        return False
+    return not any(token in IDENTITY_NAME_STOPWORDS for token in tokens)
+
+
+def _extract_identity_visible_name_candidates(segments: list[DocumentSegment]) -> list[str]:
+    candidates: list[str] = []
+    seen: set[str] = set()
+    for segment in segments:
+        for raw_line in segment.text.splitlines():
+            line = normalize_whitespace(raw_line.upper())
+            if not line:
+                continue
+            line = re.sub(r"\bP<[A-Z<]{10,}\b.*$", "", line)
+            line = re.sub(r"\b[A-Z]\d{7,8}<\d?[A-Z]{3}\d{6}.*$", "", line)
+            line = re.sub(
+                r"\b(?:PASS[-\s]?NR|PASSPORT\s+NO|REISEPASS|PASSPORT)\.?\s*[A-Z]?\s*\d{6,8}\b",
+                "",
+                line,
+                flags=re.I,
+            )
+            line = re.sub(r"\b(?:OSTERREICH|ÖSTERREICH|OESTERREICH|AUSTRIA|AUT)\b$", "", line, flags=re.I)
+            line = normalize_whitespace(line)
+            if not line:
+                continue
+            for match in re.finditer(r"\b([A-ZÄÖÜ][A-ZÄÖÜ' -]{1,})(?:\s+[A-ZÄÖÜ][A-ZÄÖÜ' -]{1,}){1,3}\b", line):
+                candidate = normalize_whitespace(match.group(0))
+                if not _is_plausible_identity_visible_name(candidate):
+                    continue
+                if candidate not in seen:
+                    seen.add(candidate)
+                    candidates.append(candidate)
+    return candidates
+
+
+def _choose_identity_person_name(
+    *,
+    mrz_name: str | None,
+    visible_candidates: list[str],
+    surname: str | None,
+    given_names: str | None,
+) -> str | None:
+    if not mrz_name and not visible_candidates:
+        return None
+
+    if not visible_candidates:
+        return mrz_name
+
+    visible_candidates = sorted(
+        visible_candidates,
+        key=lambda candidate: (len(candidate.split()), len(candidate)),
+    )
+
+    if not mrz_name:
+        return visible_candidates[0]
+
+    mrz_tokens = canonicalize_name(mrz_name).split()
+    for candidate in visible_candidates:
+        candidate_tokens = canonicalize_name(candidate).split()
+        if len(candidate_tokens) < 2:
+            continue
+        if not tokens_contained_loosely(candidate_tokens, mrz_tokens):
+            continue
+        # Prefer the shorter visible name when it is a clean subset of the
+        # MRZ-derived name. This avoids promoting OCR garbage from noisy MRZ
+        # fragments into the public holder name.
+        if len(candidate_tokens) < len(mrz_tokens):
+            return candidate
+
+    if surname and given_names:
+        surname_token = canonicalize_name(surname).split()
+        given_tokens = canonicalize_name(given_names).split()
+        for candidate in visible_candidates:
+            candidate_tokens = canonicalize_name(candidate).split()
+            if not tokens_contained_loosely(surname_token, candidate_tokens):
+                continue
+            if not any(tokens_contained_loosely([token], candidate_tokens) for token in given_tokens):
+                continue
+            return candidate
+
+    return mrz_name
+
+
 def parse_identity_document_entities(segments: list[DocumentSegment]) -> list[Entity]:
     """Recover basic passport/ID facts deterministically from OCR and MRZ text.
 
@@ -230,7 +340,14 @@ def parse_identity_document_entities(segments: list[DocumentSegment]) -> list[En
         given_names = _clean_identity_name_component(mrz_name_match.group("given"))
 
     person_name_match = re.search(r"\b([A-ZÄÖÜ][A-ZÄÖÜ' -]{2,})\b", full_text)
-    person_name = normalize_whitespace(" ".join(part for part in [given_names, surname] if part))
+    mrz_person_name = normalize_whitespace(" ".join(part for part in [given_names, surname] if part))
+    visible_name_candidates = _extract_identity_visible_name_candidates(segments)
+    person_name = _choose_identity_person_name(
+        mrz_name=mrz_person_name or None,
+        visible_candidates=visible_name_candidates,
+        surname=surname,
+        given_names=given_names,
+    )
     if not person_name and person_name_match:
         person_name = normalize_whitespace(person_name_match.group(1))
     if not person_name:

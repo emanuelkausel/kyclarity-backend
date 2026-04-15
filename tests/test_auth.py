@@ -3178,6 +3178,36 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertTrue(any("Passport U6825315" in name for name in entity_names))
         self.assertEqual(result.relationships, [])
 
+    def test_build_deterministic_document_facts_prefers_clean_visible_passport_name_over_noisy_mrz(self):
+        segments = [
+            main.DocumentSegment(
+                source_file="reisepass_ek.pdf",
+                page=1,
+                text=(
+                    "Pass-Nr/Passport No. U 6825315 EMANUEL KAUSEL OSTERREICH\n"
+                    "P<AUTKAUSEL<<EMANUEL<ESSLEEIESESSELSEE<<<<<<<<<<<<\n"
+                    "U6825315<0AUT9703234M3206308<<<<<<<<<<<<<<08\n"
+                    "MAGISTRAT MBA 18/19 WIEN"
+                ),
+            )
+        ]
+        plan = main.FileIngestionPlan(
+            pipeline="vision",
+            segments=segments,
+            visual_pages=[],
+            relevant_segments=segments,
+            document_class="identity_document",
+            decision_trace=["identity document markers or MRZ detected"],
+        )
+
+        result, sufficient, _notes = main.build_deterministic_document_facts(plan)
+
+        self.assertTrue(sufficient)
+        person_entities = [entity for entity in result.entities if entity.entity_type == "person"]
+        self.assertEqual(len(person_entities), 1)
+        self.assertEqual(person_entities[0].name, "EMANUEL KAUSEL")
+        self.assertNotIn("ESSLEEIESESSELSEE", person_entities[0].name)
+
     def test_prepare_segments_for_llm_minimizes_structured_document_under_privacy_mode(self):
         original_value = main.PRIVACY_STRICT_MINIMIZATION
         main.PRIVACY_STRICT_MINIMIZATION = True
