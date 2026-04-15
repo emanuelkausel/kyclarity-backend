@@ -10,15 +10,11 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from api.error_handlers import register_error_handlers
+from api.runtime import RequestContextMiddleware, startup_event
 from api.routes_extract import router as extract_router
 from api.routes_health import router as health_router
 from api.routes_jobs import router as jobs_router
-from services.backend_service import (
-    ALLOWED_CORS_ORIGINS,
-    CORS_ALLOW_ALL,
-    RequestContextMiddleware,
-    startup_event,
-)
+from config.runtime import ALLOWED_CORS_ORIGINS, CORS_ALLOW_ALL
 
 
 @asynccontextmanager

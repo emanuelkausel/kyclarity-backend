@@ -1,0 +1,200 @@
+"""HTTP-facing async job handlers.
+
+The underlying job state lives in ``services.job_service``. This module owns
+request-bound orchestration so API routes can depend on explicit job handlers
+without importing a broader backend facade.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import uuid
+from typing import Any
+
+from fastapi import HTTPException, Request, UploadFile
+from fastapi.responses import JSONResponse
+
+from config.runtime import JOB_PROCESSING_TIMEOUT_SECONDS, REQUEST_ID_HEADER, UploadedFilePayload, auth_client_ctx, request_id_ctx, request_method_ctx, request_path_ctx
+from domain.logging_utils import get_request_id_from_state, log_event, public_error_details
+from domain.privacy import clear_uploaded_file_payloads
+from services.extraction_service import extract_payload_from_uploads
+from services.job_service import extraction_jobs, request_id_job_index, serialize_job, update_job, utc_now_iso
+from services.openai_service import UpstreamServiceError
+from services.upload_service import read_upload_bytes, validate_upload
+
+
+def build_job_error_payload(exc: Exception) -> dict[str, Any]:
+    """Normalize terminal background-job failures into the public job shape."""
+
+    error_payload: dict[str, Any] = {
+        "code": "processing_error",
+        "message": "Document processing failed.",
+        "request_id": request_id_ctx.get(),
+    }
+    if isinstance(exc, UpstreamServiceError):
+        error_payload.update(
+            {
+                "code": "upstream_error",
+                "message": str(exc.detail),
+                "stage": "entity_extraction",
+                "type": exc.error_kind,
+                "upstream_service": exc.upstream_service,
+            }
+        )
+        error_payload["details"] = public_error_details(exc.details) or str(exc.detail)
+    elif isinstance(exc, asyncio.TimeoutError):
+        error_payload.update(
+            {
+                "message": "Document processing timed out.",
+                "type": "timeout",
+                "details": "Background processing exceeded the allowed execution window.",
+            }
+        )
+    elif isinstance(exc, HTTPException):
+        error_payload.update(
+            {
+                "message": str(exc.detail),
+                "type": "upstream_timeout" if exc.status_code == 504 else "http_error",
+                "details": str(exc.detail),
+            }
+        )
+    else:
+        error_payload.update({"type": exc.__class__.__name__, "details": str(exc)})
+    return error_payload
+
+
+async def process_extraction_job(job_id: str, file_payloads: list[UploadedFilePayload], request_id: str) -> None:
+    """Run one asynchronous extraction job to completion and persist terminal state."""
+
+    request_token = request_id_ctx.set(request_id)
+    method_token = request_method_ctx.set("JOB")
+    path_token = request_path_ctx.set(f"/jobs/{job_id}")
+    job = extraction_jobs[job_id]
+    client_token = auth_client_ctx.set(job.client_id)
+    try:
+        update_job(job, status="processing")
+        payload = await asyncio.wait_for(
+            extract_payload_from_uploads(file_payloads),
+            timeout=JOB_PROCESSING_TIMEOUT_SECONDS,
+        )
+        update_job(job, status="completed", result=payload)
+        log_event(logging.INFO, f"Job {job_id} completed", step="job", status="completed")
+    except asyncio.TimeoutError:
+        error_payload = {
+            "stage": "pipeline",
+            "upstream_service": "pipeline",
+            "type": "timeout",
+            "details": f"Job exceeded {JOB_PROCESSING_TIMEOUT_SECONDS} seconds.",
+            "request_id": request_id,
+        }
+        update_job(job, status="timed_out", last_error=error_payload)
+        log_event(logging.ERROR, f"Job {job_id} timed out", step="job", status="failed", details=error_payload["details"])
+    except Exception as exc:
+        error_payload = build_job_error_payload(exc)
+        terminal_status = "timed_out" if isinstance(exc, HTTPException) and exc.status_code == 504 else "failed"
+        update_job(job, status=terminal_status, last_error=error_payload)
+        log_event(
+            logging.ERROR,
+            f"Job {job_id} failed",
+            step="job",
+            status="failed",
+            error_type=type(exc).__name__,
+            details=error_payload["details"],
+            exc_info=True,
+        )
+    finally:
+        clear_uploaded_file_payloads(file_payloads)
+        auth_client_ctx.reset(client_token)
+        request_id_ctx.reset(request_token)
+        request_method_ctx.reset(method_token)
+        request_path_ctx.reset(path_token)
+
+
+async def create_job(request: Request, files: list[UploadFile]):
+    """Create one in-memory extraction job for the authenticated client."""
+
+    from services.auth_service import enforce_concurrent_job_limit
+
+    if not files:
+        raise HTTPException(status_code=400, detail="No files uploaded.")
+
+    request_id = get_request_id_from_state(request)
+    principal = getattr(request.state, "auth_principal", None)
+    if principal is None:
+        raise HTTPException(status_code=500, detail="Authenticated client context missing.")
+    enforce_concurrent_job_limit(principal, request=request)
+
+    existing_job_id = request_id_job_index.get((principal.client_id, request_id))
+    if existing_job_id and existing_job_id in extraction_jobs:
+        return JSONResponse(serialize_job(extraction_jobs[existing_job_id]), status_code=200)
+
+    file_payloads: list[UploadedFilePayload] = []
+    filenames: list[str] = []
+    for uploaded_file in files:
+        raw = await read_upload_bytes(uploaded_file)
+        validate_upload(uploaded_file, raw)
+        filename = uploaded_file.filename or ""
+        filenames.append(filename)
+        file_payloads.append(
+            UploadedFilePayload(
+                filename=filename,
+                content_type=(uploaded_file.content_type or "").lower(),
+                raw=raw,
+            )
+        )
+
+    job_id = str(uuid.uuid4())
+    now = utc_now_iso()
+    from config.runtime import ExtractionJob
+
+    job = ExtractionJob(
+        job_id=job_id,
+        client_id=principal.client_id,
+        request_id=request_id,
+        status="queued",
+        created_at=now,
+        updated_at=now,
+        files=filenames,
+    )
+    extraction_jobs[job_id] = job
+    request_id_job_index[(principal.client_id, request_id)] = job_id
+    log_event(
+        logging.INFO,
+        "Extraction job accepted",
+        step="job",
+        status="accepted",
+        request=request,
+        client_id=principal.client_id,
+        details={"job_id": job_id, "file_count": len(files)},
+    )
+    asyncio.create_task(process_extraction_job(job_id, file_payloads, request_id))
+    return JSONResponse(serialize_job(job), status_code=202, headers={REQUEST_ID_HEADER: request_id})
+
+
+async def get_job(request: Request, job_id: str):
+    """Return one in-memory extraction job if the caller owns it."""
+
+    from services.auth_service import AUTH_SCOPE_ADMIN_OPS
+    from services.job_service import purge_expired_jobs
+
+    purge_expired_jobs()
+    job = extraction_jobs.get(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Job not found.")
+    principal = getattr(request.state, "auth_principal", None)
+    if principal is None:
+        raise HTTPException(status_code=500, detail="Authenticated client context missing.")
+    if principal.client_id != job.client_id and AUTH_SCOPE_ADMIN_OPS not in principal.scopes:
+        log_event(
+            logging.WARNING,
+            "Job access forbidden",
+            step="authz",
+            status="failed",
+            request=request,
+            client_id=principal.client_id,
+            response_status=403,
+            details={"job_id": job_id},
+        )
+        raise HTTPException(status_code=403, detail="Forbidden: cannot access another client's job.")
+    return JSONResponse(serialize_job(job), headers={REQUEST_ID_HEADER: job.request_id})

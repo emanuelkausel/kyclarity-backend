@@ -3,7 +3,7 @@
 from fastapi import APIRouter, Depends, File, Request, UploadFile
 
 from api.dependencies import require_job_create_access, require_job_read_access
-from services.backend_service import create_job, get_job
+from services.job_handlers import create_job, get_job
 
 router = APIRouter()
 

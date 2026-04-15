@@ -7,7 +7,7 @@ from api.dependencies import (
     require_debug_scope_access,
     require_debug_token_if_enabled,
 )
-from services.backend_service import debug_pipeline, root, upstream_health
+from services.operations_service import debug_pipeline, root, upstream_health
 
 router = APIRouter()
 

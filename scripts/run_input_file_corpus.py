@@ -134,9 +134,10 @@ def main_cli() -> int:
         api_key = "local-corpus-runner"
         os.environ["KYCLARITY_API_KEY"] = api_key
 
-    import main as app_main
+    from api.app_factory import create_app
+    from services.ingestion_service import route_uploaded_file
 
-    client = TestClient(app_main.app)
+    client = TestClient(create_app())
     results: list[dict[str, Any]] = []
     any_error = False
 
@@ -144,7 +145,7 @@ def main_cli() -> int:
         raw = path.read_bytes()
         content_type = content_type_for_path(path)
         try:
-            plan = app_main.route_uploaded_file(raw, path.name, content_type)
+            plan = route_uploaded_file(raw, path.name, content_type)
             response = client.post(
                 "/extract",
                 headers={"X-API-Key": api_key},

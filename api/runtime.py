@@ -1,0 +1,78 @@
+"""FastAPI lifecycle and request-context middleware.
+
+This module owns framework-facing startup and request metadata handling so the
+service layer can focus on extraction and domain behavior instead of HTTP
+plumbing.
+"""
+
+from __future__ import annotations
+
+import logging
+import time
+import uuid
+
+from starlette.middleware.base import BaseHTTPMiddleware
+
+from config.runtime import OPENAI_MODEL, OPENAI_SERVICE_TIER, REQUEST_ID_HEADER, auth_client_ctx, request_id_ctx, request_method_ctx, request_path_ctx
+from domain.logging_utils import log_event
+from services.auth_service import validate_auth_configuration
+from services.job_service import purge_expired_jobs
+from services.openai_service import is_production_environment
+
+
+def validate_runtime_configuration() -> None:
+    """Validate startup-time operational configuration with privacy-safe logging."""
+
+    try:
+        validate_auth_configuration()
+    except RuntimeError as exc:
+        message = str(exc)
+        if is_production_environment():
+            log_event(logging.CRITICAL, message, step="startup", status="failed")
+            raise RuntimeError(message)
+        log_event(logging.WARNING, message, step="startup", status="degraded")
+
+    log_event(
+        logging.INFO,
+        f"OpenAI request configuration active (model={OPENAI_MODEL}, service_tier={OPENAI_SERVICE_TIER})",
+        step="startup",
+        status="ready",
+    )
+
+
+class RequestContextMiddleware(BaseHTTPMiddleware):
+    """Attach request metadata once so logs and error payloads stay correlated."""
+
+    async def dispatch(self, request, call_next):
+        purge_expired_jobs()
+        request_id = request.headers.get(REQUEST_ID_HEADER) or str(uuid.uuid4())
+        request.state.request_id = request_id
+
+        request_token = request_id_ctx.set(request_id)
+        method_token = request_method_ctx.set(request.method)
+        path_token = request_path_ctx.set(request.url.path)
+        client_token = auth_client_ctx.set("-")
+        started = time.perf_counter()
+
+        log_event(logging.INFO, "Request started", step="request", status="started")
+        try:
+            response = await call_next(request)
+            duration_ms = (time.perf_counter() - started) * 1000
+            response.headers[REQUEST_ID_HEADER] = request_id
+            log_event(
+                logging.INFO,
+                f"Request completed with status {response.status_code}",
+                step="request",
+                status="completed",
+                duration_ms=duration_ms,
+            )
+            return response
+        finally:
+            auth_client_ctx.reset(client_token)
+            request_id_ctx.reset(request_token)
+            request_method_ctx.reset(method_token)
+            request_path_ctx.reset(path_token)
+
+
+async def startup_event() -> None:
+    validate_runtime_configuration()

@@ -3,7 +3,7 @@
 from fastapi import APIRouter, Depends, File, UploadFile
 
 from api.dependencies import require_extract_access
-from services.backend_service import extract
+from services.extraction_service import extract
 
 router = APIRouter()
 

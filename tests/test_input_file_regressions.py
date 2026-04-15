@@ -14,8 +14,17 @@ from pathlib import Path
 
 os.environ.setdefault("OPENAI_API_KEY", "test-openai-key")
 
-import main
 from schemas import Entity, FinalUBOResult, Relationship, UBOAnalysis
+from config.runtime import FileIngestionPlan
+from services.ingestion_service import classify_document_structure, detect_input_kind, extract_text_from_text_file, route_uploaded_file
+from services.parser_service import (
+    extract_share_capital,
+    extract_shareholder_contributions,
+    has_register_ownership_markers,
+)
+from services.postprocess_service import post_process_final_output
+from services.relationship_service import compute_share_percentages
+from services.routing_service import build_deterministic_document_facts
 
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
@@ -76,11 +85,11 @@ class SyntheticInputRegressionTests(unittest.TestCase):
         for case in self.cases:
             raw, filename = self._read_case(case["file"])
             with self.subTest(file=filename, category=case["category"]):
-                detected_kind = main.detect_input_kind(filename, "text/plain")
+                detected_kind = detect_input_kind(filename, "text/plain")
                 self.assertEqual(detected_kind, case["kind"])
 
-                segments = main.extract_text_from_text_file(raw, filename, "text/plain")
-                plan = main.route_uploaded_file(raw, filename, "text/plain")
+                segments = extract_text_from_text_file(raw, filename, "text/plain")
+                plan = route_uploaded_file(raw, filename, "text/plain")
 
                 self.assertEqual(case["expected_pipeline"], "text")
                 self.assertEqual(plan.pipeline, "text")
@@ -91,18 +100,18 @@ class SyntheticInputRegressionTests(unittest.TestCase):
         for case in self.cases:
             raw, filename = self._read_case(case["file"])
             with self.subTest(file=filename):
-                segments = main.extract_text_from_text_file(raw, filename, "text/plain")
+                segments = extract_text_from_text_file(raw, filename, "text/plain")
                 combined_text = "\n".join(segment.text for segment in segments)
-                has_ownership_signal = bool(main.has_register_ownership_markers(combined_text))
+                has_ownership_signal = bool(has_register_ownership_markers(combined_text))
                 self.assertEqual(has_ownership_signal, case["ownership_expected"])
 
     def test_synthetic_capital_company_register_parses_share_capital_and_contributions(self):
         raw, filename = self._read_case("capital_company_register.txt")
-        segments = main.extract_text_from_text_file(raw, filename, "text/plain")
+        segments = extract_text_from_text_file(raw, filename, "text/plain")
 
-        share_capital, evidence = main.extract_share_capital(segments)
-        contributions = main.extract_shareholder_contributions(segments)
-        percentages = main.compute_share_percentages(share_capital, contributions)
+        share_capital, evidence = extract_share_capital(segments)
+        contributions = extract_shareholder_contributions(segments)
+        percentages = compute_share_percentages(share_capital, contributions)
 
         self.assertEqual(share_capital, 30000.0)
         self.assertIn("STAMMKAPITAL", (evidence or "").upper())
@@ -112,7 +121,7 @@ class SyntheticInputRegressionTests(unittest.TestCase):
 
     def test_synthetic_capital_company_post_processing_derives_ownership(self):
         raw, filename = self._read_case("capital_company_register.txt")
-        segments = main.extract_text_from_text_file(raw, filename, "text/plain")
+        segments = extract_text_from_text_file(raw, filename, "text/plain")
 
         final_output = FinalUBOResult(
             entities=[
@@ -169,7 +178,7 @@ class SyntheticInputRegressionTests(unittest.TestCase):
             ubo_analysis=UBOAnalysis(),
         )
 
-        processed = main.post_process_final_output(final_output, segments, [])
+        processed = post_process_final_output(final_output, segments, [])
         ownership_by_name = {
             relationship.from_entity_name: relationship.ownership_percent
             for relationship in processed.relationships
@@ -183,8 +192,8 @@ class SyntheticInputRegressionTests(unittest.TestCase):
 
     def test_synthetic_partnership_register_recovers_partner_roles_without_ownership(self):
         raw, filename = self._read_case("partnership_register.txt")
-        segments = main.extract_text_from_text_file(raw, filename, "text/plain")
-        plan = main.FileIngestionPlan(
+        segments = extract_text_from_text_file(raw, filename, "text/plain")
+        plan = FileIngestionPlan(
             pipeline="text",
             segments=segments,
             visual_pages=[],
@@ -193,7 +202,7 @@ class SyntheticInputRegressionTests(unittest.TestCase):
             decision_trace=["partnership register markers detected"],
         )
 
-        result, sufficient, notes = main.build_deterministic_document_facts(plan)
+        result, sufficient, notes = build_deterministic_document_facts(plan)
         relationship_pairs = {
             (relationship.from_entity_name, relationship.relationship_type, relationship.to_entity_name)
             for relationship in result.relationships
@@ -207,8 +216,8 @@ class SyntheticInputRegressionTests(unittest.TestCase):
 
     def test_synthetic_identity_document_is_classified_and_parsed_deterministically(self):
         raw, filename = self._read_case("identity_document.txt")
-        segments = main.extract_text_from_text_file(raw, filename, "text/plain")
-        document_class, reasons = main.classify_document_structure(
+        segments = extract_text_from_text_file(raw, filename, "text/plain")
+        document_class, reasons = classify_document_structure(
             filename=filename,
             pipeline="text",
             segments=segments,
@@ -218,7 +227,7 @@ class SyntheticInputRegressionTests(unittest.TestCase):
         self.assertEqual(document_class, "identity_document")
         self.assertTrue(reasons)
 
-        plan = main.FileIngestionPlan(
+        plan = FileIngestionPlan(
             pipeline="text",
             segments=segments,
             visual_pages=[],
@@ -226,7 +235,7 @@ class SyntheticInputRegressionTests(unittest.TestCase):
             document_class=document_class,
             decision_trace=reasons,
         )
-        result, sufficient, notes = main.build_deterministic_document_facts(plan)
+        result, sufficient, notes = build_deterministic_document_facts(plan)
 
         self.assertTrue(sufficient)
         self.assertEqual(notes, [])

@@ -6,7 +6,7 @@ import json
 import logging
 from typing import Any
 
-from fastapi import HTTPException, Request
+from fastapi import Request
 from fastapi.responses import JSONResponse
 
 from config.runtime import (
@@ -160,13 +160,3 @@ def error_code_for_status(status_code: int) -> str:
         503: "upstream_unavailable",
         504: "upstream_timeout",
     }.get(status_code, "http_error")
-
-
-async def http_exception_handler(request: Request, exc: HTTPException) -> JSONResponse:
-    request_id = get_request_id_from_state(request)
-    return build_error_response(
-        status_code=exc.status_code,
-        code=error_code_for_status(exc.status_code),
-        message=str(exc.detail),
-        request_id=request_id,
-    )
