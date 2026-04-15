@@ -1,10 +1,9 @@
-"""Run the local sample corpus through the extraction endpoint.
+"""Run the local synthetic sample corpus through the extraction endpoint.
 
-This script is intentionally local-first. It exercises the real ``/extract``
-endpoint via FastAPI's in-process ``TestClient`` so operators can validate the
-current backend behavior without starting a separate server. The optional JSON
-report is opt-in because it may contain personal or sensitive business data
-from the extracted corpus.
+This script is intentionally local-first and privacy-safe. It exercises the
+real ``/extract`` endpoint via FastAPI's in-process ``TestClient`` using only
+synthetic fixtures that are safe to keep in git. Operators who want to test
+private customer documents should do so from a local, git-ignored directory.
 """
 
 from __future__ import annotations
@@ -21,7 +20,7 @@ from fastapi.testclient import TestClient
 
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
-DEFAULT_INPUT_DIR = ROOT_DIR / "input files"
+DEFAULT_INPUT_DIR = ROOT_DIR / "tests" / "fixtures" / "synthetic_inputs"
 
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
@@ -96,7 +95,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--output",
         type=Path,
         default=None,
-        help="Optional path to store the full JSON report. Use only when needed because the report may contain sensitive data.",
+        help="Optional path to store the full JSON report. Do not commit generated reports.",
     )
     parser.add_argument(
         "--filter",

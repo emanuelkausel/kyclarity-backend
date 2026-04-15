@@ -9,5 +9,36 @@ __pycache__/
 .venv/
 venv/
 
-# Local document corpus and generated fixtures
+# Local secrets
+.env
+.env.*
+!.env.example
+
+# Local document corpora, private test data, and generated extraction artifacts
 input files/
+output files/
+private_test_data/
+private-fixtures/
+local_exports/
+artifacts/
+debug/
+tmp/
+
+# Raw document/image formats are never committed to this repository.
+*.pdf
+*.png
+*.jpg
+*.jpeg
+*.webp
+*.bmp
+*.tif
+*.tiff
+*.gif
+*.docx
+*.pptx
+
+# Extraction/debug dumps must stay local.
+*extracted*.json
+*extraction*.json
+*debug*.json
+*ocr*.txt

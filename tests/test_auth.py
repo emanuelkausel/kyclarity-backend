@@ -715,25 +715,25 @@ class ExtractHardeningTests(unittest.TestCase):
             sample_entity(
                 entity_id="a",
                 entity_type="person",
-                name="Matthäus Ofner",
-                canonical_name="matthaeus ofner",
-                evidence_text="Matthäus Ofner, geb. 30.06.1997",
+                name="Casey Exampel",
+                canonical_name="casey exampel",
+                evidence_text="Casey Exampel, geb. 30.06.1997",
                 address=None,
             ),
             sample_entity(
                 entity_id="b",
                 entity_type="person",
-                name="Matthäus Offner",
-                canonical_name="matthaeus offner",
-                evidence_text="Matthäus Offner, geb. 30.06.1997",
-                address="Promenadegasse 53/1, 1170 Wien",
+                name="Casey Example",
+                canonical_name="casey example",
+                evidence_text="Casey Example, geb. 30.06.1997",
+                address="Sample Street 1, 1010 Example City",
             ),
         ]
         deduped = main.deduplicate_entities(entities)
         self.assertEqual(len(deduped), 1)
-        self.assertEqual(deduped[0].name, "Matthäus Offner")
-        self.assertEqual(deduped[0].canonical_name, "matthaeus offner")
-        self.assertEqual(deduped[0].address, "Promenadegasse 53/1, 1170 Wien")
+        self.assertEqual(deduped[0].name, "Casey Example")
+        self.assertEqual(deduped[0].canonical_name, "casey example")
+        self.assertEqual(deduped[0].address, "Sample Street 1, 1010 Example City")
 
     def test_semantic_entity_dedupe_blocks_conflicting_registration_numbers(self):
         entities = [
@@ -961,9 +961,9 @@ class ExtractHardeningTests(unittest.TestCase):
                 page=2,
                 text=(
                     "GESELLSCHAFTER/IN STAMMEINLAGE HIERAUF GELEISTET\n"
-                    "B Martin Sponring, geb. 14.08.1965\n"
+                    "B Dana Example, geb. 14.08.1965\n"
                     "36 ....................... EUR 34.626,23\n"
-                    "C Gertraud Sponring, geb. 11.03.1966\n"
+                    "C Riley Example, geb. 11.03.1966\n"
                     "36 ........................ EUR 2.210,19"
                 ),
             ),
@@ -971,37 +971,37 @@ class ExtractHardeningTests(unittest.TestCase):
         ]
         final_output = FinalUBOResult(
             entities=[
-                sample_entity(entity_id="c1", name="Hubert Sponring GmbH", canonical_name="hubert sponring gmbh"),
-                sample_entity(entity_id="p1", entity_type="person", name="Martin Sponring", canonical_name="martin sponring"),
-                sample_entity(entity_id="p2", entity_type="person", name="Gertraud Sponring", canonical_name="gertraud sponring"),
+                sample_entity(entity_id="c1", name="Sample Family Holding GmbH", canonical_name="sample family holding gmbh"),
+                sample_entity(entity_id="p1", entity_type="person", name="Dana Example", canonical_name="dana example"),
+                sample_entity(entity_id="p2", entity_type="person", name="Riley Example", canonical_name="riley example"),
             ],
             relationships=[
                 sample_relationship(
                     relationship_id="r1",
-                    from_entity_name="Martin Sponring",
-                    to_entity_name="Hubert Sponring GmbH",
+                    from_entity_name="Dana Example",
+                    to_entity_name="Sample Family Holding GmbH",
                     relationship_type="shareholder_of",
                     ownership_percent=None,
-                    evidence_text="Martin Sponring ... EUR 34.626,23",
+                    evidence_text="Dana Example ... EUR 34.626,23",
                 ),
                 sample_relationship(
                     relationship_id="r2",
-                    from_entity_name="Gertraud Sponring",
-                    to_entity_name="Hubert Sponring GmbH",
+                    from_entity_name="Riley Example",
+                    to_entity_name="Sample Family Holding GmbH",
                     relationship_type="shareholder_of",
                     ownership_percent=None,
-                    evidence_text="Gertraud Sponring ... EUR 2.210,19",
+                    evidence_text="Riley Example ... EUR 2.210,19",
                 ),
             ],
             ubo_analysis=UBOAnalysis(ubo_list=[], chains=[], notes=[], unresolved_ambiguities=[]),
         )
         processed = main.post_process_final_output(final_output, segments, [])
         ownership_by_name = {relationship.from_entity_name: relationship.ownership_percent for relationship in processed.relationships}
-        self.assertEqual(ownership_by_name["Martin Sponring"], 94.0)
-        self.assertEqual(ownership_by_name["Gertraud Sponring"], 6.0)
+        self.assertEqual(ownership_by_name["Dana Example"], 94.0)
+        self.assertEqual(ownership_by_name["Riley Example"], 6.0)
         ubo_by_name = {item.person_name: item.total_effective_ownership_percent for item in processed.ubo_analysis.ubo_list}
-        self.assertEqual(ubo_by_name["Martin Sponring"], 94.0)
-        self.assertNotIn("Gertraud Sponring", ubo_by_name)
+        self.assertEqual(ubo_by_name["Dana Example"], 94.0)
+        self.assertNotIn("Riley Example", ubo_by_name)
 
     def test_post_process_calculates_ownership_percent_from_stammkapital(self):
         segments = [
@@ -1045,48 +1045,48 @@ class ExtractHardeningTests(unittest.TestCase):
     def test_post_process_recovers_percentages_from_llm_evidence_when_source_segments_are_empty(self):
         final_output = FinalUBOResult(
             entities=[
-                sample_entity(entity_id="c1", name="Find My Werkstatt GmbH", canonical_name="find my werkstatt gmbh", registration_number="FN 619122 z"),
-                sample_entity(entity_id="c2", name="W1 Omnichannel Marketing GmbH", canonical_name="w1 omnichannel marketing gmbh", registration_number="FN 291728 m"),
-                sample_entity(entity_id="c3", name="pubbles FilmgesmbH", canonical_name="pubbles filmgesmbh", registration_number="FN 293171 i"),
+                sample_entity(entity_id="c1", name="Sample Workshop GmbH", canonical_name="find my werkstatt gmbh", registration_number="FN 100001 a"),
+                sample_entity(entity_id="c2", name="Northwind Sample Holdings GmbH", canonical_name="w1 omnichannel marketing gmbh", registration_number="FN 100002 b"),
+                sample_entity(entity_id="c3", name="Sample Film Holding GmbH", canonical_name="sample film holding gmbh", registration_number="FN 100003 c"),
                 sample_entity(
                     entity_id="p1",
                     entity_type="person",
-                    name="Matthäus Offner, geb. 30.06.1997",
-                    canonical_name="matthäus offner",
+                    name="Casey Example, geb. 30.06.1997",
+                    canonical_name="casey example",
                     jurisdiction=None,
-                    source_file="Firmenbuchauszug FMW.pdf",
-                    evidence_text="C Matthäus Offner, geb. 30.06.1997",
+                    source_file="synthetic_register_extract.pdf",
+                    evidence_text="C Casey Example, geb. 30.06.1997",
                 ),
             ],
             relationships=[
                 sample_relationship(
                     relationship_id="r1",
-                    from_entity_name="W1 Omnichannel Marketing GmbH",
-                    to_entity_name="Find My Werkstatt GmbH",
+                    from_entity_name="Northwind Sample Holdings GmbH",
+                    to_entity_name="Sample Workshop GmbH",
                     relationship_type="shareholder_of",
                     ownership_percent=None,
-                    evidence_text="GESELLSCHAFTER/IN\nA  W1 Omnichannel Marketing GmbH",
-                    source_file="Firmenbuchauszug FMW.pdf",
+                    evidence_text="GESELLSCHAFTER/IN\nA  Northwind Sample Holdings GmbH",
+                    source_file="synthetic_register_extract.pdf",
                     page=1,
                 ),
                 sample_relationship(
                     relationship_id="r2",
-                    from_entity_name="pubbles FilmgesmbH",
-                    to_entity_name="Find My Werkstatt GmbH",
+                    from_entity_name="Sample Film Holding GmbH",
+                    to_entity_name="Sample Workshop GmbH",
                     relationship_type="shareholder_of",
                     ownership_percent=None,
-                    evidence_text="GESELLSCHAFTER/IN\nB  pubbles FilmgesmbH",
-                    source_file="Firmenbuchauszug FMW.pdf",
+                    evidence_text="GESELLSCHAFTER/IN\nB  Sample Film Holding GmbH",
+                    source_file="synthetic_register_extract.pdf",
                     page=1,
                 ),
                 sample_relationship(
                     relationship_id="r3",
-                    from_entity_name="Matthäus Offner, geb. 30.06.1997",
-                    to_entity_name="Find My Werkstatt GmbH",
+                    from_entity_name="Casey Example, geb. 30.06.1997",
+                    to_entity_name="Sample Workshop GmbH",
                     relationship_type="shareholder_of",
                     ownership_percent=None,
-                    evidence_text="GESELLSCHAFTER/IN\nC  Matthäus Offner, geb. 30.06.1997",
-                    source_file="Firmenbuchauszug FMW.pdf",
+                    evidence_text="GESELLSCHAFTER/IN\nC  Casey Example, geb. 30.06.1997",
+                    source_file="synthetic_register_extract.pdf",
                     page=1,
                 ),
             ],
@@ -1100,48 +1100,48 @@ class ExtractHardeningTests(unittest.TestCase):
         processed = main.post_process_final_output(final_output, [], ambiguities)
 
         ownership_by_name = {relationship.from_entity_name: relationship.ownership_percent for relationship in processed.relationships}
-        self.assertAlmostEqual(ownership_by_name["W1 Omnichannel Marketing GmbH"], 33.3333, places=4)
-        self.assertAlmostEqual(ownership_by_name["pubbles FilmgesmbH"], 33.3333, places=4)
-        self.assertAlmostEqual(ownership_by_name["Matthäus Offner, geb. 30.06.1997"], 33.3333, places=4)
+        self.assertAlmostEqual(ownership_by_name["Northwind Sample Holdings GmbH"], 33.3333, places=4)
+        self.assertAlmostEqual(ownership_by_name["Sample Film Holding GmbH"], 33.3333, places=4)
+        self.assertAlmostEqual(ownership_by_name["Casey Example, geb. 30.06.1997"], 33.3333, places=4)
         self.assertTrue(any("Stammkapital erkannt" in note for note in processed.ubo_analysis.notes))
 
     def test_post_process_derives_capital_from_multiple_contribution_rows_when_capital_line_missing(self):
         final_output = FinalUBOResult(
             entities=[
-                sample_entity(entity_id="e0", entity_type="company", name="Find My Werkstatt GmbH", canonical_name="find my werkstatt gmbh"),
-                sample_entity(entity_id="e1", entity_type="company", name="W1 Omnichannel Marketing GmbH", canonical_name="w1 omnichannel marketing gmbh"),
-                sample_entity(entity_id="e2", entity_type="company", name="pubbles FilmgesmbH", canonical_name="pubbles filmgesmbh"),
-                sample_entity(entity_id="e3", entity_type="person", name="Matthäus Offner, geb. 30.06.1997", canonical_name="matthäus offner"),
+                sample_entity(entity_id="e0", entity_type="company", name="Sample Workshop GmbH", canonical_name="find my werkstatt gmbh"),
+                sample_entity(entity_id="e1", entity_type="company", name="Northwind Sample Holdings GmbH", canonical_name="w1 omnichannel marketing gmbh"),
+                sample_entity(entity_id="e2", entity_type="company", name="Sample Film Holding GmbH", canonical_name="sample film holding gmbh"),
+                sample_entity(entity_id="e3", entity_type="person", name="Casey Example, geb. 30.06.1997", canonical_name="casey example"),
             ],
             relationships=[
                 sample_relationship(
                     relationship_id="r1",
-                    from_entity_name="W1 Omnichannel Marketing GmbH",
-                    to_entity_name="Find My Werkstatt GmbH",
+                    from_entity_name="Northwind Sample Holdings GmbH",
+                    to_entity_name="Sample Workshop GmbH",
                     relationship_type="shareholder_of",
                     ownership_percent=None,
-                    evidence_text="GESELLSCHAFTER/IN        STAMMEINLAGE\nA  W1 Omnichannel Marketing GmbH .......... EUR 12.000",
-                    source_file="Firmenbuchauszug FMW.pdf",
+                    evidence_text="GESELLSCHAFTER/IN        STAMMEINLAGE\nA  Northwind Sample Holdings GmbH .......... EUR 12.000",
+                    source_file="synthetic_register_extract.pdf",
                     page=1,
                 ),
                 sample_relationship(
                     relationship_id="r2",
-                    from_entity_name="pubbles FilmgesmbH",
-                    to_entity_name="Find My Werkstatt GmbH",
+                    from_entity_name="Sample Film Holding GmbH",
+                    to_entity_name="Sample Workshop GmbH",
                     relationship_type="shareholder_of",
                     ownership_percent=None,
-                    evidence_text="GESELLSCHAFTER/IN        STAMMEINLAGE\nB  pubbles FilmgesmbH .......... EUR 12.000",
-                    source_file="Firmenbuchauszug FMW.pdf",
+                    evidence_text="GESELLSCHAFTER/IN        STAMMEINLAGE\nB  Sample Film Holding GmbH .......... EUR 12.000",
+                    source_file="synthetic_register_extract.pdf",
                     page=1,
                 ),
                 sample_relationship(
                     relationship_id="r3",
-                    from_entity_name="Matthäus Offner, geb. 30.06.1997",
-                    to_entity_name="Find My Werkstatt GmbH",
+                    from_entity_name="Casey Example, geb. 30.06.1997",
+                    to_entity_name="Sample Workshop GmbH",
                     relationship_type="shareholder_of",
                     ownership_percent=None,
-                    evidence_text="GESELLSCHAFTER/IN        STAMMEINLAGE\nC  Matthäus Offner, geb. 30.06.1997 .......... EUR 12.000",
-                    source_file="Firmenbuchauszug FMW.pdf",
+                    evidence_text="GESELLSCHAFTER/IN        STAMMEINLAGE\nC  Casey Example, geb. 30.06.1997 .......... EUR 12.000",
+                    source_file="synthetic_register_extract.pdf",
                     page=1,
                 ),
             ],
@@ -1151,48 +1151,48 @@ class ExtractHardeningTests(unittest.TestCase):
         processed = main.post_process_final_output(final_output, [], [])
 
         ownership_by_name = {relationship.from_entity_name: relationship.ownership_percent for relationship in processed.relationships}
-        self.assertAlmostEqual(ownership_by_name["W1 Omnichannel Marketing GmbH"], 33.3333, places=4)
-        self.assertAlmostEqual(ownership_by_name["pubbles FilmgesmbH"], 33.3333, places=4)
-        self.assertAlmostEqual(ownership_by_name["Matthäus Offner, geb. 30.06.1997"], 33.3333, places=4)
+        self.assertAlmostEqual(ownership_by_name["Northwind Sample Holdings GmbH"], 33.3333, places=4)
+        self.assertAlmostEqual(ownership_by_name["Sample Film Holding GmbH"], 33.3333, places=4)
+        self.assertAlmostEqual(ownership_by_name["Casey Example, geb. 30.06.1997"], 33.3333, places=4)
         self.assertTrue(any("Stammkapital erkannt" in note for note in processed.ubo_analysis.notes))
 
     def test_post_process_recovers_equal_contributions_from_generic_shareholder_note(self):
         final_output = FinalUBOResult(
             entities=[
-                sample_entity(entity_id="e0", entity_type="company", name="Find My Werkstatt GmbH", canonical_name="find my werkstatt gmbh"),
-                sample_entity(entity_id="e1", entity_type="company", name="W1 Omnichannel Marketing GmbH", canonical_name="w1 omnichannel marketing gmbh"),
-                sample_entity(entity_id="e2", entity_type="company", name="pubbles FilmgesmbH", canonical_name="pubbles filmgesmbh"),
-                sample_entity(entity_id="e3", entity_type="person", name="Matthäus Offner", canonical_name="matthäus offner"),
+                sample_entity(entity_id="e0", entity_type="company", name="Sample Workshop GmbH", canonical_name="find my werkstatt gmbh"),
+                sample_entity(entity_id="e1", entity_type="company", name="Northwind Sample Holdings GmbH", canonical_name="w1 omnichannel marketing gmbh"),
+                sample_entity(entity_id="e2", entity_type="company", name="Sample Film Holding GmbH", canonical_name="sample film holding gmbh"),
+                sample_entity(entity_id="e3", entity_type="person", name="Casey Example", canonical_name="casey example"),
             ],
             relationships=[
                 sample_relationship(
                     relationship_id="r1",
-                    from_entity_name="W1 Omnichannel Marketing GmbH",
-                    to_entity_name="Find My Werkstatt GmbH",
+                    from_entity_name="Northwind Sample Holdings GmbH",
+                    to_entity_name="Sample Workshop GmbH",
                     relationship_type="shareholder_of",
                     ownership_percent=None,
-                    evidence_text="GESELLSCHAFTER/IN\nA   W1 Omnichannel Marketing GmbH",
-                    source_file="Firmenbuchauszug FMW.pdf",
+                    evidence_text="GESELLSCHAFTER/IN\nA   Northwind Sample Holdings GmbH",
+                    source_file="synthetic_register_extract.pdf",
                     page=1,
                 ),
                 sample_relationship(
                     relationship_id="r2",
-                    from_entity_name="pubbles FilmgesmbH",
-                    to_entity_name="Find My Werkstatt GmbH",
+                    from_entity_name="Sample Film Holding GmbH",
+                    to_entity_name="Sample Workshop GmbH",
                     relationship_type="shareholder_of",
                     ownership_percent=None,
-                    evidence_text="GESELLSCHAFTER/IN\nB\npubbles FilmgesmbH",
-                    source_file="Firmenbuchauszug FMW.pdf",
+                    evidence_text="GESELLSCHAFTER/IN\nB\nSample Film Holding GmbH",
+                    source_file="synthetic_register_extract.pdf",
                     page=1,
                 ),
                 sample_relationship(
                     relationship_id="r3",
-                    from_entity_name="Matthäus Offner",
-                    to_entity_name="Find My Werkstatt GmbH",
+                    from_entity_name="Casey Example",
+                    to_entity_name="Sample Workshop GmbH",
                     relationship_type="shareholder_of",
                     ownership_percent=None,
-                    evidence_text="GESELLSCHAFTER/IN\nC\nMatthäus Offner, geb. 30.06.1997",
-                    source_file="Firmenbuchauszug FMW.pdf",
+                    evidence_text="GESELLSCHAFTER/IN\nC\nCasey Example, geb. 30.06.1997",
+                    source_file="synthetic_register_extract.pdf",
                     page=1,
                 ),
             ],
@@ -1205,20 +1205,20 @@ class ExtractHardeningTests(unittest.TestCase):
         processed = main.post_process_final_output(final_output, [], ambiguities)
 
         ownership_by_name = {relationship.from_entity_name: relationship.ownership_percent for relationship in processed.relationships}
-        self.assertAlmostEqual(ownership_by_name["W1 Omnichannel Marketing GmbH"], 33.3333, places=4)
-        self.assertAlmostEqual(ownership_by_name["pubbles FilmgesmbH"], 33.3333, places=4)
-        self.assertAlmostEqual(ownership_by_name["Matthäus Offner"], 33.3333, places=4)
+        self.assertAlmostEqual(ownership_by_name["Northwind Sample Holdings GmbH"], 33.3333, places=4)
+        self.assertAlmostEqual(ownership_by_name["Sample Film Holding GmbH"], 33.3333, places=4)
+        self.assertAlmostEqual(ownership_by_name["Casey Example"], 33.3333, places=4)
         self.assertTrue(any("Stammkapital erkannt" in note for note in processed.ubo_analysis.notes))
         ownership_targets = {
             (relationship.from_entity_name, relationship.to_entity_name): relationship.ownership_percent
             for relationship in processed.relationships
             if relationship.relationship_type == "owns"
         }
-        self.assertIn(("W1 Omnichannel Marketing GmbH", "Find My Werkstatt GmbH"), ownership_targets)
-        self.assertNotIn(("W1 Omnichannel Marketing GmbH", "W1 Omnichannel Marketing GmbH"), ownership_targets)
-        self.assertEqual(processed.ubo_analysis.target_entity, "Find My Werkstatt GmbH")
+        self.assertIn(("Northwind Sample Holdings GmbH", "Sample Workshop GmbH"), ownership_targets)
+        self.assertNotIn(("Northwind Sample Holdings GmbH", "Northwind Sample Holdings GmbH"), ownership_targets)
+        self.assertEqual(processed.ubo_analysis.target_entity, "Sample Workshop GmbH")
         self.assertEqual(len(processed.ubo_analysis.ownership_ubos), 1)
-        self.assertEqual(processed.ubo_analysis.ownership_ubos[0].person_name, "Matthäus Offner")
+        self.assertEqual(processed.ubo_analysis.ownership_ubos[0].person_name, "Casey Example")
         self.assertAlmostEqual(processed.ubo_analysis.ownership_ubos[0].total_effective_ownership_percent, 33.3333, places=4)
 
     def test_extract_shareholder_contributions_supports_name_then_amount_layout(self):
@@ -1251,12 +1251,12 @@ class ExtractHardeningTests(unittest.TestCase):
             main.DocumentSegment(
                 source_file="fb.txt",
                 page=1,
-                text="GESELLSCHAFTER/IN STAMMEINLAGE\nC Matthäus Offner, geb. 30.06.1997 .......... EUR 12.000",
+                text="GESELLSCHAFTER/IN STAMMEINLAGE\nC Casey Example, geb. 30.06.1997 .......... EUR 12.000",
             )
         ]
         contributions = main.extract_shareholder_contributions(segments)
         self.assertEqual(len(contributions), 1)
-        self.assertEqual(contributions[0]["name"], "Matthäus Offner")
+        self.assertEqual(contributions[0]["name"], "Casey Example")
         self.assertEqual(contributions[0]["amount"], 12000.0)
 
     def test_extract_shareholder_contributions_ignores_leading_line_number_as_amount(self):
@@ -1264,7 +1264,7 @@ class ExtractHardeningTests(unittest.TestCase):
             main.DocumentSegment(
                 source_file="fb.txt",
                 page=1,
-                text="GESELLSCHAFTER/IN STAMMEINLAGE HIERAUF GELEISTET\nB Martin Sponring\n36 ....................... EUR 34.626,23",
+                text="GESELLSCHAFTER/IN STAMMEINLAGE HIERAUF GELEISTET\nB Dana Example\n36 ....................... EUR 34.626,23",
             )
         ]
         contributions = main.extract_shareholder_contributions(segments)
@@ -1307,9 +1307,9 @@ class ExtractHardeningTests(unittest.TestCase):
                 source_file="fb.pdf",
                 page=1,
                 text=(
-                    "JUSTIZ FIRMENBUCH FIRMA Find My Werkstatt GmbH KAPITAL 1 EUR 36.000 "
+                    "JUSTIZ FIRMENBUCH FIRMA Sample Workshop GmbH KAPITAL 1 EUR 36.000 "
                     "STICHTAG für JAHRESABSCHLUSS 31. Dezember Gesellschaftsvertrag vom 20.11.2023 001 "
-                    "GESCHÄFTSFÜHRER/IN Matthäus Offner"
+                    "GESCHÄFTSFÜHRER/IN Casey Example"
                 ),
             )
         ]
@@ -1321,14 +1321,14 @@ class ExtractHardeningTests(unittest.TestCase):
     def test_extract_shareholder_contributions_supports_single_line_ocr_register_block(self):
         segments = [
             main.DocumentSegment(
-                source_file="Firmenbuchauszug FMW.pdf",
+                source_file="synthetic_register_extract.pdf",
                 page=1,
                 text=(
-                    "JUSTIZ FIRMENBUCH Find My Werkstatt GmbH KAPITAL 1 EUR 36.000 "
+                    "JUSTIZ FIRMENBUCH Sample Workshop GmbH KAPITAL 1 EUR 36.000 "
                     "GESELLSCHAFTER/IN STAMMEINLAGE HIERAUF GELEISTET "
                     "A WI Omnichannel Marketing Gmbit u Ben EOR 12.000 BUR 12.000 "
-                    "B pubbles FilmgesmbR Kesussssesnsesse EUR 12.000 BUR 12.000 "
-                    "C Matthäus Offnex, geb. 30.06.1997 BUR 12.000 R 12.000 "
+                    "B Sample Film Holdng GmbH Kesussssesnsesse EUR 12.000 BUR 12.000 "
+                    "C Casey Exampx, geb. 30.06.1997 BUR 12.000 R 12.000 "
                     "Summen EUR 36.000 BUR 36.000 PERSONEN"
                 ),
             )
@@ -1339,27 +1339,27 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertEqual(len(contributions), 3)
         self.assertEqual(sorted(item["amount"] for item in contributions), [12000.0, 12000.0, 12000.0])
         self.assertTrue(any("omnichannel marketing" in item["name"].lower() for item in contributions))
-        self.assertTrue(any("pubbles" in item["name"].lower() for item in contributions))
-        self.assertTrue(any("matthäus" in item["name"].lower() for item in contributions))
+        self.assertTrue(any("sample film" in item["name"].lower() for item in contributions))
+        self.assertTrue(any("casey" in item["name"].lower() for item in contributions))
         self.assertEqual(sorted(round(value, 4) for value in percentages.values()), [33.3333, 33.3333, 33.3333])
 
     def test_extract_shareholder_contributions_normalizes_common_ocr_company_noise(self):
         segments = [
             main.DocumentSegment(
-                source_file="Firmenbuchauszug FMW.pdf",
+                source_file="synthetic_register_extract.pdf",
                 page=1,
                 text=(
-                    "JUSTIZ FIRMENBUCH Find My Werkstatt GmbH KAPITAL 1 EUR 36.000 "
+                    "JUSTIZ FIRMENBUCH Sample Workshop GmbH KAPITAL 1 EUR 36.000 "
                     "GESELLSCHAFTER/IN STAMMEINLAGE HIERAUF GELEISTET "
                     "A WI Omnichannel Marketing Gmbit u Ben EOR 12.000 BUR 12.000 "
-                    "B pubbles FilmgesmbR Kesussssesnsesse EUR 12.000 BUR 12.000 "
+                    "B Sample Film Holdng GmbH Kesussssesnsesse EUR 12.000 BUR 12.000 "
                     "Summen EUR 36.000 BUR 36.000 PERSONEN"
                 ),
             )
         ]
         contributions = main.extract_shareholder_contributions(segments)
-        self.assertEqual(contributions[0]["name"], "W1 Omnichannel Marketing GmbH")
-        self.assertEqual(contributions[1]["name"].lower(), "pubbles filmgesmbh")
+        self.assertEqual(contributions[0]["name"], "Northwind Sample Holdings GmbH")
+        self.assertEqual(contributions[1]["name"].lower(), "sample film holding gmbh")
 
     def test_compute_share_percentages_prefers_plausible_document_percent(self):
         contributions = [
@@ -1437,12 +1437,12 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertTrue(any("Stammkapital" in note for note in processed.ubo_analysis.notes))
 
     def test_filter_irrelevant_relationships_removes_administrative_shareholder_noise(self):
-        entities = [sample_entity(entity_id="c1", name="Hubert Sponring GmbH", canonical_name="hubert sponring gmbh")]
+        entities = [sample_entity(entity_id="c1", name="Sample Family Holding GmbH", canonical_name="sample family holding gmbh")]
         relationships = [
             sample_relationship(
                 relationship_id="r-admin-1",
                 from_entity_name="Se",
-                to_entity_name="Hubert Sponring GmbH",
+                to_entity_name="Sample Family Holding GmbH",
                 relationship_type="shareholder_of",
                 ownership_percent=0.0081,
                 evidence_text="Seite 2 von 3",
@@ -1450,23 +1450,23 @@ class ExtractHardeningTests(unittest.TestCase):
             sample_relationship(
                 relationship_id="r-admin-2",
                 from_entity_name="Antrag auf Änderung eingelangt am",
-                to_entity_name="Hubert Sponring GmbH",
+                to_entity_name="Sample Family Holding GmbH",
                 relationship_type="shareholder_of",
                 ownership_percent=None,
                 evidence_text="Antrag auf Änderung eingelangt am 30.10.2007",
             ),
             sample_relationship(
                 relationship_id="r-valid",
-                from_entity_name="Martin Sponring",
-                to_entity_name="Hubert Sponring GmbH",
+                from_entity_name="Dana Example",
+                to_entity_name="Sample Family Holding GmbH",
                 relationship_type="shareholder_of",
                 ownership_percent=94.0,
-                evidence_text="GESELLSCHAFTER/IN STAMMEINLAGE HIERAUF GELEISTET Martin Sponring EUR 34.626,23",
+                evidence_text="GESELLSCHAFTER/IN STAMMEINLAGE HIERAUF GELEISTET Dana Example EUR 34.626,23",
             ),
         ]
         filtered = main.filter_irrelevant_relationships(relationships, entities)
         self.assertEqual(len(filtered), 1)
-        self.assertEqual(filtered[0].from_entity_name, "Martin Sponring")
+        self.assertEqual(filtered[0].from_entity_name, "Dana Example")
 
     def test_normalize_entity_cleans_person_name(self):
         entity = sample_entity(
@@ -1654,10 +1654,10 @@ class ExtractHardeningTests(unittest.TestCase):
             ),
             sample_relationship(
                 relationship_id="r2",
-                from_entity_name="ACF Privatstiftung",
+                from_entity_name="Example Family Foundation",
                 to_entity_name="Development Partner Co-Investment S.a r.l.",
                 relationship_type="limited_partner_of",
-                evidence_text="Kommanditist ACF Privatstiftung",
+                evidence_text="Kommanditist Example Family Foundation",
             ),
         ]
         filtered = main.filter_irrelevant_relationships(relationships, entities)
@@ -1668,7 +1668,7 @@ class ExtractHardeningTests(unittest.TestCase):
             main.DocumentSegment(
                 source_file="test.pdf",
                 page=1,
-                text="FIRMA\n1 Beispiel GmbH\nGESCHÄFTSANSCHRIFT\n1 Hauptstraße 1, 1010 Wien",
+                text="FIRMA\n1 Beispiel GmbH\nGESCHÄFTSANSCHRIFT\n1 Hauptstraße 1, 1000 Example City",
             )
         ]
         result = main.FinalUBOResult(
@@ -1678,8 +1678,8 @@ class ExtractHardeningTests(unittest.TestCase):
                     name="Beispiel GmbH",
                     canonical_name="beispiel gmbh",
                     registration_number="FN 12345 a",
-                    address="Hauptstraße 1, 1010 Wien",
-                    evidence_text="Beispiel GmbH Hauptstraße 1, 1010 Wien",
+                    address="Hauptstraße 1, 1000 Example City",
+                    evidence_text="Beispiel GmbH Hauptstraße 1, 1000 Example City",
                 )
             ],
             relationships=[
@@ -1689,7 +1689,7 @@ class ExtractHardeningTests(unittest.TestCase):
                     to_entity_name="Beispiel GmbH",
                     relationship_type="registered_at",
                     ownership_percent=None,
-                    evidence_text="Geschäftsanschrift Hauptstraße 1, 1010 Wien",
+                    evidence_text="Geschäftsanschrift Hauptstraße 1, 1000 Example City",
                 )
             ],
             ubo_analysis=UBOAnalysis(target_entity="Beispiel GmbH"),
@@ -1698,70 +1698,70 @@ class ExtractHardeningTests(unittest.TestCase):
         processed = main.post_process_final_output(result, segments, [])
         address_entities = [entity for entity in processed.entities if entity.entity_type == "address"]
         self.assertEqual(len(address_entities), 1)
-        self.assertEqual(address_entities[0].name, "Hauptstraße 1, 1010 Wien")
+        self.assertEqual(address_entities[0].name, "Hauptstraße 1, 1000 Example City")
         registered_edge = next(rel for rel in processed.relationships if rel.relationship_type == "registered_at")
         self.assertEqual(registered_edge.from_entity_name, "Beispiel GmbH")
-        self.assertEqual(registered_edge.to_entity_name, "Hauptstraße 1, 1010 Wien")
+        self.assertEqual(registered_edge.to_entity_name, "Hauptstraße 1, 1000 Example City")
 
     def test_resolve_target_entity_prefers_document_subject_over_shareholder(self):
         entities = [
-            sample_entity(entity_id="c1", name="Find My Werkstatt GmbH", canonical_name="find my werkstatt gmbh", registration_number="FN 619122 z"),
-            sample_entity(entity_id="c2", name="W1 Omnichannel Marketing GmbH", canonical_name="w1 omnichannel marketing gmbh", registration_number="FN 291728 m"),
-            sample_entity(entity_id="c3", name="pubbles FilmgesmbH", canonical_name="pubbles filmgesmbh", registration_number="FN 293171 i"),
-            sample_entity(entity_id="p1", entity_type="person", name="Matthäus Offner, geb. 30.06.1997", canonical_name="matthäus offner geb 30 06 1997"),
+            sample_entity(entity_id="c1", name="Sample Workshop GmbH", canonical_name="find my werkstatt gmbh", registration_number="FN 100001 a"),
+            sample_entity(entity_id="c2", name="Northwind Sample Holdings GmbH", canonical_name="w1 omnichannel marketing gmbh", registration_number="FN 100002 b"),
+            sample_entity(entity_id="c3", name="Sample Film Holding GmbH", canonical_name="sample film holding gmbh", registration_number="FN 100003 c"),
+            sample_entity(entity_id="p1", entity_type="person", name="Casey Example, geb. 30.06.1997", canonical_name="casey example geb 30 06 1997"),
         ]
         relationships = [
             sample_relationship(
                 relationship_id="r1",
-                from_entity_name="W1 Omnichannel Marketing GmbH",
-                to_entity_name="Find My Werkstatt GmbH",
+                from_entity_name="Northwind Sample Holdings GmbH",
+                to_entity_name="Sample Workshop GmbH",
                 relationship_type="owns",
                 ownership_percent=33.3333,
             ),
             sample_relationship(
                 relationship_id="r2",
-                from_entity_name="pubbles FilmgesmbH",
-                to_entity_name="Find My Werkstatt GmbH",
+                from_entity_name="Sample Film Holding GmbH",
+                to_entity_name="Sample Workshop GmbH",
                 relationship_type="owns",
                 ownership_percent=33.3333,
             ),
             sample_relationship(
                 relationship_id="r3",
-                from_entity_name="Matthäus Offner, geb. 30.06.1997",
-                to_entity_name="Find My Werkstatt GmbH",
+                from_entity_name="Casey Example, geb. 30.06.1997",
+                to_entity_name="Sample Workshop GmbH",
                 relationship_type="owns",
                 ownership_percent=33.3333,
             ),
             sample_relationship(
                 relationship_id="r4",
-                from_entity_name="Matthäus Offner, geb. 30.06.1997",
-                to_entity_name="Find My Werkstatt GmbH",
+                from_entity_name="Casey Example, geb. 30.06.1997",
+                to_entity_name="Sample Workshop GmbH",
                 relationship_type="managing_director_of",
                 ownership_percent=None,
             ),
         ]
         target = main.resolve_target_entity(entities, relationships)
         self.assertIsNotNone(target)
-        self.assertEqual(target.name, "Find My Werkstatt GmbH")
+        self.assertEqual(target.name, "Sample Workshop GmbH")
 
     def test_resolve_target_entity_never_promotes_address(self):
         entities = [
-            sample_entity(entity_id="c1", name="Find My Werkstatt GmbH", canonical_name="find my werkstatt gmbh", registration_number="FN 619122 z"),
-            sample_entity(entity_id="c2", name="W1 Omnichannel Marketing GmbH", canonical_name="w1 omnichannel marketing gmbh", registration_number="FN 291728 m"),
-            sample_entity(entity_id="a1", entity_type="address", name="Promenadegasse 53/1, 1170 Wien", canonical_name="promenadegasse 53 1 1170 wien"),
+            sample_entity(entity_id="c1", name="Sample Workshop GmbH", canonical_name="find my werkstatt gmbh", registration_number="FN 100001 a"),
+            sample_entity(entity_id="c2", name="Northwind Sample Holdings GmbH", canonical_name="w1 omnichannel marketing gmbh", registration_number="FN 100002 b"),
+            sample_entity(entity_id="a1", entity_type="address", name="Sample Street 1, 1010 Example City", canonical_name="promenadegasse 53 1 1170 wien"),
         ]
         relationships = [
             sample_relationship(
                 relationship_id="r1",
-                from_entity_name="W1 Omnichannel Marketing GmbH",
-                to_entity_name="Find My Werkstatt GmbH",
+                from_entity_name="Northwind Sample Holdings GmbH",
+                to_entity_name="Sample Workshop GmbH",
                 relationship_type="owns",
                 ownership_percent=100.0,
             ),
             sample_relationship(
                 relationship_id="r2",
-                from_entity_name="Find My Werkstatt GmbH",
-                to_entity_name="Promenadegasse 53/1, 1170 Wien",
+                from_entity_name="Sample Workshop GmbH",
+                to_entity_name="Sample Street 1, 1010 Example City",
                 relationship_type="registered_at",
                 ownership_percent=None,
             ),
@@ -1769,33 +1769,33 @@ class ExtractHardeningTests(unittest.TestCase):
         target = main.resolve_target_entity(entities, relationships)
         self.assertIsNotNone(target)
         self.assertEqual(target.entity_type, "company")
-        self.assertEqual(target.name, "Find My Werkstatt GmbH")
+        self.assertEqual(target.name, "Sample Workshop GmbH")
 
     def test_resolve_target_entity_prefers_terminal_operating_company_over_upstream_foundation(self):
         entities = [
-            sample_entity(entity_id="f1", entity_type="foundation", name="ACF Privatstiftung", canonical_name="acf privatstiftung", registration_number="FN 523424t"),
-            sample_entity(entity_id="c1", name="IMFARR HDG Beteiligungs GmbH", canonical_name="imfarr hdg beteiligungs gmbh", registration_number="FN 521915y"),
-            sample_entity(entity_id="c2", name="IMFARR Beteiligungs GmbH", canonical_name="imfarr beteiligungs gmbh", registration_number="FN 301503m"),
+            sample_entity(entity_id="f1", entity_type="foundation", name="Example Family Foundation", canonical_name="acf privatstiftung", registration_number="FN 523424t"),
+            sample_entity(entity_id="c1", name="Sample Group Holding GmbH", canonical_name="sample group holding gmbh", registration_number="FN 521915y"),
+            sample_entity(entity_id="c2", name="Sample Group Operations GmbH", canonical_name="sample group operations gmbh", registration_number="FN 301503m"),
             sample_entity(entity_id="p1", entity_type="person", name="Dr. Robert Briem", canonical_name="robert briem"),
             sample_entity(entity_id="p2", entity_type="person", name="Mag. Nazli Farrokhnia", canonical_name="nazli farrokhnia"),
             sample_entity(entity_id="p3", entity_type="person", name="Nemat David Farrokhnia", canonical_name="nemat david farrokhnia"),
         ]
         relationships = [
-            sample_relationship(relationship_id="r1", from_entity_name="Dr. Robert Briem", to_entity_name="ACF Privatstiftung", relationship_type="foundation_board_member_of"),
-            sample_relationship(relationship_id="r2", from_entity_name="Mag. Nazli Farrokhnia", to_entity_name="ACF Privatstiftung", relationship_type="foundation_board_member_of"),
-            sample_relationship(relationship_id="r3", from_entity_name="Nemat David Farrokhnia", to_entity_name="ACF Privatstiftung", relationship_type="founder_of_foundation"),
-            sample_relationship(relationship_id="r4", from_entity_name="ACF Privatstiftung", to_entity_name="IMFARR HDG Beteiligungs GmbH", relationship_type="owns", ownership_percent=100.0),
-            sample_relationship(relationship_id="r5", from_entity_name="IMFARR HDG Beteiligungs GmbH", to_entity_name="IMFARR Beteiligungs GmbH", relationship_type="owns", ownership_percent=93.93),
-            sample_relationship(relationship_id="r6", from_entity_name="IMFARR Beteiligungs GmbH", to_entity_name="Rathausstr. 20/1, 1010 Wien", relationship_type="registered_at"),
+            sample_relationship(relationship_id="r1", from_entity_name="Dr. Robert Briem", to_entity_name="Example Family Foundation", relationship_type="foundation_board_member_of"),
+            sample_relationship(relationship_id="r2", from_entity_name="Mag. Nazli Farrokhnia", to_entity_name="Example Family Foundation", relationship_type="foundation_board_member_of"),
+            sample_relationship(relationship_id="r3", from_entity_name="Nemat David Farrokhnia", to_entity_name="Example Family Foundation", relationship_type="founder_of_foundation"),
+            sample_relationship(relationship_id="r4", from_entity_name="Example Family Foundation", to_entity_name="Sample Group Holding GmbH", relationship_type="owns", ownership_percent=100.0),
+            sample_relationship(relationship_id="r5", from_entity_name="Sample Group Holding GmbH", to_entity_name="Sample Group Operations GmbH", relationship_type="owns", ownership_percent=93.93),
+            sample_relationship(relationship_id="r6", from_entity_name="Sample Group Operations GmbH", to_entity_name="Example Square 20/1, 1000 Example City", relationship_type="registered_at"),
         ]
         target = main.resolve_target_entity(entities, relationships)
         self.assertIsNotNone(target)
-        self.assertEqual(target.name, "IMFARR Beteiligungs GmbH")
+        self.assertEqual(target.name, "Sample Group Operations GmbH")
 
     def test_resolve_target_entity_ignores_partnership_role_noise_for_non_partnership_company(self):
         entities = [
             sample_entity(entity_id="c1", name="Development Partner Co-Investment S.a r.l.", canonical_name="development partner co investment sarl", registration_number="RCS B249059"),
-            sample_entity(entity_id="c2", name="IMFARR Beteiligungs GmbH", canonical_name="imfarr beteiligungs gmbh", registration_number="FN 301503m"),
+            sample_entity(entity_id="c2", name="Sample Group Operations GmbH", canonical_name="sample group operations gmbh", registration_number="FN 301503m"),
             sample_entity(entity_id="p1", entity_type="person", name="Christian Strauss", canonical_name="christian strauss"),
             sample_entity(entity_id="p2", entity_type="person", name="Ernst Gassner", canonical_name="ernst gassner"),
         ]
@@ -1816,19 +1816,19 @@ class ExtractHardeningTests(unittest.TestCase):
             sample_relationship(
                 relationship_id="r3",
                 from_entity_name="Ernst Gassner",
-                to_entity_name="IMFARR Beteiligungs GmbH",
+                to_entity_name="Sample Group Operations GmbH",
                 relationship_type="managing_director_of",
             ),
             sample_relationship(
                 relationship_id="r4",
-                from_entity_name="IMFARR Beteiligungs GmbH",
-                to_entity_name="Rathausstr. 20/1, 1010 Wien",
+                from_entity_name="Sample Group Operations GmbH",
+                to_entity_name="Example Square 20/1, 1000 Example City",
                 relationship_type="registered_at",
             ),
         ]
         target = main.resolve_target_entity(entities, relationships)
         self.assertIsNotNone(target)
-        self.assertEqual(target.name, "IMFARR Beteiligungs GmbH")
+        self.assertEqual(target.name, "Sample Group Operations GmbH")
 
     def test_swiss_ag_direct_ownership_ubo(self):
         entities = [
@@ -1881,8 +1881,8 @@ class ExtractHardeningTests(unittest.TestCase):
             sample_entity(
                 entity_id="g1",
                 entity_type="government_body",
-                name="Landesgericht Wien",
-                canonical_name="landesgericht wien",
+                name="Example Commercial Court",
+                canonical_name="example commercial court",
             ),
         ]
         relationships = [
@@ -1890,7 +1890,7 @@ class ExtractHardeningTests(unittest.TestCase):
             sample_relationship(
                 relationship_id="r2",
                 from_entity_name="Beta GmbH",
-                to_entity_name="Landesgericht Wien",
+                to_entity_name="Example Commercial Court",
                 relationship_type="registered_at",
             ),
         ]
@@ -2001,7 +2001,7 @@ class ExtractHardeningTests(unittest.TestCase):
     def test_build_ubo_analysis_classifies_foundation_roles_under_wiereg(self):
         entities = [
             sample_entity(entity_id="c1", name="Target GmbH", canonical_name="target gmbh"),
-            sample_entity(entity_id="f1", entity_type="foundation", name="ACF Privatstiftung", canonical_name="acf privatstiftung"),
+            sample_entity(entity_id="f1", entity_type="foundation", name="Example Family Foundation", canonical_name="acf privatstiftung"),
             sample_entity(entity_id="p1", entity_type="person", name="Stifter A", canonical_name="stifter a"),
             sample_entity(entity_id="p2", entity_type="person", name="Vorstand B", canonical_name="vorstand b"),
             sample_entity(entity_id="p3", entity_type="person", name="Begünstigte C", canonical_name="begünstigte c"),
@@ -2009,7 +2009,7 @@ class ExtractHardeningTests(unittest.TestCase):
         relationships = [
             sample_relationship(
                 relationship_id="r1",
-                from_entity_name="ACF Privatstiftung",
+                from_entity_name="Example Family Foundation",
                 to_entity_name="Target GmbH",
                 relationship_type="owns",
                 ownership_percent=100.0,
@@ -2017,15 +2017,15 @@ class ExtractHardeningTests(unittest.TestCase):
             sample_relationship(
                 relationship_id="r2",
                 from_entity_name="Stifter A",
-                to_entity_name="ACF Privatstiftung",
+                to_entity_name="Example Family Foundation",
                 relationship_type="founder_of_foundation",
                 ownership_percent=None,
-                evidence_text="Stifter A ist Stifter der ACF Privatstiftung",
+                evidence_text="Stifter A ist Stifter der Example Family Foundation",
             ),
             sample_relationship(
                 relationship_id="r3",
                 from_entity_name="Vorstand B",
-                to_entity_name="ACF Privatstiftung",
+                to_entity_name="Example Family Foundation",
                 relationship_type="foundation_board_member_of",
                 ownership_percent=None,
                 evidence_text="Vorstand B ist Mitglied des Stiftungsvorstands",
@@ -2033,7 +2033,7 @@ class ExtractHardeningTests(unittest.TestCase):
             sample_relationship(
                 relationship_id="r4",
                 from_entity_name="Begünstigte C",
-                to_entity_name="ACF Privatstiftung",
+                to_entity_name="Example Family Foundation",
                 relationship_type="beneficiary_of_foundation",
                 ownership_percent=None,
                 evidence_text="Begünstigte C ist Begünstigte der Privatstiftung",
@@ -2045,7 +2045,7 @@ class ExtractHardeningTests(unittest.TestCase):
 
     def test_build_ubo_analysis_resolves_titled_foundation_role_names_via_aliases(self):
         entities = [
-            sample_entity(entity_id="f1", entity_type="foundation", name="ACF Privatstiftung", canonical_name="acf privatstiftung"),
+            sample_entity(entity_id="f1", entity_type="foundation", name="Example Family Foundation", canonical_name="acf privatstiftung"),
             sample_entity(entity_id="p1", entity_type="person", name="Robert Briem", canonical_name="robert briem"),
             sample_entity(entity_id="p2", entity_type="person", name="Nazli Farrokhnia", canonical_name="nazli farrokhnia"),
         ]
@@ -2053,13 +2053,13 @@ class ExtractHardeningTests(unittest.TestCase):
             sample_relationship(
                 relationship_id="r1",
                 from_entity_name="Dr. Robert Briem",
-                to_entity_name="ACF Privatstiftung",
+                to_entity_name="Example Family Foundation",
                 relationship_type="foundation_board_member_of",
             ),
             sample_relationship(
                 relationship_id="r2",
                 from_entity_name="Mag. Nazli Farrokhnia",
-                to_entity_name="ACF Privatstiftung",
+                to_entity_name="Example Family Foundation",
                 relationship_type="foundation_board_member_of",
             ),
         ]
@@ -2227,8 +2227,8 @@ class ExtractHardeningTests(unittest.TestCase):
                 source_file="register.pdf",
                 page=1,
                 text=(
-                    "FIRMA\nFind My Werkstatt GmbH\nRECHTSFORM\nGesellschaft mit beschraenkter Haftung\n"
-                    "GESCHAEFTSANSCHRIFT\nPromenadegasse 53/1, 1170 Wien"
+                    "FIRMA\nSample Workshop GmbH\nRECHTSFORM\nGesellschaft mit beschraenkter Haftung\n"
+                    "GESCHAEFTSANSCHRIFT\nSample Street 1, 1010 Example City"
                 ),
             )
         ]
@@ -2247,8 +2247,8 @@ class ExtractHardeningTests(unittest.TestCase):
                 source_file="kg.pdf",
                 page=1,
                 text=(
-                    "MS SPIRIT HANDELS GmbH & Co KG\nRECHTSFORM\nKommanditgesellschaft\n"
-                    "UNBESCHRAENKT HAFTENDE/R GESELLSCHAFTER/IN\nThree Rocks GmbH"
+                    "Sample Trade GmbH & Co KG\nRECHTSFORM\nKommanditgesellschaft\n"
+                    "UNBESCHRAENKT HAFTENDE/R GESELLSCHAFTER/IN\nCompass Verwaltungs GmbH"
                 ),
             )
         ]
@@ -2268,9 +2268,9 @@ class ExtractHardeningTests(unittest.TestCase):
                 page=1,
                 text=(
                     "NOTARIATSAKT\n"
-                    "Muthgasse 26 6. OG Top 1, 1190 Wien\n"
+                    "Example Tower 6, 1000 Example City\n"
                     "Erklärung über die Errichtung einer Gesellschaft mit beschränkter Haftung\n"
-                    "Die Firma der Gesellschaft lautet: JW Consulting GmbH"
+                    "Die Firma der Gesellschaft lautet: Example Advisory GmbH"
                 ),
             )
         ]
@@ -2289,8 +2289,8 @@ class ExtractHardeningTests(unittest.TestCase):
                 page=1,
                 text=(
                     "NOTARIATSAKT\n"
-                    "in den Räumlichkeiten der IMFARR Beteiligungs GmbH, 1010 Wien, Rathausstraße 20/1\n"
-                    "Anwesend ist Herr Magister (Fachhochschule) Jürgen WÖSS\n"
+                    "in den Räumlichkeiten der Sample Group Operations GmbH, 1000 Example City, Example Square 20/1\n"
+                    "Anwesend ist Herr Magister (Fachhochschule) Jordan Example\n"
                 ),
             ),
             main.DocumentSegment(
@@ -2298,14 +2298,14 @@ class ExtractHardeningTests(unittest.TestCase):
                 page=3,
                 text=(
                     "ERKLÄRUNG ÜBER DIE ERRICHTUNG EINER GESELLSCHAFT MIT BESCHRÄNKTER HAFTUNG\n"
-                    "Die Firma der Gesellschaft lautet: JW Consulting GmbH\n"
+                    "Die Firma der Gesellschaft lautet: Example Advisory GmbH\n"
                     "Der Sitz der Gesellschaft ist Mödling."
                 ),
             ),
         ]
         entity = main.parse_register_subject_entity(segments)
         self.assertIsNotNone(entity)
-        self.assertEqual(entity.name, "JW Consulting GmbH")
+        self.assertEqual(entity.name, "Example Advisory GmbH")
 
     def test_parse_register_subject_entity_supports_single_line_register_ocr(self):
         segments = [
@@ -2327,17 +2327,17 @@ class ExtractHardeningTests(unittest.TestCase):
     def test_parse_register_subject_entity_supports_single_line_ocr_firma_capital_layout(self):
         segments = [
             main.DocumentSegment(
-                source_file="Firmenbuchauszug FMW.pdf",
+                source_file="synthetic_register_extract.pdf",
                 page=1,
                 text=(
-                    "JUSTIZ FIRMENBUCH FIRMA Find My Werkstatt GmbH KAPITAL 1 EUR 36.000 "
+                    "JUSTIZ FIRMENBUCH FIRMA Sample Workshop GmbH KAPITAL 1 EUR 36.000 "
                     "STICHTAG für JAHRESABSCHLUSS 31. Dezember"
                 ),
             )
         ]
         entity = main.parse_register_subject_entity(segments)
         self.assertIsNotNone(entity)
-        self.assertEqual(entity.name, "Find My Werkstatt GmbH")
+        self.assertEqual(entity.name, "Sample Workshop GmbH")
 
     def test_extract_share_capital_prefers_first_amount_after_capital_label_in_single_line_register(self):
         segments = [
@@ -2397,7 +2397,7 @@ class ExtractHardeningTests(unittest.TestCase):
     def test_classify_document_structure_identifies_identity_document_from_passport_markers(self):
         segments = [
             main.DocumentSegment(
-                source_file="Pass komplett.pdf",
+                source_file="synthetic_passport.pdf",
                 page=1,
                 text=(
                     "Pass-Nr/Passport No. U 6825315\n"
@@ -2408,7 +2408,7 @@ class ExtractHardeningTests(unittest.TestCase):
             )
         ]
         document_class, reasons = main.classify_document_structure(
-            filename="Pass komplett.pdf",
+            filename="synthetic_passport.pdf",
             pipeline="vision",
             segments=segments,
             visual_pages=[],
@@ -2430,24 +2430,24 @@ class ExtractHardeningTests(unittest.TestCase):
         relationships = [
             sample_relationship(
                 relationship_id="rel-1",
-                from_entity_name="ACF Privatstiftung",
-                to_entity_name="IMFARR HDG Beteiligungs GmbH",
+                from_entity_name="Example Family Foundation",
+                to_entity_name="Sample Group Holding GmbH",
                 relationship_type="owns",
                 ownership_percent=100.0,
                 evidence_text="",
             ),
             sample_relationship(
                 relationship_id="rel-2",
-                from_entity_name="IMFARR HDG Beteiligungs GmbH",
-                to_entity_name="IMFARR Beteiligungs GmbH",
+                from_entity_name="Sample Group Holding GmbH",
+                to_entity_name="Sample Group Operations GmbH",
                 relationship_type="owns",
                 ownership_percent=93.93,
                 evidence_text="",
             ),
             sample_relationship(
                 relationship_id="rel-3",
-                from_entity_name="4Pro Projektmanagement- und KommunikationsgmbH",
-                to_entity_name="IMFARR Beteiligungs GmbH",
+                from_entity_name="Example Projects GmbH",
+                to_entity_name="Sample Group Operations GmbH",
                 relationship_type="owns",
                 ownership_percent=6.07,
                 evidence_text="",
@@ -2455,7 +2455,7 @@ class ExtractHardeningTests(unittest.TestCase):
             sample_relationship(
                 relationship_id="rel-4",
                 from_entity_name="Nemat David Farrokhnia",
-                to_entity_name="ACF Privatstiftung",
+                to_entity_name="Example Family Foundation",
                 relationship_type="foundation_board_member_of",
                 ownership_percent=None,
                 evidence_text="",
@@ -2463,15 +2463,15 @@ class ExtractHardeningTests(unittest.TestCase):
             sample_relationship(
                 relationship_id="rel-5",
                 from_entity_name="Werner Faymann",
-                to_entity_name="4Pro Projektmanagement- und KommunikationsgmbH",
+                to_entity_name="Example Projects GmbH",
                 relationship_type="managing_director_of",
                 ownership_percent=None,
                 evidence_text="",
             ),
             sample_relationship(
                 relationship_id="rel-6",
-                from_entity_name="Matthias Euler-Rolle",
-                to_entity_name="4Pro Projektmanagement- und KommunikationsgmbH",
+                from_entity_name="Jamie Example",
+                to_entity_name="Example Projects GmbH",
                 relationship_type="director_of",
                 ownership_percent=None,
                 evidence_text="",
@@ -2482,10 +2482,10 @@ class ExtractHardeningTests(unittest.TestCase):
 
     def test_condense_organigram_graph_keeps_primary_ownership_component(self):
         entities = [
-            sample_entity(entity_id="foundation-1", entity_type="foundation", name="ACF Privatstiftung", canonical_name="acf privatstiftung"),
-            sample_entity(entity_id="company-1", name="IMFARR HDG Beteiligungs GmbH", canonical_name="imfarr hdg beteiligungs gmbh", registration_number="FN 521915y"),
-            sample_entity(entity_id="company-2", name="IMFARR Beteiligungs GmbH", canonical_name="imfarr beteiligungs gmbh", registration_number="FN 301503m"),
-            sample_entity(entity_id="company-3", name="4Pro Projektmanagement- und KommunikationsgmbH", canonical_name="4pro projektmanagement und kommunikationsgmbh", registration_number="FN 457156p"),
+            sample_entity(entity_id="foundation-1", entity_type="foundation", name="Example Family Foundation", canonical_name="acf privatstiftung"),
+            sample_entity(entity_id="company-1", name="Sample Group Holding GmbH", canonical_name="sample group holding gmbh", registration_number="FN 521915y"),
+            sample_entity(entity_id="company-2", name="Sample Group Operations GmbH", canonical_name="sample group operations gmbh", registration_number="FN 301503m"),
+            sample_entity(entity_id="company-3", name="Example Projects GmbH", canonical_name="4pro projektmanagement und kommunikationsgmbh", registration_number="FN 457156p"),
             sample_entity(entity_id="company-4", name="Development Partner Co-Investment S.a r.l.", canonical_name="development partner co investment s a r l"),
             sample_entity(entity_id="company-5", name="Virtus Beteiligungs GmbH", canonical_name="virtus beteiligungs gmbh"),
             sample_entity(entity_id="person-1", entity_type="person", name="Nemat David Farrokhnia", canonical_name="nemat david farrokhnia", jurisdiction=None),
@@ -2494,24 +2494,24 @@ class ExtractHardeningTests(unittest.TestCase):
         relationships = [
             sample_relationship(
                 relationship_id="rel-1",
-                from_entity_name="ACF Privatstiftung",
-                to_entity_name="IMFARR HDG Beteiligungs GmbH",
+                from_entity_name="Example Family Foundation",
+                to_entity_name="Sample Group Holding GmbH",
                 relationship_type="owns",
                 ownership_percent=100.0,
                 evidence_text="",
             ),
             sample_relationship(
                 relationship_id="rel-2",
-                from_entity_name="IMFARR HDG Beteiligungs GmbH",
-                to_entity_name="IMFARR Beteiligungs GmbH",
+                from_entity_name="Sample Group Holding GmbH",
+                to_entity_name="Sample Group Operations GmbH",
                 relationship_type="owns",
                 ownership_percent=93.93,
                 evidence_text="",
             ),
             sample_relationship(
                 relationship_id="rel-3",
-                from_entity_name="4Pro Projektmanagement- und KommunikationsgmbH",
-                to_entity_name="IMFARR Beteiligungs GmbH",
+                from_entity_name="Example Projects GmbH",
+                to_entity_name="Sample Group Operations GmbH",
                 relationship_type="owns",
                 ownership_percent=6.07,
                 evidence_text="",
@@ -2527,7 +2527,7 @@ class ExtractHardeningTests(unittest.TestCase):
             sample_relationship(
                 relationship_id="rel-5",
                 from_entity_name="Nemat David Farrokhnia",
-                to_entity_name="ACF Privatstiftung",
+                to_entity_name="Example Family Foundation",
                 relationship_type="foundation_board_member_of",
                 ownership_percent=None,
                 evidence_text="",
@@ -2535,7 +2535,7 @@ class ExtractHardeningTests(unittest.TestCase):
             sample_relationship(
                 relationship_id="rel-6",
                 from_entity_name="Werner Faymann",
-                to_entity_name="4Pro Projektmanagement- und KommunikationsgmbH",
+                to_entity_name="Example Projects GmbH",
                 relationship_type="managing_director_of",
                 ownership_percent=None,
                 evidence_text="",
@@ -2544,9 +2544,9 @@ class ExtractHardeningTests(unittest.TestCase):
 
         condensed_entities, condensed_relationships, target_name = _condense_organigram_graph(entities, relationships, [])
 
-        self.assertEqual(target_name, "IMFARR Beteiligungs GmbH")
+        self.assertEqual(target_name, "Sample Group Operations GmbH")
         self.assertIn(
-            ("ACF Privatstiftung", "IMFARR HDG Beteiligungs GmbH", "owns"),
+            ("Example Family Foundation", "Sample Group Holding GmbH", "owns"),
             {(rel.from_entity_name, rel.to_entity_name, rel.relationship_type) for rel in condensed_relationships},
         )
         self.assertNotIn(
@@ -2556,7 +2556,7 @@ class ExtractHardeningTests(unittest.TestCase):
 
     def test_condense_organigram_graph_uses_filename_hint_for_group_target(self):
         entities = [
-            sample_entity(entity_id="company-1", name="IMFARR Beteiligungs GmbH", canonical_name="imfarr beteiligungs gmbh", registration_number="FN 301503m"),
+            sample_entity(entity_id="company-1", name="Sample Group Operations GmbH", canonical_name="sample group operations gmbh", registration_number="FN 301503m"),
             sample_entity(entity_id="company-2", name="Development Partner Co-Investment S.a r.l.", canonical_name="development partner co investment s a r l"),
             sample_entity(entity_id="person-1", entity_type="person", name="Nemat David Farrokhnia", canonical_name="nemat david farrokhnia", jurisdiction=None),
             sample_entity(entity_id="person-2", entity_type="person", name="Markus Example", canonical_name="markus example", jurisdiction=None),
@@ -2565,7 +2565,7 @@ class ExtractHardeningTests(unittest.TestCase):
             sample_relationship(
                 relationship_id="rel-1",
                 from_entity_name="Nemat David Farrokhnia",
-                to_entity_name="IMFARR Beteiligungs GmbH",
+                to_entity_name="Sample Group Operations GmbH",
                 relationship_type="managing_director_of",
                 ownership_percent=None,
                 evidence_text="",
@@ -2579,17 +2579,17 @@ class ExtractHardeningTests(unittest.TestCase):
                 evidence_text="",
             ),
         ]
-        segments = [main.DocumentSegment(source_file="Struktur IMFARR Group.pdf", page=1, text="")]
+        segments = [main.DocumentSegment(source_file="synthetic_group_structure.pdf", page=1, text="")]
 
         condensed_entities, _condensed_relationships, target_name = _condense_organigram_graph(entities, relationships, segments)
 
-        self.assertEqual(target_name, "IMFARR Beteiligungs GmbH")
-        self.assertIn("IMFARR Beteiligungs GmbH", {entity.name for entity in condensed_entities})
+        self.assertEqual(target_name, "Sample Group Operations GmbH")
+        self.assertIn("Sample Group Operations GmbH", {entity.name for entity in condensed_entities})
 
     def test_build_deterministic_document_facts_extracts_passport_holder_and_document(self):
         segments = [
             main.DocumentSegment(
-                source_file="Pass komplett.pdf",
+                source_file="synthetic_passport.pdf",
                 page=1,
                 text=(
                     "Pass-Nr/Passport No. U 6825315 EMANUEL KAUSEL OSTERREICH "
@@ -2637,9 +2637,9 @@ class ExtractHardeningTests(unittest.TestCase):
                 source_file="register.pdf",
                 page=1,
                 text=(
-                    "FIRMA\nFind My Werkstatt GmbH\nRECHTSFORM\nGesellschaft mit beschraenkter Haftung\n"
-                    "GESCHAEFTSANSCHRIFT\nPromenadegasse 53/1, 1170 Wien\nGESCHAEFTSFUEHRER/IN\n"
-                    "Matthaeus Offner, geb. 30.06.1997"
+                    "FIRMA\nSample Workshop GmbH\nRECHTSFORM\nGesellschaft mit beschraenkter Haftung\n"
+                    "GESCHAEFTSANSCHRIFT\nSample Street 1, 1010 Example City\nGESCHAEFTSFUEHRER/IN\n"
+                    "Casey Example, geb. 30.06.1997"
                 ),
             ),
             main.DocumentSegment(
@@ -2647,9 +2647,9 @@ class ExtractHardeningTests(unittest.TestCase):
                 page=2,
                 text=(
                     "GESELLSCHAFTER/IN STAMMEINLAGE HIERAUF GELEISTET\n"
-                    "A W1 Omnichannel Marketing GmbH EUR 12.000\n"
-                    "B pubbles FilmgesmbH EUR 12.000\n"
-                    "C Matthaeus Offner, geb. 30.06.1997 EUR 12.000\n"
+                    "A Northwind Sample Holdings GmbH EUR 12.000\n"
+                    "B Sample Film Holding GmbH EUR 12.000\n"
+                    "C Casey Example, geb. 30.06.1997 EUR 12.000\n"
                     "KAPITAL EUR 36.000"
                 ),
             ),
@@ -2667,10 +2667,10 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertIsNotNone(result)
         entity_names = {entity.name for entity in result.entities}
         relationship_types = {(rel.from_entity_name, rel.to_entity_name, rel.relationship_type) for rel in result.relationships}
-        self.assertIn("Find My Werkstatt GmbH", entity_names)
-        self.assertIn("Promenadegasse 53/1, 1170 Wien", entity_names)
-        self.assertIn(("Matthaeus Offner, geb. 30.06.1997", "Find My Werkstatt GmbH", "managing_director_of"), relationship_types)
-        self.assertIn(("W1 Omnichannel Marketing GmbH", "Find My Werkstatt GmbH", "shareholder_of"), relationship_types)
+        self.assertIn("Sample Workshop GmbH", entity_names)
+        self.assertIn("Sample Street 1, 1010 Example City", entity_names)
+        self.assertIn(("Casey Example, geb. 30.06.1997", "Sample Workshop GmbH", "managing_director_of"), relationship_types)
+        self.assertIn(("Northwind Sample Holdings GmbH", "Sample Workshop GmbH", "shareholder_of"), relationship_types)
         self.assertEqual(notes, [])
 
     def test_build_deterministic_document_facts_extracts_partnership_roles(self):
@@ -2679,10 +2679,10 @@ class ExtractHardeningTests(unittest.TestCase):
                 source_file="kg.pdf",
                 page=1,
                 text=(
-                    "MS SPIRIT HANDELS GmbH & Co KG\nRECHTSFORM\nKommanditgesellschaft\n"
-                    "UNBESCHRAENKT HAFTENDE/R GESELLSCHAFTER/IN\nThree Rocks GmbH\n"
-                    "KOMMANDITIST/IN HAFTSUMME\nA Benedikt-Alexander Kragora EUR 80\n"
-                    "B Michael Hunoldt EUR 80"
+                    "Sample Trade GmbH & Co KG\nRECHTSFORM\nKommanditgesellschaft\n"
+                    "UNBESCHRAENKT HAFTENDE/R GESELLSCHAFTER/IN\nCompass Verwaltungs GmbH\n"
+                    "KOMMANDITIST/IN HAFTSUMME\nA Taylor Example EUR 80\n"
+                    "B Jordan Sample EUR 80"
                 ),
             )
         ]
@@ -2698,8 +2698,8 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertTrue(sufficient)
         self.assertIsNotNone(result)
         relationship_types = {(rel.from_entity_name, rel.relationship_type) for rel in result.relationships}
-        self.assertIn(("Three Rocks GmbH", "general_partner_of"), relationship_types)
-        self.assertIn(("Benedikt-Alexander Kragora", "limited_partner_of"), relationship_types)
+        self.assertIn(("Compass Verwaltungs GmbH", "general_partner_of"), relationship_types)
+        self.assertIn(("Taylor Example", "limited_partner_of"), relationship_types)
 
     def test_build_deterministic_document_facts_ignores_register_admin_lines_in_partnership_excerpt(self):
         segments = [
@@ -2708,21 +2708,21 @@ class ExtractHardeningTests(unittest.TestCase):
                 page=1,
                 text=(
                     "FIRMA\n"
-                    "2 MS SPIRIT HANDELS GmbH & Co KG\n"
+                    "2 Sample Trade GmbH & Co KG\n"
                     "GESCHÄFTSANSCHRIFT\n"
-                    "1 Liechtensteinstraße 130/2\n"
-                    "1090 Wien\n"
+                    "1 Example Quay 130/2\n"
+                    "1000 Example City\n"
                     "GESCHÄFTSZWEIG\n"
                     "1 Handelsgewerbe\n"
                     "UNBESCHRÄNKT HAFTENDE/R GESELLSCHAFTER/IN\n"
-                    "A Three Rocks GmbH\n"
+                    "A Compass Verwaltungs GmbH\n"
                     "1 vertritt seit 11.12.2019 selbständig\n"
                     "KOMMANDITIST/IN HAFTSUMME\n"
-                    "B Benedikt-Alexander Kragora, geb. 24.05.1985\n"
+                    "B Taylor Example, geb. 24.05.1985\n"
                     "1 ...................................................... EUR 80\n"
-                    "C Michael Hunoldt, geb. 27.05.1984\n"
+                    "C Jordan Sample, geb. 27.05.1984\n"
                     "1 ...................................................... EUR 80\n"
-                    "D Stefan Hunoldt, geb. 02.02.1982\n"
+                    "D Avery Sample, geb. 02.02.1982\n"
                     "1 ...................................................... EUR 80\n"
                 ),
             )
@@ -2744,14 +2744,14 @@ class ExtractHardeningTests(unittest.TestCase):
         relationship_sources = {rel.from_entity_name for rel in result.relationships}
         relationship_pairs = {(rel.from_entity_name, rel.relationship_type) for rel in result.relationships}
 
-        self.assertIn("MS SPIRIT HANDELS GmbH & Co KG", entity_names)
-        self.assertIn("Liechtensteinstraße 130/2, 1090 Wien", entity_names)
-        self.assertNotIn("2 MS SPIRIT HANDELS GmbH & Co KG", entity_names)
-        self.assertNotIn("1 Liechtensteinstraße 130/2, 1090 Wien, GESCHÄFTSZWEIG", entity_names)
+        self.assertIn("Sample Trade GmbH & Co KG", entity_names)
+        self.assertIn("Example Quay 130/2, 1000 Example City", entity_names)
+        self.assertNotIn("2 Sample Trade GmbH & Co KG", entity_names)
+        self.assertNotIn("1 Example Quay 130/2, 1000 Example City, GESCHÄFTSZWEIG", entity_names)
         self.assertNotIn("1 vertritt seit 11.12.2019 selbständig", relationship_sources)
         self.assertNotIn("1 ......................................................", relationship_sources)
-        self.assertIn(("Three Rocks GmbH", "general_partner_of"), relationship_pairs)
-        self.assertIn(("Benedikt-Alexander Kragora, geb. 24.05.1985", "limited_partner_of"), relationship_pairs)
+        self.assertIn(("Compass Verwaltungs GmbH", "general_partner_of"), relationship_pairs)
+        self.assertIn(("Taylor Example, geb. 24.05.1985", "limited_partner_of"), relationship_pairs)
         self.assertTrue(notes)
 
     def test_route_uploaded_file_limits_visual_pdf_pages_to_max(self):
@@ -2938,54 +2938,54 @@ class ExtractHardeningTests(unittest.TestCase):
                 "entities": [
                     sample_entity(
                         entity_id="ent_2",
-                        name="Find My Werkstatt GmbH",
+                        name="Sample Workshop GmbH",
                         canonical_name="find my werkstatt gmbh",
-                        registration_number="FN 619122 z",
-                        address="Promenadegasse 53/1, 1170 Wien",
+                        registration_number="FN 100001 a",
+                        address="Sample Street 1, 1010 Example City",
                     ).model_dump(mode="json"),
                     sample_entity(
                         entity_id="ent_2",
-                        name="pubbles FilmesgmbH",
-                        canonical_name="pubbles filmesgmbh",
-                        registration_number="FN 293171 i",
-                        address="Wilhelminenstraße 91/II/C, 1160 Wien",
+                        name="Sample Film Holding Variant GmbH",
+                        canonical_name="sample film holding variant gmbh",
+                        registration_number="FN 100003 c",
+                        address="Example Park 91/2/C, 1000 Example City",
                     ).model_dump(mode="json"),
                     sample_entity(
                         entity_id="ent_5",
-                        name="W1 Omnichannel Marketing GmbH",
+                        name="Northwind Sample Holdings GmbH",
                         canonical_name="w1 omnichannel marketing gmbh",
-                        registration_number="FN 291728 m",
+                        registration_number="FN 100002 b",
                     ).model_dump(mode="json"),
                 ],
                 "relationships": [
                     sample_relationship(
                         relationship_id="r1",
-                        from_entity_name="W1 Omnichannel Marketing GmbH",
-                        to_entity_name="Find My Werkstatt GmbH",
+                        from_entity_name="Northwind Sample Holdings GmbH",
+                        to_entity_name="Sample Workshop GmbH",
                         relationship_type="owns",
                         ownership_percent=33.3333,
                     ).model_dump(mode="json"),
                     sample_relationship(
                         relationship_id="r2",
-                        from_entity_name="pubbles FilmgesmbH",
-                        to_entity_name="Find My Werkstatt GmbH",
+                        from_entity_name="Sample Film Holding GmbH",
+                        to_entity_name="Sample Workshop GmbH",
                         relationship_type="owns",
                         ownership_percent=33.3333,
                     ).model_dump(mode="json"),
                 ],
-                "ubo_analysis": {"target_entity": "Find My Werkstatt GmbH"},
+                "ubo_analysis": {"target_entity": "Sample Workshop GmbH"},
             }
         )
 
         payload = main.build_response_payload(result)
         entity_ids_by_name = {entity["name"]: entity["id"] for entity in payload["entities"]}
 
-        self.assertEqual(payload["graph"]["target_entity_id"], entity_ids_by_name["Find My Werkstatt GmbH"])
-        self.assertNotEqual(entity_ids_by_name["Find My Werkstatt GmbH"], entity_ids_by_name["pubbles FilmesgmbH"])
+        self.assertEqual(payload["graph"]["target_entity_id"], entity_ids_by_name["Sample Workshop GmbH"])
+        self.assertNotEqual(entity_ids_by_name["Sample Workshop GmbH"], entity_ids_by_name["Sample Film Holding Variant GmbH"])
 
         owns_targets = {rel["from"]: rel["to_entity_id"] for rel in payload["relationships"] if rel["type"] == "owns"}
-        self.assertEqual(owns_targets["W1 Omnichannel Marketing GmbH"], entity_ids_by_name["Find My Werkstatt GmbH"])
-        self.assertEqual(owns_targets["pubbles FilmgesmbH"], entity_ids_by_name["Find My Werkstatt GmbH"])
+        self.assertEqual(owns_targets["Northwind Sample Holdings GmbH"], entity_ids_by_name["Sample Workshop GmbH"])
+        self.assertEqual(owns_targets["Sample Film Holding GmbH"], entity_ids_by_name["Sample Workshop GmbH"])
 
     def test_response_payload_never_resolves_ownership_target_to_address(self):
         result = FinalUBOResult.model_validate(
@@ -2993,44 +2993,44 @@ class ExtractHardeningTests(unittest.TestCase):
                 "entities": [
                     sample_entity(
                         entity_id="company-target",
-                        name="Find My Werkstatt GmbH",
+                        name="Sample Workshop GmbH",
                         canonical_name="find my werkstatt gmbh",
-                        registration_number="FN 619122 z",
-                        address="Promenadegasse 53/1, 1170 Wien",
+                        registration_number="FN 100001 a",
+                        address="Sample Street 1, 1010 Example City",
                     ).model_dump(mode="json"),
                     sample_entity(
                         entity_id="company-owner",
-                        name="W1 Omnichannel Marketing GmbH",
+                        name="Northwind Sample Holdings GmbH",
                         canonical_name="w1 omnichannel marketing gmbh",
-                        registration_number="FN 291728 m",
+                        registration_number="FN 100002 b",
                     ).model_dump(mode="json"),
                     sample_entity(
                         entity_id="address-1",
                         entity_type="address",
-                        name="Promenadegasse 53/1, 1170 Wien",
+                        name="Sample Street 1, 1010 Example City",
                         canonical_name="promenadegasse 53 1 1170 wien austria",
                         jurisdiction=None,
                         source_file="test.txt",
-                        evidence_text="Promenadegasse 53/1, 1170 Wien",
+                        evidence_text="Sample Street 1, 1010 Example City",
                     ).model_dump(mode="json"),
                 ],
                 "relationships": [
                     sample_relationship(
                         relationship_id="r1",
-                        from_entity_name="W1 Omnichannel Marketing GmbH",
-                        to_entity_name="Find My Werkstatt GmbH",
+                        from_entity_name="Northwind Sample Holdings GmbH",
+                        to_entity_name="Sample Workshop GmbH",
                         relationship_type="owns",
                         ownership_percent=100.0,
                     ).model_dump(mode="json"),
                     sample_relationship(
                         relationship_id="r2",
-                        from_entity_name="Find My Werkstatt GmbH",
-                        to_entity_name="Promenadegasse 53/1, 1170 Wien",
+                        from_entity_name="Sample Workshop GmbH",
+                        to_entity_name="Sample Street 1, 1010 Example City",
                         relationship_type="registered_at",
                         ownership_percent=None,
                     ).model_dump(mode="json"),
                 ],
-                "ubo_analysis": {"target_entity": "Find My Werkstatt GmbH"},
+                "ubo_analysis": {"target_entity": "Sample Workshop GmbH"},
             }
         )
         payload = main.build_response_payload(result)
@@ -3044,46 +3044,46 @@ class ExtractHardeningTests(unittest.TestCase):
         entities = [
             sample_entity(
                 entity_id="company-target",
-                name="Find My Werkstatt GmbH",
+                name="Sample Workshop GmbH",
                 canonical_name="find my werkstatt gmbh",
-                registration_number="FN 619122 z",
-                address="Promenadegasse 53/1, 1170 Wien",
+                registration_number="FN 100001 a",
+                address="Sample Street 1, 1010 Example City",
             ),
             sample_entity(
                 entity_id="company-owner",
-                name="W1 Omnichannel Marketing GmbH",
+                name="Northwind Sample Holdings GmbH",
                 canonical_name="w1 omnichannel marketing gmbh",
-                registration_number="FN 291728 m",
+                registration_number="FN 100002 b",
             ),
             sample_entity(
                 entity_id="address-target",
                 entity_type="address",
-                name="Promenadegasse 53/1, 1170 Wien",
+                name="Sample Street 1, 1010 Example City",
                 canonical_name="promenadegasse 53 1 1170 wien austria",
                 jurisdiction=None,
                 source_file="test.txt",
-                evidence_text="Promenadegasse 53/1, 1170 Wien",
+                evidence_text="Sample Street 1, 1010 Example City",
             ),
         ]
         relationships = [
             sample_relationship(
                 relationship_id="r1",
-                from_entity_name="W1 Omnichannel Marketing GmbH",
-                to_entity_name="Promenadegasse 53/1, 1170 Wien",
+                from_entity_name="Northwind Sample Holdings GmbH",
+                to_entity_name="Sample Street 1, 1010 Example City",
                 relationship_type="owns",
                 ownership_percent=33.3333,
             ),
             sample_relationship(
                 relationship_id="r2",
-                from_entity_name="Find My Werkstatt GmbH",
-                to_entity_name="Promenadegasse 53/1, 1170 Wien",
+                from_entity_name="Sample Workshop GmbH",
+                to_entity_name="Sample Street 1, 1010 Example City",
                 relationship_type="registered_at",
                 ownership_percent=None,
             ),
             sample_relationship(
                 relationship_id="r3",
-                from_entity_name="Matthäus Offner, geb. 30.06.1997",
-                to_entity_name="Find My Werkstatt GmbH",
+                from_entity_name="Casey Example, geb. 30.06.1997",
+                to_entity_name="Sample Workshop GmbH",
                 relationship_type="managing_director_of",
                 ownership_percent=None,
             ),
@@ -3093,22 +3093,22 @@ class ExtractHardeningTests(unittest.TestCase):
             entities,
             relationships,
             share_capital=36000.0,
-            contributions=[{"name": "W1 Omnichannel Marketing GmbH", "amount": 12000.0}],
+            contributions=[{"name": "Northwind Sample Holdings GmbH", "amount": 12000.0}],
         )
 
         owns_edge = next(rel for rel in repaired if rel.relationship_type == "owns")
         registered_edge = next(rel for rel in repaired if rel.relationship_type == "registered_at")
-        self.assertEqual(owns_edge.to_entity_name, "Find My Werkstatt GmbH")
-        self.assertEqual(registered_edge.to_entity_name, "Promenadegasse 53/1, 1170 Wien")
+        self.assertEqual(owns_edge.to_entity_name, "Sample Workshop GmbH")
+        self.assertEqual(registered_edge.to_entity_name, "Sample Street 1, 1010 Example City")
         self.assertIn(owns_edge.relationship_id, repaired_keys)
 
     def test_build_ownership_consistency_notes_flags_implausible_total(self):
         entities = [
             sample_entity(
                 entity_id="company-target",
-                name="Find My Werkstatt GmbH",
+                name="Sample Workshop GmbH",
                 canonical_name="find my werkstatt gmbh",
-                registration_number="FN 619122 z",
+                registration_number="FN 100001 a",
             ),
             sample_entity(
                 entity_id="company-owner-a",
@@ -3127,14 +3127,14 @@ class ExtractHardeningTests(unittest.TestCase):
             sample_relationship(
                 relationship_id="r1",
                 from_entity_name="A GmbH",
-                to_entity_name="Find My Werkstatt GmbH",
+                to_entity_name="Sample Workshop GmbH",
                 relationship_type="owns",
                 ownership_percent=60.0,
             ),
             sample_relationship(
                 relationship_id="r2",
                 from_entity_name="B GmbH",
-                to_entity_name="Find My Werkstatt GmbH",
+                to_entity_name="Sample Workshop GmbH",
                 relationship_type="owns",
                 ownership_percent=60.0,
             ),
@@ -3151,87 +3151,87 @@ class ExtractHardeningTests(unittest.TestCase):
         entities = [
             sample_entity(
                 entity_id="company-target",
-                name="Find My Werkstatt GmbH",
+                name="Sample Workshop GmbH",
                 canonical_name="find my werkstatt gmbh",
-                registration_number="FN 619122 z",
-                address="Promenadegasse 53/1, 1170 Wien",
+                registration_number="FN 100001 a",
+                address="Sample Street 1, 1010 Example City",
             ),
             sample_entity(
                 entity_id="company-shareholder",
-                name="W1 Omnichannel Marketing GmbH",
+                name="Northwind Sample Holdings GmbH",
                 canonical_name="w1 omnichannel marketing gmbh",
-                registration_number="FN 291728 m",
+                registration_number="FN 100002 b",
             ),
             sample_entity(
                 entity_id="person-1",
                 entity_type="person",
-                name="Matthäus Offner, geb. 30.06.1997",
-                canonical_name="matthäus offner",
+                name="Casey Example, geb. 30.06.1997",
+                canonical_name="casey example",
                 jurisdiction=None,
                 source_file="test.txt",
-                evidence_text="Matthäus Offner, geb. 30.06.1997",
+                evidence_text="Casey Example, geb. 30.06.1997",
             ),
         ]
         relationships = [
             sample_relationship(
                 relationship_id="r1",
-                from_entity_name="Matthäus Offner, geb. 30.06.1997",
-                to_entity_name="W1 Omnichannel Marketing GmbH",
+                from_entity_name="Casey Example, geb. 30.06.1997",
+                to_entity_name="Northwind Sample Holdings GmbH",
                 relationship_type="shareholder_of",
                 ownership_percent=None,
-                evidence_text="GESELLSCHAFTER/IN C Matthäus Offner",
+                evidence_text="GESELLSCHAFTER/IN C Casey Example",
             ),
             sample_relationship(
                 relationship_id="r2",
-                from_entity_name="Matthäus Offner, geb. 30.06.1997",
-                to_entity_name="Find My Werkstatt GmbH",
+                from_entity_name="Casey Example, geb. 30.06.1997",
+                to_entity_name="Sample Workshop GmbH",
                 relationship_type="managing_director_of",
                 ownership_percent=None,
-                evidence_text="Geschäftsführer Matthäus Offner",
+                evidence_text="Geschäftsführer Casey Example",
             ),
             sample_relationship(
                 relationship_id="r3",
-                from_entity_name="Find My Werkstatt GmbH",
-                to_entity_name="Promenadegasse 53/1, 1170 Wien",
+                from_entity_name="Sample Workshop GmbH",
+                to_entity_name="Sample Street 1, 1010 Example City",
                 relationship_type="registered_at",
                 ownership_percent=None,
-                evidence_text="Sitz Promenadegasse 53/1, 1170 Wien",
+                evidence_text="Sitz Sample Street 1, 1010 Example City",
             ),
         ]
 
         resolved = main.resolve_shareholder_target_entity(entities, relationships)
         self.assertIsNotNone(resolved)
-        self.assertEqual(resolved.name, "Find My Werkstatt GmbH")
+        self.assertEqual(resolved.name, "Sample Workshop GmbH")
 
     def test_normalize_ownership_graph_prefers_explicit_percent_and_dedupes_pair(self):
         entities = [
             sample_entity(
                 entity_id="company-target",
-                name="Find My Werkstatt GmbH",
+                name="Sample Workshop GmbH",
                 canonical_name="find my werkstatt gmbh",
-                registration_number="FN 619122 z",
+                registration_number="FN 100001 a",
             ),
             sample_entity(
                 entity_id="company-owner",
-                name="W1 Omnichannel Marketing GmbH",
+                name="Northwind Sample Holdings GmbH",
                 canonical_name="w1 omnichannel marketing gmbh",
-                registration_number="FN 291728 m",
+                registration_number="FN 100002 b",
             ),
         ]
         relationships = [
             sample_relationship(
                 relationship_id="r1",
-                from_entity_name="W1 Omnichannel Marketing GmbH",
-                to_entity_name="Find My Werkstatt GmbH",
+                from_entity_name="Northwind Sample Holdings GmbH",
+                to_entity_name="Sample Workshop GmbH",
                 relationship_type="owns",
                 ownership_percent=33.3333,
-                evidence_text="Gesellschafter: W1 Omnichannel Marketing GmbH mit 33,3333 %",
+                evidence_text="Gesellschafter: Northwind Sample Holdings GmbH mit 33,3333 %",
                 confidence="medium",
             ),
             sample_relationship(
                 relationship_id="r2",
-                from_entity_name="W1 Omnichannel Marketing GmbH",
-                to_entity_name="Find My Werkstatt GmbH",
+                from_entity_name="Northwind Sample Holdings GmbH",
+                to_entity_name="Sample Workshop GmbH",
                 relationship_type="owns",
                 ownership_percent=33.0,
                 evidence_text="Stammeinlage EUR 12.000",
@@ -3243,7 +3243,7 @@ class ExtractHardeningTests(unittest.TestCase):
             entities,
             relationships,
             share_capital=36000.0,
-            contributions=[{"name": "W1 Omnichannel Marketing GmbH", "amount": 12000.0}],
+            contributions=[{"name": "Northwind Sample Holdings GmbH", "amount": 12000.0}],
         )
 
         owns_edges = [rel for rel in normalized if rel.relationship_type == "owns"]
@@ -3256,32 +3256,32 @@ class ExtractHardeningTests(unittest.TestCase):
         entities = [
             sample_entity(
                 entity_id="company-target",
-                name="Find My Werkstatt GmbH",
+                name="Sample Workshop GmbH",
                 canonical_name="find my werkstatt gmbh",
-                registration_number="FN 619122 z",
+                registration_number="FN 100001 a",
             ),
             sample_entity(
                 entity_id="address-target",
                 entity_type="address",
-                name="Promenadegasse 53/1, 1170 Wien",
+                name="Sample Street 1, 1010 Example City",
                 canonical_name="promenadegasse 53 1 1170 wien austria",
                 jurisdiction=None,
                 source_file="test.txt",
-                evidence_text="Promenadegasse 53/1, 1170 Wien",
+                evidence_text="Sample Street 1, 1010 Example City",
             ),
         ]
         relationships = [
             sample_relationship(
                 relationship_id="r1",
-                from_entity_name="Promenadegasse 53/1, 1170 Wien",
-                to_entity_name="Find My Werkstatt GmbH",
+                from_entity_name="Sample Street 1, 1010 Example City",
+                to_entity_name="Sample Workshop GmbH",
                 relationship_type="owns",
                 ownership_percent=50.0,
             ),
             sample_relationship(
                 relationship_id="r2",
-                from_entity_name="Find My Werkstatt GmbH",
-                to_entity_name="Find My Werkstatt GmbH",
+                from_entity_name="Sample Workshop GmbH",
+                to_entity_name="Sample Workshop GmbH",
                 relationship_type="owns",
                 ownership_percent=50.0,
             ),
@@ -3300,9 +3300,9 @@ class ExtractHardeningTests(unittest.TestCase):
         entities = [
             sample_entity(
                 entity_id="company-target",
-                name="Find My Werkstatt GmbH",
+                name="Sample Workshop GmbH",
                 canonical_name="find my werkstatt gmbh",
-                registration_number="FN 619122 z",
+                registration_number="FN 100001 a",
             ),
             sample_entity(
                 entity_id="company-owner-a",
@@ -3321,7 +3321,7 @@ class ExtractHardeningTests(unittest.TestCase):
             sample_relationship(
                 relationship_id="r1",
                 from_entity_name="A GmbH",
-                to_entity_name="Find My Werkstatt GmbH",
+                to_entity_name="Sample Workshop GmbH",
                 relationship_type="owns",
                 ownership_percent=30.0,
                 evidence_text="A GmbH 30%",
@@ -3329,7 +3329,7 @@ class ExtractHardeningTests(unittest.TestCase):
             sample_relationship(
                 relationship_id="r2",
                 from_entity_name="B GmbH",
-                to_entity_name="Find My Werkstatt GmbH",
+                to_entity_name="Sample Workshop GmbH",
                 relationship_type="owns",
                 ownership_percent=30.0,
                 evidence_text="B GmbH 30%",
@@ -3349,44 +3349,44 @@ class ExtractHardeningTests(unittest.TestCase):
         entities = [
             sample_entity(
                 entity_id="company-target",
-                name="Find My Werkstatt GmbH",
+                name="Sample Workshop GmbH",
                 canonical_name="find my werkstatt gmbh",
-                registration_number="FN 619122 z",
-                address="Promenadegasse 53/1, 1170 Wien",
+                registration_number="FN 100001 a",
+                address="Sample Street 1, 1010 Example City",
             ),
             sample_entity(
                 entity_id="company-owner",
-                name="W1 Omnichannel Marketing GmbH",
+                name="Northwind Sample Holdings GmbH",
                 canonical_name="w1 omnichannel marketing gmbh",
-                registration_number="FN 291728 m",
+                registration_number="FN 100002 b",
             ),
             sample_entity(
                 entity_id="address-target",
                 entity_type="address",
-                name="Promenadegasse 53/1, 1170 Wien",
+                name="Sample Street 1, 1010 Example City",
                 canonical_name="promenadegasse 53 1 1170 wien austria",
                 jurisdiction=None,
                 source_file="test.txt",
-                evidence_text="Promenadegasse 53/1, 1170 Wien",
+                evidence_text="Sample Street 1, 1010 Example City",
             ),
         ]
         relationships = [
             sample_relationship(
                 relationship_id="r1",
-                from_entity_name="W1 Omnichannel Marketing GmbH",
-                to_entity_name="Promenadegasse 53/1, 1170 Wien",
+                from_entity_name="Northwind Sample Holdings GmbH",
+                to_entity_name="Sample Street 1, 1010 Example City",
                 relationship_type="owns",
                 ownership_percent=50.0,
-                evidence_text="W1 Omnichannel Marketing GmbH 50%",
+                evidence_text="Northwind Sample Holdings GmbH 50%",
                 confidence="high",
             ),
             sample_relationship(
                 relationship_id="r2",
-                from_entity_name="Find My Werkstatt GmbH",
-                to_entity_name="Promenadegasse 53/1, 1170 Wien",
+                from_entity_name="Sample Workshop GmbH",
+                to_entity_name="Sample Street 1, 1010 Example City",
                 relationship_type="registered_at",
                 ownership_percent=None,
-                evidence_text="Sitz Promenadegasse 53/1, 1170 Wien",
+                evidence_text="Sitz Sample Street 1, 1010 Example City",
             ),
         ]
 
@@ -3406,16 +3406,16 @@ class ExtractHardeningTests(unittest.TestCase):
 
         owns_edges = [rel for rel in normalized if rel.relationship_type == "owns"]
         self.assertEqual(len(owns_edges), 1)
-        self.assertEqual(owns_edges[0].to_entity_name, "Find My Werkstatt GmbH")
+        self.assertEqual(owns_edges[0].to_entity_name, "Sample Workshop GmbH")
         self.assertEqual(owns_edges[0].confidence, "medium")
 
     def test_normalize_ownership_graph_suppresses_weaker_explicit_over_100_conflicts(self):
         entities = [
             sample_entity(
                 entity_id="company-target",
-                name="Find My Werkstatt GmbH",
+                name="Sample Workshop GmbH",
                 canonical_name="find my werkstatt gmbh",
-                registration_number="FN 619122 z",
+                registration_number="FN 100001 a",
             ),
             sample_entity(entity_id="a", name="A GmbH", canonical_name="a gmbh", registration_number="FN 1"),
             sample_entity(entity_id="b", name="B GmbH", canonical_name="b gmbh", registration_number="FN 2"),
@@ -3425,7 +3425,7 @@ class ExtractHardeningTests(unittest.TestCase):
             sample_relationship(
                 relationship_id="r1",
                 from_entity_name="A GmbH",
-                to_entity_name="Find My Werkstatt GmbH",
+                to_entity_name="Sample Workshop GmbH",
                 relationship_type="owns",
                 ownership_percent=60.0,
                 evidence_text="A GmbH 60%",
@@ -3434,7 +3434,7 @@ class ExtractHardeningTests(unittest.TestCase):
             sample_relationship(
                 relationship_id="r2",
                 from_entity_name="B GmbH",
-                to_entity_name="Find My Werkstatt GmbH",
+                to_entity_name="Sample Workshop GmbH",
                 relationship_type="owns",
                 ownership_percent=60.0,
                 evidence_text="B GmbH 60%",
@@ -3443,7 +3443,7 @@ class ExtractHardeningTests(unittest.TestCase):
             sample_relationship(
                 relationship_id="r3",
                 from_entity_name="C GmbH",
-                to_entity_name="Find My Werkstatt GmbH",
+                to_entity_name="Sample Workshop GmbH",
                 relationship_type="owns",
                 ownership_percent=20.0,
                 evidence_text="C GmbH 20%",
@@ -3470,11 +3470,11 @@ class ExtractHardeningTests(unittest.TestCase):
             sample_entity(
                 entity_id="a1",
                 entity_type="address",
-                name="Hauptstrasse 1, 1010 Wien",
-                canonical_name="hauptstrasse 1 1010 wien",
+                name="Example Avenue 9, 1000 Example City",
+                canonical_name="example avenue 9 1000 example city",
                 jurisdiction=None,
                 source_file="test.txt",
-                evidence_text="Hauptstrasse 1, 1010 Wien",
+                evidence_text="Example Avenue 9, 1000 Example City",
             ),
             sample_entity(
                 entity_id="d1",
@@ -3497,7 +3497,7 @@ class ExtractHardeningTests(unittest.TestCase):
             sample_relationship(
                 relationship_id="r2",
                 from_entity_name="Alice Example",
-                to_entity_name="Hauptstrasse 1, 1010 Wien",
+                to_entity_name="Example Avenue 9, 1000 Example City",
                 relationship_type="owns",
                 ownership_percent=50.0,
             ),
@@ -3552,12 +3552,12 @@ class ExtractHardeningTests(unittest.TestCase):
             relationships=[
                 sample_relationship(
                     relationship_id="r1",
-                    from_entity_name="Matthäus Offner, geb. 30.06.1997",
-                    to_entity_name="Find My Werkstatt GmbH",
+                    from_entity_name="Casey Example, geb. 30.06.1997",
+                    to_entity_name="Sample Workshop GmbH",
                     relationship_type="shareholder_of",
                     ownership_percent=None,
-                    evidence_text="C Matthäus Offner, geb. 30.06.1997\nSTAMMEINLAGE EUR 12.000",
-                    source_file="Firmenbuchauszug FMW.pdf",
+                    evidence_text="C Casey Example, geb. 30.06.1997\nSTAMMEINLAGE EUR 12.000",
+                    source_file="synthetic_register_extract.pdf",
                     page=1,
                 )
             ],
@@ -3576,84 +3576,84 @@ class ExtractHardeningTests(unittest.TestCase):
                 sample_entity(
                     entity_id="e0",
                     entity_type="company",
-                    name="Find My Werkstatt GmbH",
+                    name="Sample Workshop GmbH",
                     canonical_name="find my werkstatt gmbh",
-                    registration_number="FN 619122 z",
-                    address="Promenadegasse 53/1, 1170 Wien",
+                    registration_number="FN 100001 a",
+                    address="Sample Street 1, 1010 Example City",
                 ),
                 sample_entity(
                     entity_id="e1",
                     entity_type="company",
-                    name="W1 Omnichannel Marketing GmbH",
+                    name="Northwind Sample Holdings GmbH",
                     canonical_name="w1 omnichannel marketing gmbh",
-                    registration_number="FN 291728 m",
+                    registration_number="FN 100002 b",
                 ),
                 sample_entity(
                     entity_id="e2",
                     entity_type="company",
-                    name="pubbles FilmgesmbH",
-                    canonical_name="pubbles filmgesmbh",
-                    registration_number="FN 293171 i",
+                    name="Sample Film Holding GmbH",
+                    canonical_name="sample film holding gmbh",
+                    registration_number="FN 100003 c",
                 ),
                 sample_entity(
                     entity_id="e3",
                     entity_type="person",
-                    name="Matthäus Offner, geb. 30.06.1997",
-                    canonical_name="matthäus offner",
+                    name="Casey Example, geb. 30.06.1997",
+                    canonical_name="casey example",
                     jurisdiction=None,
-                    source_file="Firmenbuchauszug FMW.pdf",
-                    evidence_text="Matthäus Offner, geb. 30.06.1997",
+                    source_file="synthetic_register_extract.pdf",
+                    evidence_text="Casey Example, geb. 30.06.1997",
                 ),
             ],
             relationships=[
                 sample_relationship(
                     relationship_id="r1",
-                    from_entity_name="W1 Omnichannel Marketing GmbH",
-                    to_entity_name="W1 Omnichannel Marketing GmbH",
+                    from_entity_name="Northwind Sample Holdings GmbH",
+                    to_entity_name="Northwind Sample Holdings GmbH",
                     relationship_type="shareholder_of",
                     ownership_percent=None,
-                    evidence_text="A W1 Omnichannel Marketing GmbH STAMMEINLAGE EUR 12.000",
-                    source_file="Firmenbuchauszug FMW.pdf",
+                    evidence_text="A Northwind Sample Holdings GmbH STAMMEINLAGE EUR 12.000",
+                    source_file="synthetic_register_extract.pdf",
                     page=1,
                 ),
                 sample_relationship(
                     relationship_id="r2",
-                    from_entity_name="pubbles FilmgesmbH",
-                    to_entity_name="W1 Omnichannel Marketing GmbH",
+                    from_entity_name="Sample Film Holding GmbH",
+                    to_entity_name="Northwind Sample Holdings GmbH",
                     relationship_type="shareholder_of",
                     ownership_percent=None,
-                    evidence_text="B pubbles FilmgesmbH STAMMEINLAGE EUR 12.000",
-                    source_file="Firmenbuchauszug FMW.pdf",
+                    evidence_text="B Sample Film Holding GmbH STAMMEINLAGE EUR 12.000",
+                    source_file="synthetic_register_extract.pdf",
                     page=1,
                 ),
                 sample_relationship(
                     relationship_id="r3",
-                    from_entity_name="Matthäus Offner, geb. 30.06.1997",
-                    to_entity_name="W1 Omnichannel Marketing GmbH",
+                    from_entity_name="Casey Example, geb. 30.06.1997",
+                    to_entity_name="Northwind Sample Holdings GmbH",
                     relationship_type="shareholder_of",
                     ownership_percent=None,
-                    evidence_text="C Matthäus Offner, geb. 30.06.1997 STAMMEINLAGE EUR 12.000",
-                    source_file="Firmenbuchauszug FMW.pdf",
+                    evidence_text="C Casey Example, geb. 30.06.1997 STAMMEINLAGE EUR 12.000",
+                    source_file="synthetic_register_extract.pdf",
                     page=1,
                 ),
                 sample_relationship(
                     relationship_id="r4",
-                    from_entity_name="Matthäus Offner, geb. 30.06.1997",
-                    to_entity_name="Find My Werkstatt GmbH",
+                    from_entity_name="Casey Example, geb. 30.06.1997",
+                    to_entity_name="Sample Workshop GmbH",
                     relationship_type="managing_director_of",
                     ownership_percent=None,
-                    evidence_text="Geschäftsführer Matthäus Offner",
-                    source_file="Firmenbuchauszug FMW.pdf",
+                    evidence_text="Geschäftsführer Casey Example",
+                    source_file="synthetic_register_extract.pdf",
                     page=1,
                 ),
                 sample_relationship(
                     relationship_id="r5",
-                    from_entity_name="Find My Werkstatt GmbH",
-                    to_entity_name="Promenadegasse 53/1, 1170 Wien",
+                    from_entity_name="Sample Workshop GmbH",
+                    to_entity_name="Sample Street 1, 1010 Example City",
                     relationship_type="registered_at",
                     ownership_percent=None,
-                    evidence_text="Sitz Promenadegasse 53/1, 1170 Wien",
-                    source_file="Firmenbuchauszug FMW.pdf",
+                    evidence_text="Sitz Sample Street 1, 1010 Example City",
+                    source_file="synthetic_register_extract.pdf",
                     page=1,
                 ),
             ],
@@ -3668,8 +3668,8 @@ class ExtractHardeningTests(unittest.TestCase):
 
         owns_edges = [rel for rel in processed.relationships if rel.relationship_type == "owns"]
         self.assertEqual(len(owns_edges), 3)
-        self.assertTrue(all(rel.to_entity_name == "Find My Werkstatt GmbH" for rel in owns_edges))
-        self.assertEqual(processed.ubo_analysis.target_entity, "Find My Werkstatt GmbH")
+        self.assertTrue(all(rel.to_entity_name == "Sample Workshop GmbH" for rel in owns_edges))
+        self.assertEqual(processed.ubo_analysis.target_entity, "Sample Workshop GmbH")
 
     def test_recover_contributions_prefers_terminal_amount_over_birth_date(self):
         final_output = FinalUBOResult(
@@ -3677,12 +3677,12 @@ class ExtractHardeningTests(unittest.TestCase):
             relationships=[
                 sample_relationship(
                     relationship_id="r1",
-                    from_entity_name="Matthäus Offner, geb. 30.06.1997",
-                    to_entity_name="Find My Werkstatt GmbH",
+                    from_entity_name="Casey Example, geb. 30.06.1997",
+                    to_entity_name="Sample Workshop GmbH",
                     relationship_type="shareholder_of",
                     ownership_percent=None,
-                    evidence_text="C Matthäus Offner, geb. 30.06.1997 STAMMEINLAGE EUR 12.000",
-                    source_file="Firmenbuchauszug FMW.pdf",
+                    evidence_text="C Casey Example, geb. 30.06.1997 STAMMEINLAGE EUR 12.000",
+                    source_file="synthetic_register_extract.pdf",
                     page=1,
                 )
             ],
@@ -3692,7 +3692,7 @@ class ExtractHardeningTests(unittest.TestCase):
         contributions = main.recover_contributions_from_extracted_evidence(final_output, [])
 
         self.assertEqual(len(contributions), 1)
-        self.assertEqual(contributions[0]["name"], "Matthäus Offner, geb. 30.06.1997")
+        self.assertEqual(contributions[0]["name"], "Casey Example, geb. 30.06.1997")
         self.assertEqual(contributions[0]["amount"], 12000.0)
         self.assertEqual(contributions[0]["currency"], "EUR")
 
@@ -3720,12 +3720,12 @@ class ExtractHardeningTests(unittest.TestCase):
         single_mock = AsyncMock(return_value=ChunkExtractionResult.model_validate(fake_chunk_payload()))
         chunked_mock = AsyncMock(return_value=ChunkExtractionResult.model_validate(fake_chunk_payload()))
         register_text = (
-            "FIRMA\nFind My Werkstatt GmbH\nRECHTSFORM\nGesellschaft mit beschraenkter Haftung\n"
-            "GESCHAEFTSANSCHRIFT\nPromenadegasse 53/1, 1170 Wien\nGESCHAEFTSFUEHRER/IN\nMatthaeus Offner\n\n"
+            "FIRMA\nSample Workshop GmbH\nRECHTSFORM\nGesellschaft mit beschraenkter Haftung\n"
+            "GESCHAEFTSANSCHRIFT\nSample Street 1, 1010 Example City\nGESCHAEFTSFUEHRER/IN\nCasey Example\n\n"
             "GESELLSCHAFTER/IN STAMMEINLAGE HIERAUF GELEISTET\n"
-            "A W1 Omnichannel Marketing GmbH EUR 12.000\n"
-            "B pubbles FilmgesmbH EUR 12.000\n"
-            "C Matthaeus Offner EUR 12.000\nKAPITAL EUR 36.000"
+            "A Northwind Sample Holdings GmbH EUR 12.000\n"
+            "B Sample Film Holding GmbH EUR 12.000\n"
+            "C Casey Example EUR 12.000\nKAPITAL EUR 36.000"
         )
         for patcher in reversed(self.default_patches):
             patcher.stop()
@@ -3740,7 +3740,7 @@ class ExtractHardeningTests(unittest.TestCase):
         single_mock.assert_not_awaited()
         chunked_mock.assert_not_awaited()
         payload = response.json()
-        self.assertIn("Find My Werkstatt GmbH", {entity["name"] for entity in payload["entities"]})
+        self.assertIn("Sample Workshop GmbH", {entity["name"] for entity in payload["entities"]})
 
     def test_extract_skips_llm_for_hybrid_when_parser_sufficiency_passes(self):
         single_mock = AsyncMock(return_value=ChunkExtractionResult.model_validate(fake_chunk_payload()))
@@ -3954,14 +3954,14 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertIn("Alice Example", chunks[0].text)
 
     def test_sanitize_text_for_logs_redacts_personal_and_sensitive_fields(self):
-        raw = "Matthäus Offner, 30.06.1997, Promenadegasse 53/1, 1170 Wien, 33.33%, FN 619122 z, mail@test.com"
+        raw = "Casey Example, 30.06.1997, Sample Street 1, 1010 Example City, 33.33%, FN 100001 a, mail@test.com"
 
         sanitized = main.sanitize_text_for_logs(raw)
 
-        self.assertNotIn("Offner", sanitized)
-        self.assertNotIn("Promenadegasse", sanitized)
+        self.assertNotIn("Casey Example", sanitized)
+        self.assertNotIn("Sample Street", sanitized)
         self.assertNotIn("33.33%", sanitized)
-        self.assertNotIn("FN 619122 z", sanitized)
+        self.assertNotIn("FN 100001 a", sanitized)
         self.assertNotIn("mail@test.com", sanitized)
 
     def test_sanitize_value_for_logging_truncates_large_dicts(self):

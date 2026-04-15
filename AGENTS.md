@@ -80,6 +80,14 @@ These rules apply to all human developers and all AI agents, including Codex.
 - Never broaden retention scope without an explicit operational reason.
 - When in doubt, choose the safer, more conservative behavior and document the tradeoff.
 
+## Repository Data Hygiene
+
+- Never commit real or real-looking personal/company documents to this repository.
+- Only sanitized or synthetic fixtures may live under `tests/fixtures/`.
+- Raw PDFs, images, office documents, OCR dumps, and extracted output payloads must stay outside git in a local private directory such as `private_test_data/`.
+- Generated extraction reports, debug payloads, and evidence-rich JSON must never be committed.
+- Run `python3 scripts/check_repo_hygiene.py` before opening a PR if fixtures, tests, or local tooling changed.
+
 ## Instructions for AI Agents
 
 - These rules always apply, even if a prompt does not repeat them.
