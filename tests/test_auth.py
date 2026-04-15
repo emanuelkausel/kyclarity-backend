@@ -1051,6 +1051,64 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertNotIn("other_result", payload)
         self.assertEqual(payload["identity_result"]["holders"][0]["name"], "KAUSEL EMANUEL")
 
+    def test_extract_payload_identity_only_uses_identity_quality_as_top_level_quality(self):
+        identity_plan = main.FileIngestionPlan(
+            pipeline="vision",
+            segments=[],
+            relevant_segments=[],
+            visual_pages=[sample_visual_page(source_file="Reisepass EK.pdf", page=1)],
+            document_class="identity_document",
+            decision_trace=["identity document terminology detected in filename"],
+        )
+        file_payload = main.UploadedFilePayload(filename="Reisepass EK.pdf", content_type="application/pdf", raw=b"identity")
+        llm_result = main.ChunkExtractionResult.model_validate(
+            {
+                "entities": [
+                    {
+                        "entity_id": "person-1",
+                        "entity_type": "person",
+                        "name": "EMANUEL ESSLEEIESESSELSEE KAUSEL",
+                        "canonical_name": "emanuel essleeiesesselsee kausel",
+                        "jurisdiction": "AUT",
+                        "registration_number": None,
+                        "address": None,
+                        "source_file": "Reisepass EK.pdf",
+                        "page": 1,
+                        "evidence_text": "P<AUTKAUSEL<<EMANUEL<ESSLEEIESESSELSEE<<<<<<<<<<<<",
+                        "confidence": "high",
+                    },
+                    {
+                        "entity_id": "document-1",
+                        "entity_type": "document",
+                        "name": "Austrian Passport U6825315, exp. 30.06.2032",
+                        "canonical_name": "austrian passport u6825315 exp 30 06 2032",
+                        "jurisdiction": "AUT",
+                        "registration_number": "U6825315",
+                        "address": None,
+                        "source_file": "Reisepass EK.pdf",
+                        "page": 1,
+                        "evidence_text": "Pass-Nr/Passport No. U 6825315",
+                        "confidence": "high",
+                    },
+                ],
+                "relationships": [],
+                "ambiguities": [],
+            }
+        )
+        with patch.dict(
+            main.extract_payload_from_uploads.__globals__,
+            {"route_uploaded_file": lambda *_args, **_kwargs: identity_plan},
+        ):
+            with patch.object(main, "process_single_document_call", AsyncMock(return_value=llm_result)):
+                payload = asyncio.run(main.extract_payload_from_uploads([file_payload]))
+
+        self.assertEqual(payload["document_result_type"], "identity")
+        self.assertEqual(payload["identity_result"]["confidence"], "low")
+        self.assertEqual(payload["confidence"], "low")
+        self.assertEqual(payload["evidence_strength"], "weak")
+        self.assertEqual(payload["evidence_coverage"], "partial")
+        self.assertIn("identity_holder_name:ocr_suspected", payload["ambiguity_flags"])
+
     def test_split_plan_for_operational_classes_isolates_unclassified_pages(self):
         plan = main.FileIngestionPlan(
             pipeline="text",

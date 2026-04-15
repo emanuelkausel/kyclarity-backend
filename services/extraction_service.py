@@ -1590,11 +1590,20 @@ async def extract_payload_from_uploads(file_payloads: list) -> dict[str, Any]:
         identity_payload["evidence_strength"] = identity_payload["quality"]["evidence_strength"]
         identity_payload["evidence_coverage"] = identity_payload["quality"]["evidence_coverage"]
         identity_payload["ambiguity_flags"] = identity_payload["quality"]["ambiguity_flags"]
-    payload["quality"] = _merge_quality_flags(
-        payload.get("quality"),
-        degraded=payload.get("degraded"),
-        processing_errors=processing_errors,
-    )
+    if identity_payload is not None and not corporate_payload and not other_payload:
+        payload["quality"] = dict(identity_payload["quality"])
+        if payload.get("degraded"):
+            payload["quality"] = _merge_quality_flags(
+                payload["quality"],
+                degraded=payload.get("degraded"),
+                processing_errors=processing_errors,
+            )
+    else:
+        payload["quality"] = _merge_quality_flags(
+            payload.get("quality"),
+            degraded=payload.get("degraded"),
+            processing_errors=processing_errors,
+        )
     payload["confidence"] = payload["quality"]["confidence"]
     payload["degraded_mode"] = payload["quality"]["degraded_mode"]
     payload["evidence_strength"] = payload["quality"]["evidence_strength"]
