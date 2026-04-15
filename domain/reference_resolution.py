@@ -31,9 +31,15 @@ def entity_resolution_aliases(entity: Entity) -> set[str]:
         stripped_canonical = strip_person_birth_details(strip_person_titles(entity.canonical_name))
         aliases.add(canonicalize_name(stripped_name))
         aliases.add(canonicalize_name(stripped_canonical))
+        if entity.evidence_text:
+            stripped_evidence = strip_person_birth_details(strip_person_titles(entity.evidence_text))
+            aliases.add(canonicalize_name(stripped_evidence))
+            aliases.add(normalize_relationship_endpoint_name(stripped_evidence))
     if entity.entity_type == "company":
         aliases.add(normalize_company_suffixes(canonicalize_name(entity.name)))
         aliases.add(normalize_company_suffixes(canonicalize_name(entity.canonical_name)))
+        if entity.evidence_text:
+            aliases.add(normalize_company_suffixes(canonicalize_name(entity.evidence_text)))
         if entity.registration_number:
             aliases.add(canonicalize_name(entity.registration_number))
     if entity.address:

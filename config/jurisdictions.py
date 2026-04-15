@@ -103,6 +103,16 @@ PERSON_TITLE_PATTERN = re.compile(
 )
 
 
+def transliterate_text(text: str | None) -> str:
+    raw = (text or "").lower()
+    return (
+        raw.replace("ä", "ae")
+        .replace("ö", "oe")
+        .replace("ü", "ue")
+        .replace("ß", "ss")
+    )
+
+
 def all_legal_forms() -> tuple[str, ...]:
     """Return all known legal forms in longest-first order for regex stability."""
 
@@ -122,6 +132,24 @@ def build_legal_form_pattern() -> re.Pattern[str]:
 
 
 LEGAL_FORM_PATTERN = build_legal_form_pattern()
+ATTACHED_LEGAL_FORM_SUFFIXES = tuple(
+    sorted(
+        {
+            transliterated
+            for transliterated in (
+                re.sub(r"[^a-z0-9]+", "", transliterate_text(form))
+                for form in all_legal_forms()
+            )
+            if len(transliterated) >= 4
+        },
+        key=len,
+        reverse=True,
+    )
+)
+OCR_LEGAL_FORM_VARIANT_PATTERN = re.compile(
+    r"(?:gmb[hirtl1]|gesmb[hritl1]|mb[hirtl1])$",
+    re.I,
+)
 
 
 def strip_person_titles(name: str | None) -> str:
@@ -134,7 +162,27 @@ def detect_legal_form(text: str | None) -> str | None:
     if not text:
         return None
     match = LEGAL_FORM_PATTERN.search(text)
-    return match.group(0) if match else None
+    if match:
+        return match.group(0)
+
+    # OCR-heavy register scans often glue the legal form to the company stem
+    # ("FilmGesmbH") or flip the final suffix character ("Gmbit", "GesmbR").
+    # Recognize those narrow end-of-token variants so company/person typing does
+    # not collapse on scanned shareholder rows.
+    tokens = [
+        re.sub(r"[^a-z0-9]+", "", transliterate_text(part))
+        for part in re.split(r"\s+", text)
+        if part
+    ]
+    for token in tokens:
+        if len(token) < 6:
+            continue
+        if OCR_LEGAL_FORM_VARIANT_PATTERN.search(token):
+            return token[-5:]
+        for suffix in ATTACHED_LEGAL_FORM_SUFFIXES:
+            if token.endswith(suffix) and len(token) > len(suffix):
+                return suffix
+    return None
 
 
 def extract_registration_number_with_jurisdiction(text: str | None) -> tuple[str | None, str | None]:

@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import unittest
 
+from config.runtime import DocumentSegment, FileIngestionPlan
 from domain.deduplication import deduplicate_entities
 from schemas import Entity, Relationship
+from services.postprocess_service import build_response_payload, post_process_final_output
+from services.routing_service import build_deterministic_document_facts
 from services.ubo_service import build_ubo_analysis
+from schemas import FinalUBOResult
 
 
 class AccuracyRegressionTests(unittest.TestCase):
@@ -85,6 +89,73 @@ class AccuracyRegressionTests(unittest.TestCase):
         self.assertEqual(len(analysis.ubo_list), 1)
         self.assertEqual(analysis.ubo_list[0].person_name, "Nina Example")
         self.assertTrue(analysis.ubo_list[0].is_fallback_ubo)
+
+    def test_ocr_register_parser_keeps_attached_legal_forms_as_companies(self):
+        ocr_register = (
+            "JUSTIZ FIRMENBUCH FB FN 10001 a "
+            "FIRMA 1 Sample Repair GmbH "
+            "RECHTSFORM 1 Gesellschaft mit beschränkter Haftung "
+            "GESCHÄFTSFÜHRER/IN (handelsrechtlich) Jordan Example, geb. 30.06.1997 1 vertritt seit 18.01.2024 selbständig "
+            "GESELLSCHAFTER/IN STAMMEINLAGE HIERAUF GELEISTET "
+            "A W1 Marketing Gmbit EUR 12.000 "
+            "B pubbles FilmgesmbR EUR 12.000 "
+            "C Jordan Exampel, geb. 30.06.1997 EUR 12.000 "
+            "Summen EUR 36.000"
+        )
+        plan = FileIngestionPlan(
+            pipeline="vision",
+            segments=[DocumentSegment(source_file="synthetic_scan.pdf", page=1, text=ocr_register)],
+            visual_pages=[],
+            relevant_segments=[DocumentSegment(source_file="synthetic_scan.pdf", page=1, text=ocr_register)],
+            document_class="shareholder_list",
+            decision_trace=["synthetic ocr register regression"],
+        )
+
+        parsed, sufficient, _notes = build_deterministic_document_facts(plan)
+
+        self.assertTrue(sufficient)
+        self.assertIsNotNone(parsed)
+        entity_types = {entity.name: entity.entity_type for entity in parsed.entities}
+        self.assertEqual(entity_types["Sample Repair GmbH"], "company")
+        self.assertTrue(any(name.startswith("W1 Marketing Gmb") for name in entity_types))
+        self.assertTrue(any(name.lower().startswith("pubbles filmgesmb") for name in entity_types))
+        self.assertTrue(all(entity_types[name] == "company" for name in entity_types if "Marketing Gmb" in name or "Filmgesmb" in name))
+        self.assertEqual(entity_types["Jordan Example"], "person")
+
+        final_output = post_process_final_output(
+            FinalUBOResult.model_validate(
+                {
+                    "entities": [entity.model_dump(mode="json") for entity in parsed.entities],
+                    "relationships": [relationship.model_dump(mode="json") for relationship in parsed.relationships],
+                    "ubo_analysis": {
+                        "target_entity": None,
+                        "methodology_version": "python-ubo-engine-v2",
+                        "ubo_list": [],
+                        "ownership_ubos": [],
+                        "foundation_ubos": [],
+                        "control_ubos": [],
+                        "fallback_ubos": [],
+                        "chains": [],
+                        "notes": [],
+                        "unresolved_ambiguities": [],
+                    },
+                }
+            ),
+            plan.segments,
+            [],
+        )
+
+        person_names = {entity.name for entity in final_output.entities if entity.entity_type == "person"}
+        self.assertEqual(person_names, {"Jordan Example"})
+
+        ubo_names = {item.person_name for item in final_output.ubo_analysis.ubo_list}
+        self.assertEqual(ubo_names, {"Jordan Example"})
+        relationship_types = {(rel.from_entity_name, rel.relationship_type) for rel in final_output.relationships}
+        self.assertIn(("Jordan Example", "managing_director_of"), relationship_types)
+
+        payload = build_response_payload(final_output)
+        payload_relationship_types = {(rel["from"], rel["type"]) for rel in payload["relationships"]}
+        self.assertIn(("Jordan Example", "owns"), payload_relationship_types)
 
 
 if __name__ == "__main__":

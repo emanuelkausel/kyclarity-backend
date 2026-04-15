@@ -34,6 +34,22 @@ def extract_embedded_date(text: str | None) -> str | None:
     return None
 
 
+def extract_birth_date_token(text: str | None) -> str | None:
+    """Prefer dates explicitly tied to birth markers over incidental event dates."""
+
+    if not text:
+        return None
+    match = re.search(r"\bgeb\.?\s*(\d{2})[./-](\d{2})[./-](\d{4})\b", text, re.I)
+    if match:
+        day, month, year = match.groups()
+        return f"{year}_{month}_{day}"
+    match = re.search(r"\bgeboren\s+am\s+(\d{2})[./-](\d{2})[./-](\d{4})\b", text, re.I)
+    if match:
+        day, month, year = match.groups()
+        return f"{year}_{month}_{day}"
+    return None
+
+
 def slugify_identifier(text: str | None) -> str:
     normalized = canonicalize_name(text or "")
     normalized = re.sub(r"[^a-z0-9]+", "_", normalized).strip("_")
@@ -44,6 +60,7 @@ def person_birth_token(entity: Entity) -> str:
     return (
         extract_embedded_date(entity.name)
         or extract_embedded_date(entity.canonical_name)
+        or extract_birth_date_token(entity.evidence_text)
         or extract_embedded_date(entity.evidence_text)
         or ""
     )
@@ -65,7 +82,7 @@ def is_likely_ocr_person_name_variant(a: Entity, b: Entity) -> bool:
     if a_last == b_last:
         return True
     similarity = difflib.SequenceMatcher(None, a_last, b_last).ratio()
-    return similarity >= 0.88 and abs(len(a_last) - len(b_last)) <= 1
+    return similarity >= 0.83 and abs(len(a_last) - len(b_last)) <= 1
 
 
 def entity_merge_priority(entity: Entity) -> tuple[int, int, int, int, int]:

@@ -585,6 +585,19 @@ def parse_management_names(segments: list[DocumentSegment]) -> list[tuple[str, s
         in_management_block = False
         for line in lines:
             normalized_line = transliterate_text(line)
+            inline_match = re.search(
+                r"\b(?:geschaeftsfuehrer|gesch[aä]ftsf[üu]hrer|director|vorstand|board member)\b"
+                r".{0,32}?\b(?P<name>[A-ZÄÖÜ][A-Za-zÄÖÜäöüß.-]+(?:\s+[A-ZÄÖÜ][A-Za-zÄÖÜäöüß.-]+)+)"
+                r"(?:,\s*geb\.?\s*\d{2}\.\d{2}\.\d{4})?",
+                line,
+                re.I,
+            )
+            if inline_match:
+                inline_name = normalize_whitespace(inline_match.group("name"))
+                normalized = canonicalize_name(strip_person_birth_details(strip_person_titles(inline_name)))
+                if normalized and normalized not in seen:
+                    recovered.append((inline_name, line, segment.page))
+                    seen.add(normalized)
             if re.match(
                 r"^(?:\d+\s+)?(geschaeftsfuehrer|gesch[aä]ftsf[üu]hrer|director|vorstand|board member)\b",
                 normalized_line,

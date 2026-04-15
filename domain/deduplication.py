@@ -138,7 +138,7 @@ def person_names_conflict(a: Entity, b: Entity) -> bool:
     b_birth = person_birth_token(b)
     if a_birth and b_birth and a_birth != b_birth:
         return True
-    if (a_birth or b_birth) and tokens_match_loosely(a_base[-1], b_base[-1], min_ratio=0.84):
+    if (a_birth or b_birth) and tokens_match_loosely(a_base[-1], b_base[-1], min_ratio=0.83):
         return False
     if a_base[-1] != b_base[-1]:
         return True
@@ -182,7 +182,7 @@ def should_deduplicate_entity_pair(a: Entity, b: Entity) -> bool:
             return False
         same_first_name = bool(a_tokens and b_tokens and a_tokens[0] == b_tokens[0])
         loose_last_name_match = bool(
-            a_tokens and b_tokens and tokens_match_loosely(a_tokens[-1], b_tokens[-1], min_ratio=0.84)
+            a_tokens and b_tokens and tokens_match_loosely(a_tokens[-1], b_tokens[-1], min_ratio=0.83)
         )
         birth_compatible = not (a_birth and b_birth and a_birth != b_birth)
         return (
