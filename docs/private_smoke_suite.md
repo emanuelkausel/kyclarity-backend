@@ -204,9 +204,15 @@ The runner intentionally prints only:
 - failed check types
 - upstream availability state and coarse failure type
 - aggregate counts
+- result classification (`pass`, `content_fail`, `availability_fail`, `inconclusive`)
+- degraded / retry-used signals
 
 It does not print raw document text, full extracted payloads, or per-entity
 diffs. Keep any written summaries in ignored local directories.
+
+See also: [upstream_robustness.md](./upstream_robustness.md) for the upstream
+failure taxonomy and degraded-outcome model used by the smoke and release
+checks.
 
 ## Recommended Workflow
 

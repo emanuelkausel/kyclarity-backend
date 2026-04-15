@@ -62,6 +62,16 @@ class _LazyOpenAIClientProxy:
 
 client = _LazyOpenAIClientProxy()
 
+FAILURE_CATEGORY_AVAILABILITY = "availability_failure"
+FAILURE_CATEGORY_TIMEOUT = "timeout"
+FAILURE_CATEGORY_RATE_LIMIT = "rate_limit"
+FAILURE_CATEGORY_PROVIDER_TRANSIENT = "transient_provider_error"
+FAILURE_CATEGORY_MALFORMED_RESPONSE = "malformed_response"
+FAILURE_CATEGORY_CONTENT = "content_insufficiency"
+FAILURE_CATEGORY_MINIMIZATION = "minimization_starvation"
+FAILURE_CATEGORY_PREPROCESSING = "local_preprocessing_failure"
+FAILURE_CATEGORY_UNKNOWN = "unknown_failure"
+
 upstream_health_state: dict[str, dict[str, Any]] = defaultdict(
     lambda: {
         "reachable": True,
@@ -89,6 +99,11 @@ class UpstreamServiceError(HTTPException):
         upstream_status_code: int | None = None,
         model: str | None = None,
         retry_attempt: int | None = None,
+        failure_category: str = FAILURE_CATEGORY_UNKNOWN,
+        retryable: bool = False,
+        execution_mode: str | None = None,
+        timeout_profile: str | None = None,
+        partial_result: Any | None = None,
     ) -> None:
         super().__init__(status_code=status_code, detail=message)
         self.stage = stage
@@ -98,6 +113,11 @@ class UpstreamServiceError(HTTPException):
         self.upstream_status_code = upstream_status_code
         self.model = model
         self.retry_attempt = retry_attempt
+        self.failure_category = failure_category
+        self.retryable = retryable
+        self.execution_mode = execution_mode
+        self.timeout_profile = timeout_profile
+        self.partial_result = partial_result
 
 
 def sanitize_upstream_details(raw: Any) -> str:
@@ -228,6 +248,10 @@ def serialize_processing_error(exc: Exception, *, default_stage: str) -> dict[st
             "upstream_status_code": exc.upstream_status_code,
             "model": exc.model,
             "retry_attempt": exc.retry_attempt,
+            "failure_category": exc.failure_category,
+            "retryable": exc.retryable,
+            "execution_mode": exc.execution_mode,
+            "timeout_profile": exc.timeout_profile,
         }
     if isinstance(exc, HTTPException):
         return {
@@ -235,12 +259,16 @@ def serialize_processing_error(exc: Exception, *, default_stage: str) -> dict[st
             "message": str(exc.detail),
             "stage": default_stage,
             "type": "http_error",
+            "failure_category": FAILURE_CATEGORY_UNKNOWN,
+            "retryable": False,
         }
     return {
         "code": "processing_error",
         "message": "Document processing failed.",
         "stage": default_stage,
         "type": exc.__class__.__name__,
+        "failure_category": FAILURE_CATEGORY_UNKNOWN,
+        "retryable": False,
     }
 
 

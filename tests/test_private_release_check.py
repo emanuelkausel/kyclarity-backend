@@ -83,6 +83,10 @@ class PrivateReleaseCheckTests(unittest.TestCase):
                             "document_result_type": "corporate",
                             "upstream_failure": False,
                             "upstream_failure_types": [],
+                            "processing_failure_categories": [],
+                            "degraded": False,
+                            "retry_used": False,
+                            "result_classification": "pass",
                         }
                     ],
                 }
@@ -105,6 +109,7 @@ class PrivateReleaseCheckTests(unittest.TestCase):
             self.assertEqual(summary["cases_passed"], 3)
             self.assertTrue(summary["release_ready"])
             self.assertEqual([run["label"] for run in summary["runs"]], ["baseline", "upstream_case_a", "upstream_case_b"])
+            self.assertEqual(summary["result_classifications"], {"pass": 3})
 
     def test_release_check_can_stay_local_only(self):
         dataset = {
@@ -170,6 +175,10 @@ class PrivateReleaseCheckTests(unittest.TestCase):
                             "document_result_type": "corporate",
                             "upstream_failure": False,
                             "upstream_failure_types": [],
+                            "processing_failure_categories": [],
+                            "degraded": False,
+                            "retry_used": False,
+                            "result_classification": "pass",
                         }
                     ],
                 }
@@ -183,4 +192,3 @@ class PrivateReleaseCheckTests(unittest.TestCase):
             self.assertEqual(calls, [(None, False, None)])
             self.assertEqual(summary["cases_total"], 1)
             self.assertEqual([run["label"] for run in summary["runs"]], ["baseline"])
-

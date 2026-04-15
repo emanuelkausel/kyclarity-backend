@@ -67,6 +67,14 @@ from services.cache_service import (
 from services.ingestion_service import route_uploaded_file
 from services.job_service import purge_expired_jobs
 from services.openai_service import (
+    FAILURE_CATEGORY_AVAILABILITY,
+    FAILURE_CATEGORY_CONTENT,
+    FAILURE_CATEGORY_MALFORMED_RESPONSE,
+    FAILURE_CATEGORY_MINIMIZATION,
+    FAILURE_CATEGORY_PREPROCESSING,
+    FAILURE_CATEGORY_PROVIDER_TRANSIENT,
+    FAILURE_CATEGORY_RATE_LIMIT,
+    FAILURE_CATEGORY_TIMEOUT,
     UpstreamServiceError,
     calculate_retry_delay,
     client,
@@ -92,6 +100,100 @@ from services.routing_service import (
     split_plan_for_operational_classes,
 )
 from services.upload_service import read_upload_bytes, validate_upload
+
+
+def _build_upstream_task_profile(*, pipeline: str, strategy: str, has_visual_pages: bool) -> dict[str, Any]:
+    """Tune retries/timeouts by task shape instead of one global upstream policy."""
+
+    if has_visual_pages:
+        return {
+            "timeout_seconds": max(OPENAI_TIMEOUT_SECONDS, 90),
+            "max_transport_retries": 1,
+            "max_validation_retries": 0,
+            "timeout_profile": "multimodal_conservative",
+            "execution_mode": "sequential_multimodal" if strategy == "single_call" else "grouped_multimodal",
+        }
+    if strategy == "chunked":
+        return {
+            "timeout_seconds": min(max(OPENAI_TIMEOUT_SECONDS, 45), 75),
+            "max_transport_retries": 1,
+            "max_validation_retries": 1,
+            "timeout_profile": "chunked_text",
+            "execution_mode": "bounded_parallel_chunks",
+        }
+    return {
+        "timeout_seconds": min(max(OPENAI_TIMEOUT_SECONDS, 45), 75),
+        "max_transport_retries": OPENAI_MAX_RETRIES,
+        "max_validation_retries": 1,
+        "timeout_profile": "single_text",
+        "execution_mode": "single_call",
+    }
+
+
+def _build_local_processing_error(
+    *,
+    error_type: str,
+    message: str,
+    stage: str,
+    failure_category: str,
+    execution_mode: str | None = None,
+    timeout_profile: str | None = None,
+) -> dict[str, Any]:
+    return {
+        "code": "processing_error",
+        "message": message,
+        "stage": stage,
+        "type": error_type,
+        "failure_category": failure_category,
+        "retryable": False,
+        "execution_mode": execution_mode,
+        "timeout_profile": timeout_profile,
+    }
+
+
+def _merge_chunk_results(results: list[ChunkExtractionResult]) -> ChunkExtractionResult:
+    return ChunkExtractionResult(
+        entities=[entity for result in results for entity in result.entities],
+        relationships=[relationship for result in results for relationship in result.relationships],
+        ambiguities=[ambiguity for result in results for ambiguity in result.ambiguities],
+    )
+
+
+def _append_partial_result(
+    *,
+    result: ChunkExtractionResult | None,
+    deterministic_result: ChunkExtractionResult | None,
+    operational_class: str,
+    corporate_results: list[ChunkExtractionResult],
+    other_results: list[ChunkExtractionResult],
+    identity_results: list[ChunkExtractionResult],
+) -> None:
+    combined_result = result
+    if deterministic_result is not None and combined_result is not None:
+        combined_result = ChunkExtractionResult.model_validate(
+            {
+                "entities": [
+                    *[entity.model_dump(mode="json") for entity in deterministic_result.entities],
+                    *[entity.model_dump(mode="json") for entity in combined_result.entities],
+                ],
+                "relationships": [
+                    *[relationship.model_dump(mode="json") for relationship in deterministic_result.relationships],
+                    *[relationship.model_dump(mode="json") for relationship in combined_result.relationships],
+                ],
+                "ambiguities": [*deterministic_result.ambiguities, *combined_result.ambiguities],
+            }
+        )
+    elif combined_result is None:
+        combined_result = deterministic_result
+
+    if combined_result is None:
+        return
+    if operational_class == "identity":
+        identity_results.append(combined_result)
+    elif operational_class == "corporate":
+        corporate_results.append(combined_result)
+    else:
+        other_results.append(combined_result)
 
 
 def _include_source_metadata() -> bool:
@@ -146,6 +248,10 @@ def call_openai_structured(
     schema_model: type[BaseModel],
     schema_name: str,
     step: str,
+    timeout_seconds: float,
+    max_transport_retries: int,
+    timeout_profile: str,
+    execution_mode: str,
 ) -> str:
     """Perform one structured Responses API call with retry/backoff and rich diagnostics."""
 
@@ -154,14 +260,14 @@ def call_openai_structured(
     payload_size = estimate_payload_size(input_payload)
     last_exc: Exception | None = None
 
-    for attempt in range(OPENAI_MAX_RETRIES + 1):
+    for attempt in range(max_transport_retries + 1):
         started = time.perf_counter()
         try:
             request_kwargs = {
                 "model": OPENAI_MODEL,
                 "service_tier": OPENAI_SERVICE_TIER,
                 "temperature": 0,
-                "timeout": max(OPENAI_TIMEOUT_SECONDS, 60),
+                "timeout": timeout_seconds,
                 "instructions": instructions,
                 "input": input_payload,
                 "text": {"format": build_json_schema(schema_model, schema_name)},
@@ -186,6 +292,7 @@ def call_openai_structured(
                 payload_size=payload_size,
                 response_status=200,
                 attempt=attempt + 1,
+                details={"timeout_profile": timeout_profile, "execution_mode": execution_mode},
             )
             return raw
         except APITimeoutError as exc:
@@ -201,7 +308,7 @@ def call_openai_structured(
                 logging.ERROR,
                 "Upstream timeout",
                 step=step,
-                status="retrying" if attempt < OPENAI_MAX_RETRIES else "failed",
+                status="retrying" if attempt < max_transport_retries else "failed",
                 error_type=type(exc).__name__,
                 duration_ms=duration_ms,
                 upstream_service=upstream_service,
@@ -211,7 +318,7 @@ def call_openai_structured(
                 details="OpenAI request timed out.",
                 exc_info=True,
             )
-            if attempt < OPENAI_MAX_RETRIES:
+            if attempt < max_transport_retries:
                 time.sleep(calculate_retry_delay(attempt))
                 continue
             raise UpstreamServiceError(
@@ -224,6 +331,10 @@ def call_openai_structured(
                 upstream_status_code=504,
                 model=OPENAI_MODEL,
                 retry_attempt=attempt + 1,
+                failure_category=FAILURE_CATEGORY_TIMEOUT,
+                retryable=False,
+                execution_mode=execution_mode,
+                timeout_profile=timeout_profile,
             ) from exc
         except APIConnectionError as exc:
             last_exc = exc
@@ -238,7 +349,7 @@ def call_openai_structured(
                 logging.ERROR,
                 "Upstream connection failure",
                 step=step,
-                status="retrying" if attempt < OPENAI_MAX_RETRIES else "failed",
+                status="retrying" if attempt < max_transport_retries else "failed",
                 error_type=type(exc).__name__,
                 duration_ms=duration_ms,
                 upstream_service=upstream_service,
@@ -248,7 +359,7 @@ def call_openai_structured(
                 details="OpenAI connection error.",
                 exc_info=True,
             )
-            if attempt < OPENAI_MAX_RETRIES:
+            if attempt < max_transport_retries:
                 time.sleep(calculate_retry_delay(attempt))
                 continue
             raise UpstreamServiceError(
@@ -261,6 +372,10 @@ def call_openai_structured(
                 upstream_status_code=503,
                 model=OPENAI_MODEL,
                 retry_attempt=attempt + 1,
+                failure_category=FAILURE_CATEGORY_AVAILABILITY,
+                retryable=True,
+                execution_mode=execution_mode,
+                timeout_profile=timeout_profile,
             ) from exc
         except APIStatusError as exc:
             last_exc = exc
@@ -284,7 +399,7 @@ def call_openai_structured(
                 step=step,
                 status=(
                     "retrying"
-                    if attempt < OPENAI_MAX_RETRIES and (status_code >= 500 or is_rate_limited)
+                    if attempt < max_transport_retries and (status_code >= 500 or is_rate_limited)
                     else "failed"
                 ),
                 error_type=type(exc).__name__,
@@ -296,7 +411,7 @@ def call_openai_structured(
                 details=details,
                 exc_info=True,
             )
-            if attempt < OPENAI_MAX_RETRIES and (status_code >= 500 or is_rate_limited):
+            if attempt < max_transport_retries and (status_code >= 500 or is_rate_limited):
                 time.sleep(calculate_retry_delay(attempt))
                 continue
             raise UpstreamServiceError(
@@ -313,6 +428,14 @@ def call_openai_structured(
                 upstream_status_code=status_code,
                 model=OPENAI_MODEL,
                 retry_attempt=attempt + 1,
+                failure_category=(
+                    FAILURE_CATEGORY_RATE_LIMIT
+                    if is_rate_limited
+                    else (FAILURE_CATEGORY_PROVIDER_TRANSIENT if status_code >= 500 else FAILURE_CATEGORY_MALFORMED_RESPONSE)
+                ),
+                retryable=is_rate_limited or status_code >= 500,
+                execution_mode=execution_mode,
+                timeout_profile=timeout_profile,
             ) from exc
         except OpenAIError as exc:
             last_exc = exc
@@ -348,6 +471,10 @@ def call_openai_structured(
                 upstream_status_code=502,
                 model=OPENAI_MODEL,
                 retry_attempt=attempt + 1,
+                failure_category=FAILURE_CATEGORY_PROVIDER_TRANSIENT,
+                retryable=False,
+                execution_mode=execution_mode,
+                timeout_profile=timeout_profile,
             ) from exc
         except ValueError as exc:
             last_exc = exc
@@ -383,6 +510,10 @@ def call_openai_structured(
                 upstream_status_code=502,
                 model=OPENAI_MODEL,
                 retry_attempt=attempt + 1,
+                failure_category=FAILURE_CATEGORY_MALFORMED_RESPONSE,
+                retryable=False,
+                execution_mode=execution_mode,
+                timeout_profile=timeout_profile,
             ) from exc
 
     raise UpstreamServiceError(
@@ -394,7 +525,11 @@ def call_openai_structured(
         details=str(last_exc) if last_exc else "Unknown upstream failure.",
         upstream_status_code=502,
         model=OPENAI_MODEL,
-        retry_attempt=OPENAI_MAX_RETRIES + 1,
+        retry_attempt=max_transport_retries + 1,
+        failure_category=FAILURE_CATEGORY_PROVIDER_TRANSIENT,
+        retryable=False,
+        execution_mode=execution_mode,
+        timeout_profile=timeout_profile,
     ) from last_exc
 
 
@@ -417,6 +552,11 @@ async def retry_openai_call(
     schema_name: str,
     step: str,
     cache_scope: str,
+    timeout_seconds: float,
+    max_transport_retries: int,
+    max_validation_retries: int,
+    timeout_profile: str,
+    execution_mode: str,
 ) -> BaseModel:
     if cache_scope.startswith("identity"):
         raw = await run_in_threadpool(
@@ -426,6 +566,10 @@ async def retry_openai_call(
             schema_model=schema,
             schema_name=schema_name,
             step=step,
+            timeout_seconds=timeout_seconds,
+            max_transport_retries=max_transport_retries,
+            timeout_profile=timeout_profile,
+            execution_mode=execution_mode,
         )
         return validate_structured_payload(raw, schema, step=step)
     cache_key = build_extraction_cache_key(
@@ -437,7 +581,7 @@ async def retry_openai_call(
     current_input = input_payload
     last_exc: Exception | None = None
 
-    for attempt in range(OPENAI_MAX_RETRIES + 1):
+    for attempt in range(max_validation_retries + 1):
         raw = await run_in_threadpool(
             call_openai_structured,
             instructions=instructions,
@@ -445,6 +589,10 @@ async def retry_openai_call(
             schema_model=schema,
             schema_name=schema_name,
             step=step,
+            timeout_seconds=timeout_seconds,
+            max_transport_retries=max_transport_retries,
+            timeout_profile=timeout_profile,
+            execution_mode=execution_mode,
         )
         try:
             validated = validate_structured_payload(raw, schema, step=step)
@@ -456,13 +604,17 @@ async def retry_openai_call(
                 logging.WARNING,
                 f"Structured validation failed on attempt {attempt + 1}: {str(exc)}",
                 step=f"{step}_validate",
-                status="retrying" if attempt < OPENAI_MAX_RETRIES else "failed",
+                status="retrying" if attempt < max_validation_retries else "failed",
                 error_type=type(exc).__name__,
                 upstream_service="openai",
                 attempt=attempt + 1,
-                details=str(exc),
+                details={
+                    "reason": str(exc),
+                    "timeout_profile": timeout_profile,
+                    "execution_mode": execution_mode,
+                },
             )
-            if attempt >= OPENAI_MAX_RETRIES:
+            if attempt >= max_validation_retries:
                 break
             retry_note = (
                 "Retry instruction: The previous output failed schema validation. "
@@ -485,7 +637,11 @@ async def retry_openai_call(
         details=str(last_exc) if last_exc else "Structured validation failed.",
         upstream_status_code=502,
         model=OPENAI_MODEL,
-        retry_attempt=OPENAI_MAX_RETRIES + 1,
+        retry_attempt=max_validation_retries + 1,
+        failure_category=FAILURE_CATEGORY_MALFORMED_RESPONSE,
+        retryable=False,
+        execution_mode=execution_mode,
+        timeout_profile=timeout_profile,
     ) from last_exc
 
 
@@ -503,6 +659,11 @@ async def llm_process_chunk(chunk) -> ChunkExtractionResult:
         f"{chunk.text}"
     )
     user_content = privacy_transform_text_for_upstream(user_content)
+    task_profile = _build_upstream_task_profile(
+        pipeline="text",
+        strategy="chunked",
+        has_visual_pages=False,
+    )
     result = await retry_openai_call(
         instructions=select_extraction_prompt(has_text=True, has_visual_pages=False),
         input_payload=user_content,
@@ -510,6 +671,11 @@ async def llm_process_chunk(chunk) -> ChunkExtractionResult:
         schema_name="chunk_extraction_result",
         step="llm_chunk",
         cache_scope="text_chunk",
+        timeout_seconds=task_profile["timeout_seconds"],
+        max_transport_retries=task_profile["max_transport_retries"],
+        max_validation_retries=task_profile["max_validation_retries"],
+        timeout_profile=task_profile["timeout_profile"],
+        execution_mode=task_profile["execution_mode"],
     )
 
     normalized_entities = [normalize_entity(entity) for entity in result.entities]
@@ -629,6 +795,11 @@ async def execute_structured_extraction_call(
     strategy: str,
 ) -> ChunkExtractionResult:
     """Execute one multimodal extraction call with timeout-risk observability."""
+    task_profile = _build_upstream_task_profile(
+        pipeline=pipeline,
+        strategy=strategy,
+        has_visual_pages=bool(visual_pages),
+    )
     timeout_risk = estimate_multimodal_timeout_risk(
         text_input=input_text,
         visual_pages_in_call=len(visual_pages),
@@ -639,10 +810,11 @@ async def execute_structured_extraction_call(
         (
             f"Preparing multimodal extraction call "
             f"(pipeline={pipeline}, strategy={strategy}, visual_pages_total={len(visual_pages)}, "
-            f"visual_pages_in_call={len(visual_pages)}, timeout_seconds={OPENAI_TIMEOUT_SECONDS}, timeout_risk={timeout_risk})"
+            f"visual_pages_in_call={len(visual_pages)}, timeout_seconds={task_profile['timeout_seconds']}, timeout_risk={timeout_risk})"
         ),
         step="multimodal_call",
         status="ok",
+        details={"timeout_profile": task_profile["timeout_profile"], "execution_mode": task_profile["execution_mode"]},
     )
     input_payload = build_openai_input_parts(
         text_input=input_text,
@@ -659,6 +831,11 @@ async def execute_structured_extraction_call(
         schema_name="chunk_extraction_result",
         step=step,
         cache_scope=f"{pipeline}_{strategy}",
+        timeout_seconds=task_profile["timeout_seconds"],
+        max_transport_retries=task_profile["max_transport_retries"],
+        max_validation_retries=task_profile["max_validation_retries"],
+        timeout_profile=task_profile["timeout_profile"],
+        execution_mode=task_profile["execution_mode"],
     )
 
 
@@ -699,20 +876,59 @@ async def process_single_document_call(
                 visual_batches = chunk_visual_pages(visual_pages, batch_size)
                 for index, visual_batch in enumerate(visual_batches):
                     batch_text = input_text if index == 0 else None
-                    batch_results.append(
-                        await execute_structured_extraction_call(
-                            input_text=batch_text,
-                            visual_pages=visual_batch,
-                            step="llm_single",
-                            pipeline=pipeline,
-                            strategy=strategy,
+                    try:
+                        batch_results.append(
+                            await execute_structured_extraction_call(
+                                input_text=batch_text,
+                                visual_pages=visual_batch,
+                                step="llm_single",
+                                pipeline=pipeline,
+                                strategy=strategy,
+                            )
                         )
-                    )
-                result = ChunkExtractionResult(
-                    entities=[entity for batch in batch_results for entity in batch.entities],
-                    relationships=[relationship for batch in batch_results for relationship in batch.relationships],
-                    ambiguities=[ambiguity for batch in batch_results for ambiguity in batch.ambiguities],
-                )
+                    except UpstreamServiceError as exc:
+                        if exc.status_code in {502, 503, 504} and len(visual_batch) > 1:
+                            next_batch_size = max(1, len(visual_batch) // 2)
+                            log_event(
+                                logging.INFO,
+                                (
+                                    f"Reducing failing multimodal batch size from {len(visual_batch)} to {next_batch_size} "
+                                    f"(pipeline={pipeline}, strategy={strategy}, fallback_stage=batch_resize)"
+                                ),
+                                step="strategy_fallback",
+                                status="fallback",
+                            )
+                            reduced_batches = chunk_visual_pages(visual_batch, next_batch_size)
+                            for reduced_batch in reduced_batches:
+                                batch_results.append(
+                                    await execute_structured_extraction_call(
+                                        input_text=batch_text if reduced_batch == reduced_batches[0] else None,
+                                        visual_pages=reduced_batch,
+                                        step="llm_single",
+                                        pipeline=pipeline,
+                                        strategy=strategy,
+                                    )
+                                )
+                            continue
+                        if batch_results:
+                            raise UpstreamServiceError(
+                                status_code=exc.status_code,
+                                message=str(exc.detail),
+                                stage=exc.stage,
+                                upstream_service=exc.upstream_service,
+                                error_kind=exc.error_kind,
+                                details=exc.details,
+                                upstream_status_code=exc.upstream_status_code,
+                                model=exc.model,
+                                retry_attempt=exc.retry_attempt,
+                                failure_category=exc.failure_category,
+                                retryable=exc.retryable,
+                                execution_mode=exc.execution_mode,
+                                timeout_profile=exc.timeout_profile,
+                                partial_result=_merge_chunk_results(batch_results),
+                            ) from exc
+                        raise
+                result = _merge_chunk_results(batch_results)
                 break
             except HTTPException as exc:
                 if exc.status_code in {502, 504} and batch_size > 1 and visual_pages:
@@ -728,7 +944,7 @@ async def process_single_document_call(
                     )
                     batch_size = next_batch_size
                     continue
-                if exc.status_code in {502, 504} and input_text and pipeline == "hybrid":
+                if exc.status_code in {502, 503, 504} and input_text and pipeline == "hybrid":
                     log_event(
                         logging.INFO,
                         (
@@ -739,12 +955,12 @@ async def process_single_document_call(
                         status="fallback",
                     )
                     result = await execute_structured_extraction_call(
-                        input_text=input_text,
-                        visual_pages=[],
-                        step="llm_single",
-                        pipeline="text",
-                        strategy="single_call",
-                    )
+                            input_text=input_text,
+                            visual_pages=[],
+                            step="llm_single",
+                            pipeline="text",
+                            strategy="single_call",
+                        )
                     break
                 raise
 
@@ -787,12 +1003,37 @@ async def process_chunked_document_call(segments: list) -> ChunkExtractionResult
             result = await llm_process_chunk(chunk)
             return enrich_missing_provenance(result, chunk)
 
-    results = await asyncio.gather(*(guarded_chunk_call(chunk) for chunk in chunks))
-    return ChunkExtractionResult(
-        entities=[entity for result in results for entity in result.entities],
-        relationships=[relationship for result in results for relationship in result.relationships],
-        ambiguities=[ambiguity for result in results for ambiguity in result.ambiguities],
-    )
+    raw_results = await asyncio.gather(*(guarded_chunk_call(chunk) for chunk in chunks), return_exceptions=True)
+    successful_results = [result for result in raw_results if isinstance(result, ChunkExtractionResult)]
+    failures = [result for result in raw_results if isinstance(result, Exception)]
+
+    if failures and successful_results:
+        representative = next(
+            (failure for failure in failures if isinstance(failure, UpstreamServiceError)),
+            failures[0],
+        )
+        if isinstance(representative, UpstreamServiceError):
+            raise UpstreamServiceError(
+                status_code=representative.status_code,
+                message=str(representative.detail),
+                stage=representative.stage,
+                upstream_service=representative.upstream_service,
+                error_kind=representative.error_kind,
+                details=representative.details,
+                upstream_status_code=representative.upstream_status_code,
+                model=representative.model,
+                retry_attempt=representative.retry_attempt,
+                failure_category=representative.failure_category,
+                retryable=representative.retryable,
+                execution_mode=representative.execution_mode,
+                timeout_profile=representative.timeout_profile,
+                partial_result=_merge_chunk_results(successful_results),
+            ) from representative
+        raise representative
+    if failures:
+        raise failures[0]
+
+    return _merge_chunk_results(successful_results)
 
 
 def enrich_missing_provenance(result: ChunkExtractionResult, chunk) -> ChunkExtractionResult:
@@ -813,6 +1054,40 @@ def enrich_missing_provenance(result: ChunkExtractionResult, chunk) -> ChunkExtr
         relationships.append(Relationship.model_validate(payload))
 
     return ChunkExtractionResult(entities=entities, relationships=relationships, ambiguities=result.ambiguities)
+
+
+def _record_degraded_outcome(
+    *,
+    exc: Exception,
+    processing_errors: list[dict[str, Any]],
+    message: str,
+    details: str | None = None,
+) -> None:
+    processing_errors.append(serialize_processing_error(exc, default_stage="entity_extraction"))
+    log_event(
+        logging.WARNING,
+        message,
+        step="partial_fallback",
+        status="fallback",
+        upstream_service=getattr(exc, "upstream_service", "openai") if isinstance(exc, HTTPException) else None,
+        details=details or (str(exc.detail) if isinstance(exc, HTTPException) else str(exc)),
+    )
+
+
+def _build_degraded_summary(processing_errors: list[dict[str, Any]]) -> dict[str, Any]:
+    failure_categories = sorted(
+        {str(entry.get("failure_category") or "") for entry in processing_errors if entry.get("failure_category")}
+    )
+    return {
+        "upstream_failure": any(
+            category in {FAILURE_CATEGORY_AVAILABILITY, FAILURE_CATEGORY_TIMEOUT, FAILURE_CATEGORY_RATE_LIMIT, FAILURE_CATEGORY_PROVIDER_TRANSIENT}
+            for category in failure_categories
+        ),
+        "content_failure": any(category == FAILURE_CATEGORY_CONTENT for category in failure_categories),
+        "minimization_starvation": any(category == FAILURE_CATEGORY_MINIMIZATION for category in failure_categories),
+        "preprocessing_failure": any(category == FAILURE_CATEGORY_PREPROCESSING for category in failure_categories),
+        "failure_categories": failure_categories,
+    }
 
 
 async def extract_payload_from_uploads(file_payloads: list) -> dict[str, Any]:
@@ -934,6 +1209,23 @@ async def extract_payload_from_uploads(file_payloads: list) -> dict[str, Any]:
                         status="fallback",
                     )
                     continue
+                if deterministic_result is None and not llm_segments and not visual_pages_for_extraction:
+                    starvation_error = _build_local_processing_error(
+                        error_type="minimization_starvation",
+                        message="No safe high-signal inputs remained after routing and minimization.",
+                        stage="entity_extraction",
+                        failure_category=FAILURE_CATEGORY_MINIMIZATION,
+                        execution_mode="no_upstream_call",
+                    )
+                    processing_errors.append(starvation_error)
+                    log_event(
+                        logging.WARNING,
+                        "Skipping upstream extraction because routing/minimization left no safe signal",
+                        step="privacy_minimization",
+                        status="fallback",
+                        details={"document_class": split_plan.document_class},
+                    )
+                    continue
 
                 result: ChunkExtractionResult | None = None
                 if visual_pages_for_extraction:
@@ -955,32 +1247,34 @@ async def extract_payload_from_uploads(file_payloads: list) -> dict[str, Any]:
                                 result = await process_chunked_document_call(llm_segments)
                             except HTTPException as fallback_exc:
                                 if fallback_exc.status_code in {429, 502, 503, 504}:
-                                    processing_errors.append(
-                                        serialize_processing_error(
-                                            fallback_exc, default_stage="entity_extraction"
-                                        )
+                                    _record_degraded_outcome(
+                                        exc=fallback_exc,
+                                        processing_errors=processing_errors,
+                                        message="Chunked text fallback also failed; returning partial multimodal result",
                                     )
-                                    log_event(
-                                        logging.WARNING,
-                                        "Chunked text fallback also failed; returning partial multimodal result",
-                                        step="partial_fallback",
-                                        status="fallback",
-                                        upstream_service=getattr(fallback_exc, "upstream_service", "openai"),
-                                        details=str(fallback_exc.detail),
+                                    _append_partial_result(
+                                        result=getattr(fallback_exc, "partial_result", None),
+                                        deterministic_result=deterministic_result,
+                                        operational_class=operational_class,
+                                        corporate_results=corporate_results,
+                                        other_results=other_results,
+                                        identity_results=identity_results,
                                     )
                                     continue
                                 raise
                         elif exc.status_code in {429, 502, 503, 504}:
-                            processing_errors.append(
-                                serialize_processing_error(exc, default_stage="entity_extraction")
+                            _record_degraded_outcome(
+                                exc=exc,
+                                processing_errors=processing_errors,
+                                message="Continuing with degraded multimodal result after upstream failure",
                             )
-                            log_event(
-                                logging.WARNING,
-                                "Continuing with partial result after multimodal upstream failure",
-                                step="partial_fallback",
-                                status="fallback",
-                                upstream_service=getattr(exc, "upstream_service", "openai"),
-                                details=str(exc.detail),
+                            _append_partial_result(
+                                result=getattr(exc, "partial_result", None),
+                                deterministic_result=deterministic_result,
+                                operational_class=operational_class,
+                                corporate_results=corporate_results,
+                                other_results=other_results,
+                                identity_results=identity_results,
                             )
                             continue
                         else:
@@ -1021,32 +1315,34 @@ async def extract_payload_from_uploads(file_payloads: list) -> dict[str, Any]:
                                     result = await process_chunked_document_call(llm_segments)
                                 except HTTPException as fallback_exc:
                                     if fallback_exc.status_code in {429, 502, 503, 504}:
-                                        processing_errors.append(
-                                            serialize_processing_error(
-                                                fallback_exc, default_stage="entity_extraction"
-                                            )
+                                        _record_degraded_outcome(
+                                            exc=fallback_exc,
+                                            processing_errors=processing_errors,
+                                            message="Chunked fallback also failed; returning degraded text result",
                                         )
-                                        log_event(
-                                            logging.WARNING,
-                                            "Chunked fallback also failed; returning partial text result",
-                                            step="partial_fallback",
-                                            status="fallback",
-                                            upstream_service=getattr(fallback_exc, "upstream_service", "openai"),
-                                            details=str(fallback_exc.detail),
+                                        _append_partial_result(
+                                            result=getattr(fallback_exc, "partial_result", None),
+                                            deterministic_result=deterministic_result,
+                                            operational_class=operational_class,
+                                            corporate_results=corporate_results,
+                                            other_results=other_results,
+                                            identity_results=identity_results,
                                         )
                                         continue
                                     raise
                             elif exc.status_code in {429, 502, 503, 504}:
-                                processing_errors.append(
-                                    serialize_processing_error(exc, default_stage="entity_extraction")
+                                _record_degraded_outcome(
+                                    exc=exc,
+                                    processing_errors=processing_errors,
+                                    message="Continuing with degraded text result after upstream failure",
                                 )
-                                log_event(
-                                    logging.WARNING,
-                                    "Continuing with partial result after text extraction upstream failure",
-                                    step="partial_fallback",
-                                    status="fallback",
-                                    upstream_service=getattr(exc, "upstream_service", "openai"),
-                                    details=str(exc.detail),
+                                _append_partial_result(
+                                    result=getattr(exc, "partial_result", None),
+                                    deterministic_result=deterministic_result,
+                                    operational_class=operational_class,
+                                    corporate_results=corporate_results,
+                                    other_results=other_results,
+                                    identity_results=identity_results,
                                 )
                                 continue
                             else:
@@ -1056,22 +1352,48 @@ async def extract_payload_from_uploads(file_payloads: list) -> dict[str, Any]:
                             result = await process_chunked_document_call(llm_segments)
                         except HTTPException as exc:
                             if exc.status_code in {429, 502, 503, 504}:
-                                processing_errors.append(
-                                    serialize_processing_error(exc, default_stage="entity_extraction")
+                                _record_degraded_outcome(
+                                    exc=exc,
+                                    processing_errors=processing_errors,
+                                    message="Continuing with degraded chunked result after upstream failure",
                                 )
-                                log_event(
-                                    logging.WARNING,
-                                    "Continuing with partial result after chunked upstream failure",
-                                    step="partial_fallback",
-                                    status="fallback",
-                                    upstream_service=getattr(exc, "upstream_service", "openai"),
-                                    details=str(exc.detail),
+                                _append_partial_result(
+                                    result=getattr(exc, "partial_result", None),
+                                    deterministic_result=deterministic_result,
+                                    operational_class=operational_class,
+                                    corporate_results=corporate_results,
+                                    other_results=other_results,
+                                    identity_results=identity_results,
                                 )
                                 continue
                             raise
 
                 if result is None:
+                    if deterministic_result is not None:
+                        _append_partial_result(
+                            result=None,
+                            deterministic_result=deterministic_result,
+                            operational_class=operational_class,
+                            corporate_results=corporate_results,
+                            other_results=other_results,
+                            identity_results=identity_results,
+                        )
                     continue
+                if (
+                    deterministic_result is None
+                    and not result.entities
+                    and not result.relationships
+                    and (llm_segments or visual_pages_for_extraction)
+                ):
+                    processing_errors.append(
+                        _build_local_processing_error(
+                            error_type="content_insufficiency",
+                            message="Upstream extraction returned no usable entities or relationships.",
+                            stage="entity_extraction",
+                            failure_category=FAILURE_CATEGORY_CONTENT,
+                            execution_mode="multimodal" if visual_pages_for_extraction else "text",
+                        )
+                    )
                 if deterministic_result is not None:
                     result = ChunkExtractionResult.model_validate(
                         {
@@ -1197,6 +1519,7 @@ async def extract_payload_from_uploads(file_payloads: list) -> dict[str, Any]:
     if processing_errors:
         payload["partial"] = True
         payload["processing_errors"] = processing_errors
+        payload["degraded"] = _build_degraded_summary(processing_errors)
     return payload
 
 

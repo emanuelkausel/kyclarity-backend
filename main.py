@@ -93,7 +93,7 @@ from services.ingestion_service import (
     route_uploaded_file,
 )
 from services.job_service import extraction_jobs, minimize_payload_for_retention, purge_expired_jobs, request_id_job_index
-from services.openai_service import client, upstream_health_state
+from services.openai_service import UpstreamServiceError, client, upstream_health_state
 from services.parser_service import (
     detect_currency,
     detect_entity_jurisdiction,
@@ -218,6 +218,7 @@ __all__ = [
     "SINGLE_CALL_MAX_RELEVANT_CHARS",
     "TEXT_EXTRACTION_PROMPT",
     "UploadedFilePayload",
+    "UpstreamServiceError",
     "VISION_EXTRACTION_PROMPT",
     "VisualDocumentPage",
     "adaptive_chunk_segments",

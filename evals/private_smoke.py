@@ -52,6 +52,10 @@ class SmokeCaseResult:
     document_result_type: str | None
     upstream_failure: bool
     upstream_failure_types: list[str]
+    processing_failure_categories: list[str]
+    degraded: bool
+    retry_used: bool
+    result_classification: str
 
 
 def _load_dataset(path: Path) -> dict[str, Any]:
@@ -102,6 +106,28 @@ def _extract_upstream_failure_types(payload: dict[str, Any]) -> list[str]:
     return sorted(failures)
 
 
+def _extract_processing_failure_categories(payload: dict[str, Any]) -> list[str]:
+    type_to_category = {
+        "connection": "availability_failure",
+        "timeout": "timeout",
+        "rate_limit": "rate_limit",
+        "invalid_response": "malformed_response",
+        "content_insufficiency": "content_insufficiency",
+        "minimization_starvation": "minimization_starvation",
+        "preprocessing_failure": "local_preprocessing_failure",
+    }
+    categories = set()
+    for entry in payload.get("processing_errors") or []:
+        explicit = str(entry.get("failure_category") or "").strip()
+        if explicit:
+            categories.add(explicit)
+            continue
+        fallback = type_to_category.get(str(entry.get("type") or "").strip())
+        if fallback:
+            categories.add(fallback)
+    return sorted(category for category in categories if category)
+
+
 def evaluate_smoke_case_payload(case: dict[str, Any], payload: dict[str, Any]) -> SmokeCaseResult:
     normalized_payload = _coerce_payload_for_eval(payload)
     payload_valid = REQUIRED_PAYLOAD_KEYS.issubset(normalized_payload)
@@ -113,6 +139,9 @@ def evaluate_smoke_case_payload(case: dict[str, Any], payload: dict[str, Any]) -
     result_type = payload.get("document_result_type")
     upstream_failure_types = _extract_upstream_failure_types(payload)
     upstream_failure = bool(upstream_failure_types)
+    processing_failure_categories = _extract_processing_failure_categories(payload)
+    degraded = bool(payload.get("partial")) or bool(payload.get("degraded"))
+    retry_used = any(int(entry.get("retry_attempt") or 0) > 1 for entry in payload.get("processing_errors") or [])
 
     expected_entities = [_normalize_expected_entity(item) for item in expectations.get("entities", [])]
     entity_expected_counter = _record_counter(expected_entities, ("type", "name_key"))
@@ -203,12 +232,23 @@ def evaluate_smoke_case_payload(case: dict[str, Any], payload: dict[str, Any]) -
         issue_categories.append("upstream_unavailable")
         failed_checks.append("upstream_availability")
 
+    passed = not issue_categories
+    if passed:
+        result_classification = "pass"
+    elif upstream_failure and not any(
+        category in {"content_insufficiency", "minimization_starvation", "local_preprocessing_failure"}
+        for category in processing_failure_categories
+    ):
+        result_classification = "availability_fail" if not degraded else "inconclusive"
+    else:
+        result_classification = "content_fail"
+
     return SmokeCaseResult(
         case_id=case["case_id"],
         category=str(case.get("category") or "uncategorized"),
         tier=_case_tier(case),
         release_blocker=_case_release_blocker(case),
-        passed=not issue_categories,
+        passed=passed,
         requires_upstream=bool(case.get("requires_upstream", False)),
         issue_categories=sorted(set(issue_categories)),
         failed_checks=sorted(set(failed_checks)),
@@ -224,6 +264,10 @@ def evaluate_smoke_case_payload(case: dict[str, Any], payload: dict[str, Any]) -
         document_result_type=result_type,
         upstream_failure=upstream_failure,
         upstream_failure_types=upstream_failure_types,
+        processing_failure_categories=processing_failure_categories,
+        degraded=degraded,
+        retry_used=retry_used,
+        result_classification=result_classification,
     )
 
 
@@ -255,6 +299,7 @@ def run_smoke_suite(
 
     results: list[SmokeCaseResult] = []
     category_counter: Counter[str] = Counter()
+    classification_counter: Counter[str] = Counter()
     tier_summary: dict[str, dict[str, int]] = {}
     grouped_by_category: dict[str, dict[str, int]] = {}
     for case in selected_cases:
@@ -262,6 +307,7 @@ def run_smoke_suite(
         result = evaluate_smoke_case_payload(case, payload)
         results.append(result)
         category_counter.update(result.issue_categories)
+        classification_counter.update([result.result_classification])
         tier_bucket = tier_summary.setdefault(result.tier, {"total": 0, "passed": 0, "failed": 0, "blocking_failed": 0})
         tier_bucket["total"] += 1
         tier_bucket["passed" if result.passed else "failed"] += 1
@@ -289,6 +335,7 @@ def run_smoke_suite(
         "blocking_cases_failed": blocking_failed,
         "release_ready": blocking_failed == 0,
         "failure_categories": dict(sorted(category_counter.items())),
+        "result_classifications": dict(sorted(classification_counter.items())),
         "tier_summary": dict(sorted(tier_summary.items())),
         "category_summary": dict(sorted(grouped_by_category.items())),
         "results": [asdict(result) for result in results],
@@ -370,6 +417,10 @@ def main(argv: list[str] | None = None) -> int:
             print("Failure categories:")
             for category, count in summary["failure_categories"].items():
                 print(f"- {category}: {count}")
+        if summary["result_classifications"]:
+            print("Result classifications:")
+            for category, count in summary["result_classifications"].items():
+                print(f"- {category}: {count}")
         if summary["tier_summary"]:
             print("Tier summary:")
             for tier_name, tier_counts in summary["tier_summary"].items():
@@ -387,8 +438,12 @@ def main(argv: list[str] | None = None) -> int:
                 f"blocking={'yes' if result['release_blocker'] else 'no'} "
                 f"upstream={'yes' if result['requires_upstream'] else 'no'} "
                 f"result_type={result['document_result_type'] or 'none'} "
+                f"classification={result['result_classification']} "
+                f"degraded={'yes' if result['degraded'] else 'no'} "
+                f"retry_used={'yes' if result['retry_used'] else 'no'} "
                 f"upstream_failure={'yes' if result['upstream_failure'] else 'no'} "
                 f"upstream_failure_types={','.join(result['upstream_failure_types']) or 'none'} "
+                f"processing_failure_categories={','.join(result['processing_failure_categories']) or 'none'} "
                 f"issues={issues} failed_checks={checks}"
             )
 

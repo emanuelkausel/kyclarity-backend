@@ -367,9 +367,11 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         payload = response.json()
         self.assertTrue(payload["partial"])
+        self.assertTrue(payload["degraded"]["upstream_failure"])
         self.assertEqual(payload["processing_errors"][0]["stage"], "entity_extraction")
         self.assertEqual(payload["processing_errors"][0]["upstream_service"], "openai")
         self.assertEqual(payload["processing_errors"][0]["type"], "timeout")
+        self.assertEqual(payload["processing_errors"][0]["failure_category"], "timeout")
         self.assertEqual(payload["processing_errors"][0]["model"], "gpt-5.2")
 
     def test_upstream_connection_error_returns_503(self):
@@ -385,8 +387,10 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         payload = response.json()
         self.assertTrue(payload["partial"])
+        self.assertTrue(payload["degraded"]["upstream_failure"])
         self.assertEqual(payload["processing_errors"][0]["upstream_service"], "openai")
         self.assertEqual(payload["processing_errors"][0]["type"], "connection")
+        self.assertEqual(payload["processing_errors"][0]["failure_category"], "availability_failure")
 
     def test_upstream_rate_limit_retries_then_returns_partial(self):
         request = httpx.Request("POST", "https://api.openai.com/v1/responses")
@@ -410,6 +414,7 @@ class ExtractHardeningTests(unittest.TestCase):
         payload = response.json()
         self.assertTrue(payload["partial"])
         self.assertEqual(payload["processing_errors"][0]["type"], "rate_limit")
+        self.assertEqual(payload["processing_errors"][0]["failure_category"], "rate_limit")
         self.assertEqual(payload["processing_errors"][0]["upstream_status_code"], 429)
         self.assertEqual(payload["processing_errors"][0]["retry_attempt"], 2)
         self.assertEqual(create_mock.call_count, 2)
@@ -527,12 +532,19 @@ class ExtractHardeningTests(unittest.TestCase):
             patcher.stop()
 
         invalid_json = "{not-json"
+        # The single-call path performs one validation retry and then falls
+        # back to chunked extraction, which itself gets one validation retry.
         with patch.object(main, "OPENAI_MAX_RETRIES", 0):
             with patch.object(main, "extract_text_from_generic_bytes", lambda *_: "hello world " * 5):
                 with patch.object(
                     main.client.responses,
                     "create",
-                    side_effect=[make_openai_response(invalid_json), make_openai_response(invalid_json)],
+                    side_effect=[
+                        make_openai_response(invalid_json),
+                        make_openai_response(invalid_json),
+                        make_openai_response(invalid_json),
+                        make_openai_response(invalid_json),
+                    ],
                 ):
                     response = self.upload()
 
@@ -543,6 +555,57 @@ class ExtractHardeningTests(unittest.TestCase):
         payload = response.json()
         self.assertTrue(payload["partial"])
         self.assertEqual(payload["processing_errors"][0]["type"], "invalid_response")
+        self.assertEqual(payload["processing_errors"][0]["failure_category"], "malformed_response")
+
+    def test_extract_preserves_parser_facts_when_upstream_step_fails(self):
+        parser_result = ChunkExtractionResult(
+            entities=[
+                sample_entity(
+                    entity_id="parser-entity-1",
+                    name="Structured Target GmbH",
+                    canonical_name="structured target gmbh",
+                    evidence_text="FIRMA Structured Target GmbH",
+                )
+            ],
+            relationships=[],
+            ambiguities=["parser_register: subject entity found but no high-confidence structured relationships extracted"],
+        )
+        single_mock = AsyncMock(
+            side_effect=main.UpstreamServiceError(
+                status_code=503,
+                message="Upstream connection error during document analysis.",
+                stage="llm_single",
+                upstream_service="openai",
+                error_kind="connection",
+                details="OpenAI connection error.",
+                upstream_status_code=503,
+                model="gpt-5.2",
+                retry_attempt=1,
+                failure_category="availability_failure",
+                retryable=True,
+                execution_mode="single_call",
+                timeout_profile="single_text",
+            )
+        )
+        for patcher in reversed(self.default_patches):
+            patcher.stop()
+        with patch.object(
+            main,
+            "build_deterministic_document_facts",
+            return_value=(parser_result, False, parser_result.ambiguities),
+        ):
+            with patch.object(main, "process_single_document_call", single_mock):
+                with patch.object(main, "extract_text_from_generic_bytes", lambda *_: "unstructured but short document"):
+                    response = self.upload()
+        for patcher in self.default_patches:
+            patcher.start()
+
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()
+        self.assertTrue(payload["partial"])
+        self.assertTrue(payload["degraded"]["upstream_failure"])
+        entity_names = {entity["name"] for entity in payload["entities"]}
+        self.assertIn("Structured Target GmbH", entity_names)
 
     def test_upstream_retry_succeeds_before_partial_fallback(self):
         for patcher in reversed(self.default_patches):

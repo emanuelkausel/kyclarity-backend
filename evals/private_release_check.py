@@ -71,12 +71,15 @@ def run_private_release_check(
     cases_failed = sum(1 for result in aggregated_results if not result["passed"])
 
     failure_categories: dict[str, int] = {}
+    result_classifications: dict[str, int] = {}
     tier_summary: dict[str, dict[str, int]] = {}
     category_summary: dict[str, dict[str, int]] = {}
 
     for result in aggregated_results:
         for category in result["issue_categories"]:
             failure_categories[category] = failure_categories.get(category, 0) + 1
+        classification = str(result.get("result_classification") or "unknown")
+        result_classifications[classification] = result_classifications.get(classification, 0) + 1
 
         tier_bucket = tier_summary.setdefault(
             result["tier"],
@@ -107,6 +110,7 @@ def run_private_release_check(
         "blocking_cases_failed": blocking_cases_failed,
         "release_ready": blocking_cases_failed == 0,
         "failure_categories": dict(sorted(failure_categories.items())),
+        "result_classifications": dict(sorted(result_classifications.items())),
         "tier_summary": dict(sorted(tier_summary.items())),
         "category_summary": dict(sorted(category_summary.items())),
         "results": aggregated_results,
@@ -174,6 +178,10 @@ def main(argv: list[str] | None = None) -> int:
         if summary["failure_categories"]:
             print("Failure categories:")
             for category, count in summary["failure_categories"].items():
+                print(f"- {category}: {count}")
+        if summary["result_classifications"]:
+            print("Result classifications:")
+            for category, count in summary["result_classifications"].items():
                 print(f"- {category}: {count}")
 
     return 0 if summary["blocking_cases_failed"] == 0 else 1

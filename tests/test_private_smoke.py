@@ -73,6 +73,10 @@ class PrivateSmokeTests(unittest.TestCase):
         self.assertIsNone(result.document_result_type)
         self.assertFalse(result.upstream_failure)
         self.assertEqual(result.upstream_failure_types, [])
+        self.assertEqual(result.processing_failure_categories, [])
+        self.assertFalse(result.degraded)
+        self.assertFalse(result.retry_used)
+        self.assertEqual(result.result_classification, "pass")
 
     def test_smoke_case_flags_missing_and_forbidden_records(self):
         case = {
@@ -148,6 +152,39 @@ class PrivateSmokeTests(unittest.TestCase):
         self.assertEqual(result.upstream_failure_types, ["connection"])
         self.assertIn("upstream_unavailable", result.issue_categories)
         self.assertIn("upstream_availability", result.failed_checks)
+        self.assertEqual(result.processing_failure_categories, ["availability_failure"])
+        self.assertTrue(result.degraded)
+        self.assertEqual(result.result_classification, "inconclusive")
+
+    def test_smoke_case_reports_content_failure_separately_from_availability(self):
+        case = {
+            "case_id": "content_case",
+            "fixtures": [],
+            "expectations": {
+                "document_result_type": "corporate",
+                "minimum_entity_count": 1,
+            },
+        }
+        payload = {
+            "document_result_type": "corporate",
+            "graph": {"target_entity_id": None},
+            "entities": [],
+            "relationships": [],
+            "ubo_analysis": {"target_entity": None, "ubo_list": []},
+            "partial": True,
+            "processing_errors": [
+                {"type": "content_insufficiency", "failure_category": "content_insufficiency", "retry_attempt": 1}
+            ],
+        }
+
+        result = evaluate_smoke_case_payload(case, payload)
+
+        self.assertFalse(result.passed)
+        self.assertFalse(result.upstream_failure)
+        self.assertEqual(result.processing_failure_categories, ["content_insufficiency"])
+        self.assertTrue(result.degraded)
+        self.assertFalse(result.retry_used)
+        self.assertEqual(result.result_classification, "content_fail")
 
     def test_run_smoke_suite_reports_release_gate_by_tier(self):
         dataset = {
