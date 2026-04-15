@@ -18,6 +18,7 @@ import domain.deduplication as _deduplication_module
 import domain.logging_utils as _logging_utils_module
 import services.extraction_service as _extraction_service_module
 import services.ingestion_service as _ingestion_service_module
+import services.job_handlers as _job_handlers_module
 import services.job_service as _job_service_module
 import services.operations_service as _operations_service_module
 import services.postprocess_service as _postprocess_service_module
@@ -94,6 +95,7 @@ from services.ingestion_service import (
 )
 from services.job_service import extraction_jobs, minimize_payload_for_retention, purge_expired_jobs, request_id_job_index
 from services.openai_service import UpstreamServiceError, client, upstream_health_state
+from services.runtime_state_store import reset_runtime_state_store
 from services.parser_service import (
     detect_currency,
     detect_entity_jurisdiction,
@@ -158,7 +160,7 @@ _COMPATIBILITY_PROXY_TARGETS = {
     "single_call_payload_too_large": [_extraction_service_module],
     "process_single_document_call": [_extraction_service_module, _operations_service_module],
     "process_chunked_document_call": [_extraction_service_module],
-    "extract_payload_from_uploads": [_extraction_service_module],
+    "extract_payload_from_uploads": [_extraction_service_module, _job_handlers_module],
     "call_openai_structured": [_extraction_service_module],
     "retry_openai_call": [_extraction_service_module],
     "deduplicate_entities": [_deduplication_module, _extraction_service_module],
@@ -280,6 +282,7 @@ __all__ = [
     "repair_relationship_targets",
     "request_id_job_index",
     "reset_auth_runtime_state",
+    "reset_runtime_state_store",
     "resolve_shareholder_target_entity",
     "resolve_target_entity",
     "retry_openai_call",

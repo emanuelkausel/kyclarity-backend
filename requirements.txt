@@ -6,6 +6,7 @@ pdf2image
 pillow==10.4.0
 python-multipart==0.0.20
 openai==2.8.1
+redis==6.4.0
 tqdm==4.65.0
 python-docx
 python-pptx

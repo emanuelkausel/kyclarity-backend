@@ -18,6 +18,7 @@ from domain.logging_utils import log_event
 from services.auth_service import validate_auth_configuration
 from services.job_service import purge_expired_jobs
 from services.openai_service import is_production_environment
+from services.runtime_state_store import RuntimeStateUnavailableError, get_runtime_state_store
 
 
 def validate_runtime_configuration() -> None:
@@ -38,6 +39,19 @@ def validate_runtime_configuration() -> None:
         step="startup",
         status="ready",
     )
+    try:
+        store = get_runtime_state_store()
+        store.ping()
+        log_event(
+            logging.INFO,
+            f"Runtime state backend active (backend={store.backend_name()})",
+            step="startup",
+            status="ready",
+        )
+    except RuntimeStateUnavailableError as exc:
+        message = str(exc)
+        log_event(logging.CRITICAL, message, step="startup", status="failed")
+        raise RuntimeError(message) from exc
 
 
 class RequestContextMiddleware(BaseHTTPMiddleware):

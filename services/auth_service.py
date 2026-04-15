@@ -6,9 +6,8 @@ import json
 import os
 import secrets
 import sys
-import time
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -29,7 +28,11 @@ from config.runtime import (
     auth_client_ctx,
 )
 from domain.logging_utils import log_event
-from services.job_service import extraction_jobs
+from services.runtime_state_store import (
+    RUNTIME_STATE_CONCURRENCY_TTL_SECONDS,
+    RuntimeStateUnavailableError,
+    get_runtime_state_store,
+)
 
 AUTH_SCOPE_EXTRACT_RUN = "extract:run"
 AUTH_SCOPE_JOBS_CREATE = "jobs:create"
@@ -65,15 +68,7 @@ class AuthPrincipal:
     auth_mode: str
 
 
-@dataclass
-class TokenBucketState:
-    tokens: float
-    last_refill_at: float
-
-
 _credential_cache: list[ServiceCredential] | None = None
-rate_limit_state: dict[tuple[str, str], TokenBucketState] = {}
-daily_quota_state: dict[tuple[str, str], int] = {}
 auth_observability_counters: Counter[str] = Counter()
 
 
@@ -82,8 +77,6 @@ def reset_auth_runtime_state() -> None:
 
     global _credential_cache
     _credential_cache = None
-    rate_limit_state.clear()
-    daily_quota_state.clear()
     auth_observability_counters.clear()
 
 
@@ -283,23 +276,29 @@ def _record_auth_event(
     )
 
 
-def _current_quota_key(client_id: str) -> tuple[str, str]:
-    return client_id, time.strftime("%Y-%m-%d", time.gmtime())
-
-
 def enforce_rate_limits(principal: AuthPrincipal, *, route: str, request: Request) -> None:
-    now = time.monotonic()
-    bucket_key = (principal.client_id, route)
-    state = rate_limit_state.get(bucket_key)
-    if state is None:
-        state = TokenBucketState(tokens=float(principal.burst_limit), last_refill_at=now)
-        rate_limit_state[bucket_key] = state
+    try:
+        store = get_runtime_state_store()
+        decision = store.check_rate_limit(
+            client_id=principal.client_id,
+            route=route,
+            rate_limit_per_minute=principal.rate_limit_per_minute,
+            burst_limit=principal.burst_limit,
+            window_seconds=AUTH_RATE_LIMIT_WINDOW_SECONDS,
+        )
+    except RuntimeStateUnavailableError as exc:
+        _record_auth_event(
+            level=40,
+            message="Runtime state backend unavailable during rate-limit enforcement",
+            request=request,
+            status="failed",
+            client_id=principal.client_id,
+            response_status=503,
+            details={"control": "rate_limit", "backend_error": str(exc)},
+        )
+        raise HTTPException(status_code=503, detail="Runtime state backend unavailable.") from exc
 
-    refill_rate = principal.rate_limit_per_minute / max(AUTH_RATE_LIMIT_WINDOW_SECONDS, 1.0)
-    elapsed = max(0.0, now - state.last_refill_at)
-    state.tokens = min(float(principal.burst_limit), state.tokens + (elapsed * refill_rate))
-    state.last_refill_at = now
-    if state.tokens < 1.0:
+    if not decision.allowed:
         _record_auth_event(
             level=30,
             message="Rate limit exceeded",
@@ -307,15 +306,33 @@ def enforce_rate_limits(principal: AuthPrincipal, *, route: str, request: Reques
             status="failed",
             client_id=principal.client_id,
             response_status=429,
-            details={"route_key": route, "control": "rate_limit"},
+            details={
+                "route_key": route,
+                "control": "rate_limit",
+                "current_count": decision.current_count,
+                "retry_after_seconds": round(decision.retry_after_seconds, 3),
+            },
         )
         raise HTTPException(status_code=429, detail="Rate limit exceeded.")
-    state.tokens -= 1.0
 
     if principal.daily_quota > 0:
-        quota_key = _current_quota_key(principal.client_id)
-        current = daily_quota_state.get(quota_key, 0)
-        if current >= principal.daily_quota:
+        try:
+            quota_decision = store.increment_daily_quota(
+                client_id=principal.client_id,
+                daily_quota=principal.daily_quota,
+            )
+        except RuntimeStateUnavailableError as exc:
+            _record_auth_event(
+                level=40,
+                message="Runtime state backend unavailable during quota enforcement",
+                request=request,
+                status="failed",
+                client_id=principal.client_id,
+                response_status=503,
+                details={"route_key": route, "control": "daily_quota", "backend_error": str(exc)},
+            )
+            raise HTTPException(status_code=503, detail="Runtime state backend unavailable.") from exc
+        if not quota_decision.allowed:
             _record_auth_event(
                 level=30,
                 message="Daily quota exceeded",
@@ -323,19 +340,35 @@ def enforce_rate_limits(principal: AuthPrincipal, *, route: str, request: Reques
                 status="failed",
                 client_id=principal.client_id,
                 response_status=429,
-                details={"route_key": route, "control": "daily_quota"},
+                details={
+                    "route_key": route,
+                    "control": "daily_quota",
+                    "current_count": quota_decision.current_count,
+                    "limit": quota_decision.limit,
+                },
             )
             raise HTTPException(status_code=429, detail="Daily quota exceeded.")
-        daily_quota_state[quota_key] = current + 1
 
 
-def enforce_concurrent_job_limit(principal: AuthPrincipal, *, request: Request) -> None:
-    active_jobs = sum(
-        1
-        for job in extraction_jobs.values()
-        if getattr(job, "client_id", None) == principal.client_id and job.status in {"queued", "processing"}
-    )
-    if active_jobs >= principal.max_concurrent_jobs:
+def acquire_concurrent_job_slot(principal: AuthPrincipal, *, request: Request) -> str:
+    try:
+        token = get_runtime_state_store().acquire_concurrency_slot(
+            client_id=principal.client_id,
+            max_concurrent_jobs=principal.max_concurrent_jobs,
+            ttl_seconds=RUNTIME_STATE_CONCURRENCY_TTL_SECONDS,
+        )
+    except RuntimeStateUnavailableError as exc:
+        _record_auth_event(
+            level=40,
+            message="Runtime state backend unavailable during concurrency enforcement",
+            request=request,
+            status="failed",
+            client_id=principal.client_id,
+            response_status=503,
+            details={"control": "concurrent_jobs", "backend_error": str(exc)},
+        )
+        raise HTTPException(status_code=503, detail="Runtime state backend unavailable.") from exc
+    if token is None:
         _record_auth_event(
             level=30,
             message="Concurrent job limit exceeded",
@@ -346,6 +379,19 @@ def enforce_concurrent_job_limit(principal: AuthPrincipal, *, request: Request) 
             details={"control": "concurrent_jobs"},
         )
         raise HTTPException(status_code=429, detail="Too many concurrent jobs for this client.")
+    return token
+
+
+def release_concurrent_job_slot(*, client_id: str | None, token: str | None) -> None:
+    if not client_id or not token:
+        return
+    try:
+        get_runtime_state_store().release_concurrency_slot(client_id=client_id, token=token)
+    except RuntimeStateUnavailableError:
+        # Releasing a slot after the terminal job state was already stored must
+        # never crash the request/worker path. Operators can still see the store
+        # error in the structured auth/runtime logs.
+        return
 
 
 def authenticate_request(
@@ -472,11 +518,17 @@ def require_debug_token_if_enabled(x_debug_token: str | None = Header(default=No
 
 def get_auth_observability_snapshot() -> dict[str, Any]:
     credentials = load_service_credentials()
+    runtime_backend = "unknown"
+    try:
+        runtime_backend = get_runtime_state_store().backend_name()
+    except RuntimeStateUnavailableError:
+        runtime_backend = "unavailable"
     return {
         "production_like_runtime": _is_production_like_runtime(),
         "legacy_enabled": any(credential.auth_mode == "legacy_shared_key" for credential in credentials),
         "legacy_allowed_in_production": _allow_legacy_in_production(),
         "configured_client_ids": [credential.client_id for credential in credentials],
         "configured_auth_modes": sorted({credential.auth_mode for credential in credentials}),
+        "runtime_state_backend": runtime_backend,
         "counters": dict(sorted(auth_observability_counters.items())),
     }

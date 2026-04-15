@@ -1,54 +1,27 @@
-"""Short-lived async job state and retention helpers."""
+"""Durable async job state and retention helpers."""
 
 from __future__ import annotations
 
+from collections.abc import MutableMapping
+from dataclasses import asdict
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Iterator
 
 from config.runtime import (
     ExtractionJob,
-    JOB_RETENTION_COMPLETED_SECONDS,
-    JOB_RETENTION_FAILED_SECONDS,
-    JOB_RETENTION_TIMED_OUT_SECONDS,
     RETENTION_INCLUDE_EVIDENCE_TEXT,
     RETENTION_INCLUDE_LEGACY_IDS,
     RETENTION_INCLUDE_SOURCE_FILE,
 )
-
-extraction_jobs: dict[str, ExtractionJob] = {}
-request_id_job_index: dict[tuple[str, str], str] = {}
+from services.runtime_state_store import get_runtime_state_store
 
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
 
-def job_retention_seconds(status: str) -> float:
-    if status == "completed":
-        return JOB_RETENTION_COMPLETED_SECONDS
-    if status == "timed_out":
-        return JOB_RETENTION_TIMED_OUT_SECONDS
-    return JOB_RETENTION_FAILED_SECONDS
-
-
 def purge_expired_jobs() -> None:
-    now = datetime.now(timezone.utc)
-    expired_job_ids: list[str] = []
-    for job_id, job in extraction_jobs.items():
-        if job.status in {"queued", "processing"}:
-            continue
-        reference_timestamp = job.updated_at or job.created_at
-        try:
-            updated_at = datetime.fromisoformat(reference_timestamp)
-        except ValueError:
-            expired_job_ids.append(job_id)
-            continue
-        if (now - updated_at).total_seconds() > job_retention_seconds(job.status):
-            expired_job_ids.append(job_id)
-    for job_id in expired_job_ids:
-        job = extraction_jobs.pop(job_id, None)
-        if job:
-            request_id_job_index.pop((job.client_id, job.request_id), None)
+    get_runtime_state_store().purge_expired()
 
 
 def sanitized_job_error_payload(error_payload: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -62,6 +35,8 @@ def sanitized_job_error_payload(error_payload: dict[str, Any] | None) -> dict[st
         "details": error_payload.get("details"),
         "upstream_service": error_payload.get("upstream_service"),
         "request_id": error_payload.get("request_id"),
+        "failure_category": error_payload.get("failure_category"),
+        "retryable": error_payload.get("retryable"),
     }
 
 
@@ -71,9 +46,6 @@ def minimize_payload_for_retention(payload: dict[str, Any] | None) -> dict[str, 
     if not payload:
         return payload
 
-    # Job state is a convenience surface for asynchronous polling, not a second
-    # document store. Keep only the public response shape and drop optional
-    # provenance fields unless operators explicitly opt in.
     def minimize(value: Any) -> Any:
         if isinstance(value, dict):
             minimized: dict[str, Any] = {}
@@ -138,10 +110,62 @@ def serialize_job(job: ExtractionJob) -> dict[str, Any]:
     if job.last_error is not None:
         sanitized_error = sanitized_job_error_payload(job.last_error)
         payload["error"] = sanitized_error
-        # Preserve the legacy field name because existing clients and tests still
-        # read terminal job failures from `last_error`.
         payload["last_error"] = sanitized_error
     return payload
+
+
+def job_from_payload(payload: dict[str, Any]) -> ExtractionJob:
+    return ExtractionJob(
+        job_id=str(payload["job_id"]),
+        client_id=str(payload["client_id"]),
+        request_id=str(payload["request_id"]),
+        status=str(payload["status"]),
+        created_at=str(payload["created_at"]),
+        updated_at=str(payload["updated_at"]),
+        files=list(payload.get("files") or []),
+        started_at=payload.get("started_at"),
+        completed_at=payload.get("completed_at"),
+        failed_at=payload.get("failed_at"),
+        retry_count=int(payload.get("retry_count") or 0),
+        result=payload.get("result"),
+        last_error=payload.get("last_error"),
+        concurrency_token=payload.get("concurrency_token"),
+    )
+
+
+def _remember_job_client(client_id: str) -> None:
+    store = get_runtime_state_store()
+    known_clients = list(store.get("__job_clients__") or [])
+    if client_id in known_clients:
+        return
+    known_clients.append(client_id)
+    store.set_with_ttl("__job_clients__", known_clients, 365 * 24 * 3600)
+
+
+def persist_job(job: ExtractionJob) -> ExtractionJob:
+    _remember_job_client(job.client_id)
+    get_runtime_state_store().job_update(asdict(job))
+    return job
+
+
+def get_job(job_id: str) -> ExtractionJob | None:
+    payload = get_runtime_state_store().job_get(job_id)
+    return job_from_payload(payload) if payload else None
+
+
+def get_job_by_request(client_id: str, request_id: str) -> ExtractionJob | None:
+    payload = get_runtime_state_store().job_get_by_request_id(client_id, request_id)
+    return job_from_payload(payload) if payload else None
+
+
+def create_job(job: ExtractionJob) -> ExtractionJob:
+    _remember_job_client(job.client_id)
+    get_runtime_state_store().job_create(asdict(job))
+    return job
+
+
+def delete_job(job_id: str) -> None:
+    get_runtime_state_store().job_delete(job_id)
 
 
 def update_job(
@@ -170,4 +194,104 @@ def update_job(
         job.completed_at = now_iso
     elif job.status in {"failed", "timed_out"}:
         job.failed_at = now_iso
-    return job
+    return persist_job(job)
+
+
+class _JobStateView(MutableMapping[str, ExtractionJob]):
+    """Compatibility view for older tests and tooling that still patch mappings."""
+
+    def __getitem__(self, key: str) -> ExtractionJob:
+        job = get_job(key)
+        if job is None:
+            raise KeyError(key)
+        return job
+
+    def __setitem__(self, key: str, value: ExtractionJob) -> None:
+        if key != value.job_id:
+            value.job_id = key
+        create_job(value)
+
+    def __delitem__(self, key: str) -> None:
+        if get_job(key) is None:
+            raise KeyError(key)
+        delete_job(key)
+
+    def __iter__(self) -> Iterator[str]:
+        for job in self.values():
+            yield job.job_id
+
+    def __len__(self) -> int:
+        return len(list(self.values()))
+
+    def get(self, key: str, default: ExtractionJob | None = None) -> ExtractionJob | None:
+        return get_job(key) or default
+
+    def __contains__(self, key: object) -> bool:
+        return isinstance(key, str) and get_job(key) is not None
+
+    def pop(self, key: str, default: ExtractionJob | None = None) -> ExtractionJob | None:
+        job = get_job(key)
+        if job is None:
+            return default
+        delete_job(key)
+        return job
+
+    def clear(self) -> None:
+        get_runtime_state_store().clear_all()
+
+    def values(self):
+        rows = []
+        for client_id in self._list_known_clients():
+            rows.extend(get_runtime_state_store().job_list_by_client(client_id))
+        return [job_from_payload(row) for row in rows]
+
+    def items(self):
+        return [(job.job_id, job) for job in self.values()]
+
+    def _list_known_clients(self) -> list[str]:
+        store = get_runtime_state_store()
+        keys = store.get("__job_clients__") or []
+        return list(keys)
+
+
+class _RequestIdIndexView(MutableMapping[tuple[str, str], str]):
+    def __getitem__(self, key: tuple[str, str]) -> str:
+        client_id, request_id = key
+        job_id = get_runtime_state_store().get_request_job_index(client_id, request_id)
+        if job_id is None:
+            raise KeyError(key)
+        return job_id
+
+    def __setitem__(self, key: tuple[str, str], value: str) -> None:
+        client_id, request_id = key
+        get_runtime_state_store().set_request_job_index(client_id, request_id, value)
+
+    def __delitem__(self, key: tuple[str, str]) -> None:
+        client_id, request_id = key
+        get_runtime_state_store().delete_request_job_index(client_id, request_id)
+
+    def __iter__(self) -> Iterator[tuple[str, str]]:
+        return iter(())
+
+    def __len__(self) -> int:
+        return 0
+
+    def get(self, key: tuple[str, str], default: str | None = None) -> str | None:
+        try:
+            return self[key]
+        except KeyError:
+            return default
+
+    def __contains__(self, key: object) -> bool:
+        if not isinstance(key, tuple) or len(key) != 2:
+            return False
+        client_id, request_id = key
+        return get_runtime_state_store().get_request_job_index(str(client_id), str(request_id)) is not None
+
+    def clear(self) -> None:
+        # Job deletion clears the index; this keeps old tests deterministic.
+        get_runtime_state_store().clear_all()
+
+
+extraction_jobs: MutableMapping[str, ExtractionJob] = _JobStateView()
+request_id_job_index: MutableMapping[tuple[str, str], str] = _RequestIdIndexView()

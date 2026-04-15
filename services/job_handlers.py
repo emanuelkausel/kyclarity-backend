@@ -19,8 +19,11 @@ from config.runtime import JOB_PROCESSING_TIMEOUT_SECONDS, REQUEST_ID_HEADER, Up
 from domain.logging_utils import get_request_id_from_state, log_event, public_error_details
 from domain.privacy import clear_uploaded_file_payloads
 from services.extraction_service import extract_payload_from_uploads
-from services.job_service import extraction_jobs, request_id_job_index, serialize_job, update_job, utc_now_iso
+from services.job_service import create_job as persist_new_job
+from services.job_service import get_job as load_job
+from services.job_service import get_job_by_request, serialize_job, update_job, utc_now_iso
 from services.openai_service import UpstreamServiceError
+from services.runtime_state_store import RuntimeStateUnavailableError
 from services.upload_service import read_upload_bytes, validate_upload
 
 
@@ -70,7 +73,10 @@ async def process_extraction_job(job_id: str, file_payloads: list[UploadedFilePa
     request_token = request_id_ctx.set(request_id)
     method_token = request_method_ctx.set("JOB")
     path_token = request_path_ctx.set(f"/jobs/{job_id}")
-    job = extraction_jobs[job_id]
+    job = load_job(job_id)
+    if job is None:
+        clear_uploaded_file_payloads(file_payloads)
+        return
     client_token = auth_client_ctx.set(job.client_id)
     try:
         update_job(job, status="processing")
@@ -104,6 +110,9 @@ async def process_extraction_job(job_id: str, file_payloads: list[UploadedFilePa
             exc_info=True,
         )
     finally:
+        from services.auth_service import release_concurrent_job_slot
+
+        release_concurrent_job_slot(client_id=job.client_id, token=job.concurrency_token)
         clear_uploaded_file_payloads(file_payloads)
         auth_client_ctx.reset(client_token)
         request_id_ctx.reset(request_token)
@@ -114,7 +123,7 @@ async def process_extraction_job(job_id: str, file_payloads: list[UploadedFilePa
 async def create_job(request: Request, files: list[UploadFile]):
     """Create one in-memory extraction job for the authenticated client."""
 
-    from services.auth_service import enforce_concurrent_job_limit
+    from services.auth_service import acquire_concurrent_job_slot
 
     if not files:
         raise HTTPException(status_code=400, detail="No files uploaded.")
@@ -123,42 +132,57 @@ async def create_job(request: Request, files: list[UploadFile]):
     principal = getattr(request.state, "auth_principal", None)
     if principal is None:
         raise HTTPException(status_code=500, detail="Authenticated client context missing.")
-    enforce_concurrent_job_limit(principal, request=request)
-
-    existing_job_id = request_id_job_index.get((principal.client_id, request_id))
-    if existing_job_id and existing_job_id in extraction_jobs:
-        return JSONResponse(serialize_job(extraction_jobs[existing_job_id]), status_code=200)
-
+    concurrency_token = acquire_concurrent_job_slot(principal, request=request)
     file_payloads: list[UploadedFilePayload] = []
-    filenames: list[str] = []
-    for uploaded_file in files:
-        raw = await read_upload_bytes(uploaded_file)
-        validate_upload(uploaded_file, raw)
-        filename = uploaded_file.filename or ""
-        filenames.append(filename)
-        file_payloads.append(
-            UploadedFilePayload(
-                filename=filename,
-                content_type=(uploaded_file.content_type or "").lower(),
-                raw=raw,
+
+    try:
+        existing_job = get_job_by_request(principal.client_id, request_id)
+        if existing_job is not None:
+            from services.auth_service import release_concurrent_job_slot
+
+            release_concurrent_job_slot(client_id=principal.client_id, token=concurrency_token)
+            return JSONResponse(serialize_job(existing_job), status_code=200)
+
+        filenames: list[str] = []
+        for uploaded_file in files:
+            raw = await read_upload_bytes(uploaded_file)
+            validate_upload(uploaded_file, raw)
+            filename = uploaded_file.filename or ""
+            filenames.append(filename)
+            file_payloads.append(
+                UploadedFilePayload(
+                    filename=filename,
+                    content_type=(uploaded_file.content_type or "").lower(),
+                    raw=raw,
+                )
             )
+
+        job_id = str(uuid.uuid4())
+        now = utc_now_iso()
+        from config.runtime import ExtractionJob
+
+        job = ExtractionJob(
+            job_id=job_id,
+            client_id=principal.client_id,
+            request_id=request_id,
+            status="queued",
+            created_at=now,
+            updated_at=now,
+            files=filenames,
+            concurrency_token=concurrency_token,
         )
+        persist_new_job(job)
+    except RuntimeStateUnavailableError as exc:
+        from services.auth_service import release_concurrent_job_slot
 
-    job_id = str(uuid.uuid4())
-    now = utc_now_iso()
-    from config.runtime import ExtractionJob
+        release_concurrent_job_slot(client_id=principal.client_id, token=concurrency_token)
+        raise HTTPException(status_code=503, detail="Runtime state backend unavailable.") from exc
+    except Exception:
+        from services.auth_service import release_concurrent_job_slot
 
-    job = ExtractionJob(
-        job_id=job_id,
-        client_id=principal.client_id,
-        request_id=request_id,
-        status="queued",
-        created_at=now,
-        updated_at=now,
-        files=filenames,
-    )
-    extraction_jobs[job_id] = job
-    request_id_job_index[(principal.client_id, request_id)] = job_id
+        release_concurrent_job_slot(client_id=principal.client_id, token=concurrency_token)
+        clear_uploaded_file_payloads(file_payloads)
+        raise
     log_event(
         logging.INFO,
         "Extraction job accepted",
@@ -178,8 +202,11 @@ async def get_job(request: Request, job_id: str):
     from services.auth_service import AUTH_SCOPE_ADMIN_OPS
     from services.job_service import purge_expired_jobs
 
-    purge_expired_jobs()
-    job = extraction_jobs.get(job_id)
+    try:
+        purge_expired_jobs()
+        job = load_job(job_id)
+    except RuntimeStateUnavailableError as exc:
+        raise HTTPException(status_code=503, detail="Runtime state backend unavailable.") from exc
     if job is None:
         raise HTTPException(status_code=404, detail="Job not found.")
     principal = getattr(request.state, "auth_principal", None)

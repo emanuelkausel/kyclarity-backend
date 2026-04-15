@@ -7,7 +7,7 @@ import os
 import random
 import sys
 import time
-from collections import defaultdict
+from collections.abc import MutableMapping
 from typing import Any
 
 from fastapi import HTTPException
@@ -28,6 +28,7 @@ from config.runtime import (
 from domain.logging_utils import log_event
 from domain.privacy import sanitize_text_for_logs
 from services.cache_service import extract_base64_bytes_from_data_url
+from services.runtime_state_store import RuntimeStateUnavailableError, UpstreamHealthRecord, get_runtime_state_store
 
 _openai_client: OpenAI | None = None
 
@@ -72,16 +73,38 @@ FAILURE_CATEGORY_MINIMIZATION = "minimization_starvation"
 FAILURE_CATEGORY_PREPROCESSING = "local_preprocessing_failure"
 FAILURE_CATEGORY_UNKNOWN = "unknown_failure"
 
-upstream_health_state: dict[str, dict[str, Any]] = defaultdict(
-    lambda: {
-        "reachable": True,
-        "consecutive_failures": 0,
-        "last_error_type": None,
-        "last_error_message": None,
-        "last_status_code": None,
-        "last_failure_at": None,
-    }
-)
+class _UpstreamHealthMapping(MutableMapping[str, dict[str, Any]]):
+    def __getitem__(self, key: str) -> dict[str, Any]:
+        return as_upstream_health_payload(key)
+
+    def __setitem__(self, key: str, value: dict[str, Any]) -> None:
+        record = UpstreamHealthRecord(**{
+            "reachable": bool(value.get("reachable", True)),
+            "consecutive_failures": int(value.get("consecutive_failures", 0)),
+            "last_error_type": value.get("last_error_type"),
+            "last_error_message": value.get("last_error_message"),
+            "last_status_code": value.get("last_status_code"),
+            "last_failure_at": value.get("last_failure_at"),
+        })
+        get_runtime_state_store().set_upstream_health(key, record)
+
+    def __delitem__(self, key: str) -> None:
+        get_runtime_state_store().delete(f"upstream_health:{key}")
+
+    def __iter__(self):
+        return iter(("openai",))
+
+    def __len__(self) -> int:
+        return 1
+
+    def clear(self) -> None:
+        try:
+            get_runtime_state_store().delete("upstream_health:openai")
+        except RuntimeStateUnavailableError:
+            return
+
+
+upstream_health_state: MutableMapping[str, dict[str, Any]] = _UpstreamHealthMapping()
 
 
 class UpstreamServiceError(HTTPException):
@@ -187,13 +210,10 @@ def enforce_multimodal_guardrails(
 
 
 def mark_upstream_success(upstream_service: str) -> None:
-    state = upstream_health_state[upstream_service]
-    state["reachable"] = True
-    state["consecutive_failures"] = 0
-    state["last_error_type"] = None
-    state["last_error_message"] = None
-    state["last_status_code"] = None
-    state["last_failure_at"] = None
+    try:
+        get_runtime_state_store().set_upstream_health(upstream_service, UpstreamHealthRecord())
+    except RuntimeStateUnavailableError:
+        return
 
 
 def mark_upstream_failure(
@@ -203,18 +223,22 @@ def mark_upstream_failure(
     message: str,
     status_code: int | None = None,
 ) -> None:
-    state = upstream_health_state[upstream_service]
-    state["consecutive_failures"] += 1
-    state["last_error_type"] = error_type
-    state["last_error_message"] = sanitize_upstream_details(message)
-    state["last_status_code"] = status_code
-    state["last_failure_at"] = time.time()
-    if state["consecutive_failures"] >= UPSTREAM_FAILURE_THRESHOLD:
-        state["reachable"] = False
+    try:
+        record = get_runtime_state_store().get_upstream_health(upstream_service)
+        record.consecutive_failures += 1
+        record.last_error_type = error_type
+        record.last_error_message = sanitize_upstream_details(message)
+        record.last_status_code = status_code
+        record.last_failure_at = time.time()
+        if record.consecutive_failures >= UPSTREAM_FAILURE_THRESHOLD:
+            record.reachable = False
+        get_runtime_state_store().set_upstream_health(upstream_service, record)
+    except RuntimeStateUnavailableError:
+        return
 
 
 def ensure_upstream_ready(upstream_service: str, *, stage: str) -> None:
-    state = upstream_health_state[upstream_service]
+    state = as_upstream_health_payload(upstream_service)
     if state["reachable"]:
         return
     last_failure_at = state.get("last_failure_at")
@@ -232,6 +256,21 @@ def ensure_upstream_ready(upstream_service: str, *, stage: str) -> None:
         upstream_status_code=state.get("last_status_code"),
         model=OPENAI_MODEL,
     )
+
+
+def as_upstream_health_payload(upstream_service: str) -> dict[str, Any]:
+    try:
+        record = get_runtime_state_store().get_upstream_health(upstream_service)
+    except RuntimeStateUnavailableError:
+        record = UpstreamHealthRecord()
+    return {
+        "reachable": record.reachable,
+        "consecutive_failures": record.consecutive_failures,
+        "last_error_type": record.last_error_type,
+        "last_error_message": record.last_error_message,
+        "last_status_code": record.last_status_code,
+        "last_failure_at": record.last_failure_at,
+    }
 
 
 def serialize_processing_error(exc: Exception, *, default_stage: str) -> dict[str, Any]:

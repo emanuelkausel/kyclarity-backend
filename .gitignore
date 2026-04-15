@@ -24,6 +24,8 @@ local_exports/
 artifacts/
 debug/
 tmp/
+.runtime_state.sqlite3
+.runtime_state.sqlite3-*
 
 # Raw document/image formats are never committed to this repository.
 *.pdf

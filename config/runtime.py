@@ -493,6 +493,7 @@ class ExtractionJob:
     retry_count: int = 0
     result: dict[str, Any] | None = None
     last_error: dict[str, Any] | None = None
+    concurrency_token: str | None = None
 
 
 @dataclass

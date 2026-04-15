@@ -1,0 +1,173 @@
+from __future__ import annotations
+
+import os
+import sqlite3
+import unittest
+
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+from fastapi import HTTPException
+from starlette.requests import Request
+
+from config.runtime import ExtractionJob
+from services import runtime_state_store as runtime_state_module
+from services.auth_service import AuthPrincipal, enforce_rate_limits
+from services.job_service import create_job, get_job, get_job_by_request, update_job
+from services.runtime_state_store import SQLiteRuntimeStateStore, RuntimeStateUnavailableError
+
+
+class RuntimeStateStoreTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp_dir = TemporaryDirectory()
+        self.db_path = str(Path(self.tmp_dir.name) / "runtime-state.sqlite3")
+        runtime_state_module.reset_runtime_state_store()
+
+    def tearDown(self):
+        runtime_state_module.reset_runtime_state_store()
+        self.tmp_dir.cleanup()
+
+    def _install_store(self) -> SQLiteRuntimeStateStore:
+        store = SQLiteRuntimeStateStore(self.db_path)
+        runtime_state_module._runtime_state_store = store
+        return store
+
+    def _request(self, path: str = "/extract") -> Request:
+        return Request(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": path,
+                "headers": [],
+                "query_string": b"",
+                "scheme": "http",
+                "server": ("testserver", 80),
+                "client": ("127.0.0.1", 12345),
+            }
+        )
+
+    def test_job_metadata_survives_restart_and_request_id_lookup(self):
+        self._install_store()
+        job = ExtractionJob(
+            job_id="job-1",
+            client_id="client-a",
+            request_id="req-1",
+            status="queued",
+            created_at="2026-04-15T10:00:00+00:00",
+            updated_at="2026-04-15T10:00:00+00:00",
+            files=["scan.pdf"],
+        )
+        create_job(job)
+        update_job(
+            job,
+            status="completed",
+            result={
+                "entities": [
+                    {
+                        "id": "entity-1",
+                        "type": "company",
+                        "name": "Example GmbH",
+                        "evidence_text": "SECRET OCR LINE",
+                        "source_file": "scan.pdf",
+                    }
+                ]
+            },
+        )
+
+        runtime_state_module.reset_runtime_state_store()
+        self._install_store()
+
+        reloaded_job = get_job("job-1")
+        self.assertIsNotNone(reloaded_job)
+        self.assertEqual(reloaded_job.status, "completed")
+        self.assertEqual(get_job_by_request("client-a", "req-1").job_id, "job-1")
+        self.assertEqual(reloaded_job.result["entities"][0]["evidence_text"], None)
+        self.assertEqual(reloaded_job.result["entities"][0]["source_file"], None)
+
+        with sqlite3.connect(self.db_path) as conn:
+            row = conn.execute("SELECT payload_json FROM jobs WHERE job_id = ?", ("job-1",)).fetchone()
+        self.assertIsNotNone(row)
+        self.assertNotIn("SECRET OCR LINE", row[0])
+
+    def test_rate_limit_persists_across_store_reload(self):
+        store = SQLiteRuntimeStateStore(self.db_path)
+        first = store.check_rate_limit(
+            client_id="client-a",
+            route="/extract",
+            rate_limit_per_minute=1,
+            burst_limit=1,
+        )
+        self.assertTrue(first.allowed)
+
+        reloaded_store = SQLiteRuntimeStateStore(self.db_path)
+        second = reloaded_store.check_rate_limit(
+            client_id="client-a",
+            route="/extract",
+            rate_limit_per_minute=1,
+            burst_limit=1,
+        )
+        self.assertFalse(second.allowed)
+        self.assertGreater(second.retry_after_seconds, 0.0)
+
+    def test_daily_quota_persists_across_store_reload(self):
+        store = SQLiteRuntimeStateStore(self.db_path)
+        first = store.increment_daily_quota(client_id="client-a", daily_quota=1)
+        self.assertTrue(first.allowed)
+
+        reloaded_store = SQLiteRuntimeStateStore(self.db_path)
+        second = reloaded_store.increment_daily_quota(client_id="client-a", daily_quota=1)
+        self.assertFalse(second.allowed)
+        self.assertEqual(second.current_count, 1)
+        self.assertGreater(second.retry_after_seconds, 0.0)
+
+    def test_concurrency_slots_are_client_scoped_and_enforced(self):
+        store = SQLiteRuntimeStateStore(self.db_path)
+        token_a = store.acquire_concurrency_slot(client_id="client-a", max_concurrent_jobs=1, ttl_seconds=60.0)
+        self.assertIsNotNone(token_a)
+        self.assertIsNone(store.acquire_concurrency_slot(client_id="client-a", max_concurrent_jobs=1, ttl_seconds=60.0))
+
+        token_b = store.acquire_concurrency_slot(client_id="client-b", max_concurrent_jobs=1, ttl_seconds=60.0)
+        self.assertIsNotNone(token_b)
+        self.assertEqual(store.list_concurrency_tokens("client-a"), [token_a])
+        self.assertEqual(store.list_concurrency_tokens("client-b"), [token_b])
+
+        store.release_concurrency_slot(client_id="client-a", token=token_a)
+        replacement = store.acquire_concurrency_slot(client_id="client-a", max_concurrent_jobs=1, ttl_seconds=60.0)
+        self.assertIsNotNone(replacement)
+
+    def test_upstream_health_survives_store_reload(self):
+        store = SQLiteRuntimeStateStore(self.db_path)
+        record = runtime_state_module.UpstreamHealthRecord(
+            reachable=False,
+            consecutive_failures=3,
+            last_error_type="timeout",
+            last_status_code=504,
+            last_failure_at=1713171600.0,
+        )
+        store.set_upstream_health("openai", record, ttl_seconds=3600.0)
+
+        reloaded_store = SQLiteRuntimeStateStore(self.db_path)
+        reloaded = reloaded_store.get_upstream_health("openai")
+        self.assertFalse(reloaded.reachable)
+        self.assertEqual(reloaded.consecutive_failures, 3)
+        self.assertEqual(reloaded.last_error_type, "timeout")
+
+    def test_auth_enforcement_fails_closed_when_state_store_unavailable(self):
+        principal = AuthPrincipal(
+            client_id="client-a",
+            scopes=frozenset({"extract:run"}),
+            rate_limit_per_minute=10,
+            burst_limit=5,
+            daily_quota=100,
+            max_concurrent_jobs=2,
+            auth_mode="scoped_api_key",
+        )
+        request = self._request()
+
+        with patch("services.auth_service.get_runtime_state_store", side_effect=RuntimeStateUnavailableError("store down")):
+            with self.assertRaises(HTTPException) as exc_info:
+                enforce_rate_limits(principal, route="/extract", request=request)
+
+        self.assertEqual(exc_info.exception.status_code, 503)
+        self.assertEqual(exc_info.exception.detail, "Runtime state backend unavailable.")
