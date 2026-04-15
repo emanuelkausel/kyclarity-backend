@@ -3305,6 +3305,34 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertEqual(person_entities[0].name, "EMANUEL KAUSEL")
         self.assertNotIn("ESSLEEIESESSELSEE", person_entities[0].name)
 
+    def test_build_deterministic_document_facts_filters_suspicious_mrz_middle_token_without_visible_name(self):
+        segments = [
+            main.DocumentSegment(
+                source_file="reisepass_mrz_only.pdf",
+                page=1,
+                text=(
+                    "P<AUTKAUSEL<<EMANUEL<ESSLEEIESESSELSEE<<<<<<<<<<<<\n"
+                    "U6825315<0AUT9703234M3206308<<<<<<<<<<<<<<08"
+                ),
+            )
+        ]
+        plan = main.FileIngestionPlan(
+            pipeline="vision",
+            segments=segments,
+            visual_pages=[],
+            relevant_segments=segments,
+            document_class="identity_document",
+            decision_trace=["identity document markers or MRZ detected"],
+        )
+
+        result, sufficient, _notes = main.build_deterministic_document_facts(plan)
+
+        self.assertTrue(sufficient)
+        person_entities = [entity for entity in result.entities if entity.entity_type == "person"]
+        self.assertEqual(len(person_entities), 1)
+        self.assertEqual(person_entities[0].name, "EMANUEL KAUSEL")
+        self.assertNotIn("ESSLEEIESESSELSEE", person_entities[0].name)
+
     def test_build_identity_response_payload_prefers_clean_visible_name_over_noisy_identity_entity(self):
         entities = [
             sample_entity(

@@ -241,6 +241,33 @@ def _is_plausible_identity_visible_name(candidate: str) -> bool:
     return not any(token in IDENTITY_NAME_STOPWORDS for token in tokens)
 
 
+def _looks_like_suspicious_identity_name_token(token: str) -> bool:
+    normalized = normalize_whitespace(token).upper()
+    if len(normalized) < 8:
+        return False
+    if any(char.isdigit() for char in normalized):
+        return True
+    unique_chars = {char for char in normalized if char.isalpha()}
+    if len(unique_chars) <= 5:
+        return True
+    if re.search(r"([A-Z]{2,4}).*\1.*\1", normalized):
+        return True
+    vowels = sum(1 for char in normalized if char in {"A", "E", "I", "O", "U", "Y"})
+    consonants = sum(1 for char in normalized if char.isalpha() and char not in {"A", "E", "I", "O", "U", "Y"})
+    if vowels == 0 or consonants == 0:
+        return True
+    return False
+
+
+def _filter_suspicious_identity_name_tokens(value: str | None) -> str:
+    tokens = [token for token in normalize_whitespace(value or "").split() if token]
+    if len(tokens) <= 1:
+        return normalize_whitespace(value or "")
+    filtered = [tokens[0]]
+    filtered.extend(token for token in tokens[1:] if not _looks_like_suspicious_identity_name_token(token))
+    return normalize_whitespace(" ".join(filtered))
+
+
 def _extract_identity_visible_name_candidates(segments: list[DocumentSegment]) -> list[str]:
     candidates: list[str] = []
     seen: set[str] = set()
@@ -380,7 +407,9 @@ def parse_identity_document_entities(segments: list[DocumentSegment]) -> list[En
     if mrz_name_match:
         nationality_code = mrz_name_match.group("nationality")
         surname = _clean_identity_name_component(mrz_name_match.group("surname"))
-        given_names = _clean_identity_name_component(mrz_name_match.group("given"))
+        given_names = _filter_suspicious_identity_name_tokens(
+            _clean_identity_name_component(mrz_name_match.group("given"))
+        )
 
     person_name_match = re.search(r"\b([A-ZÄÖÜ][A-ZÄÖÜ' -]{2,})\b", full_text)
     mrz_person_name = normalize_whitespace(" ".join(part for part in [given_names, surname] if part))
