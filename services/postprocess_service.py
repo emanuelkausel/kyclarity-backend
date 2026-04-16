@@ -530,14 +530,36 @@ def _entity_identity_key(
 def _build_public_entity_id_lookup(
     entities_payload: list[dict[str, Any]],
 ) -> dict[tuple[str, str], str]:
-    """Index surviving public entities by register-first identity."""
+    """Index surviving public entities by register-first identity.
 
-    lookup: dict[tuple[str, str], str] = {}
+    Candidate generation can happen before the final public entity payload is
+    fully stabilized. To keep target candidate IDs resilient, we index several
+    safe aliases per entity and only retain unambiguous keys.
+    """
+
+    bucketed: defaultdict[tuple[str, str], set[str]] = defaultdict(set)
     for entity in entities_payload:
         entity_id = entity.get("id")
         if not entity_id:
             continue
-        lookup[_entity_identity_key(name=entity.get("name"), registration_number=entity.get("registration_number"))] = entity_id
+        registration_number = entity.get("registration_number")
+        normalized_registration = _normalize_registration_identifier(registration_number)
+        candidate_names = {
+            entity.get("name") or "",
+            entity.get("display_name") or "",
+            entity.get("canonical_name") or "",
+        }
+        normalized_names = {canonicalize_name(value) for value in candidate_names if value}
+        for normalized_name in normalized_names or {""}:
+            bucketed[(normalized_registration, normalized_name)].add(entity_id)
+            if normalized_registration:
+                bucketed[(normalized_registration, "")].add(entity_id)
+            if normalized_name:
+                bucketed[("", normalized_name)].add(entity_id)
+    lookup: dict[tuple[str, str], str] = {}
+    for key, entity_ids in bucketed.items():
+        if len(entity_ids) == 1:
+            lookup[key] = next(iter(entity_ids))
     return lookup
 
 
@@ -552,11 +574,16 @@ def _remap_target_candidates_to_public_entities(
     for candidate in target_candidates:
         public_entity_id = candidate.get("entity_id")
         if not public_entity_id:
-            public_entity_id = entity_lookup.get(
-                _entity_identity_key(
-                    name=candidate.get("name"),
-                    registration_number=candidate.get("registration_number"),
-                )
+            identity_key = _entity_identity_key(
+                name=candidate.get("name"),
+                registration_number=candidate.get("registration_number"),
+            )
+            candidate_name_key = canonicalize_name(candidate.get("name") or "")
+            candidate_registration_key = _normalize_registration_identifier(candidate.get("registration_number"))
+            public_entity_id = (
+                entity_lookup.get(identity_key)
+                or entity_lookup.get((candidate_registration_key, ""))
+                or entity_lookup.get(("", candidate_name_key))
             )
         remapped.append({**candidate, "entity_id": public_entity_id})
     return remapped
@@ -2029,6 +2056,8 @@ def build_response_payload(result: FinalUBOResult) -> dict[str, Any]:
             ambiguity_details,
             context_tokens=survivor_context,
         )
+    if ambiguity_details:
+        ubo_analysis_payload["ambiguity_details"] = ambiguity_details
     graph_payload = _make_graph_payload(
         target_entity_id=resolved_target_entity_id,
         target_resolution_status=target_resolution.status,

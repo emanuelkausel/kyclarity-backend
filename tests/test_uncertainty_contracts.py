@@ -537,6 +537,104 @@ class UncertaintyContractTests(unittest.TestCase):
         self.assertEqual(payload["ubo_analysis"]["ambiguity_details"][0]["code"], "chart:registration_reference_unbound")
         self.assertEqual(payload["ubo_analysis"]["ambiguity_details"][0]["message"], message)
 
+    def test_build_response_payload_remaps_target_candidates_to_public_entity_ids_from_name_and_register(self):
+        result = FinalUBOResult(
+            entities=[
+                sample_entity(entity_id="company-1", name="IMFARR Beteiligungs GmbH"),
+                sample_entity(
+                    entity_id="company-2",
+                    name="MONTIBUS Projektentwicklungs GmbH",
+                    registration_number="FN 450364a",
+                ),
+            ],
+            relationships=[
+                sample_relationship(
+                    relationship_id="rel-1",
+                    from_name="IMFARR Beteiligungs GmbH",
+                    to_name="MONTIBUS Projektentwicklungs GmbH",
+                    ownership_percent=74.5,
+                    confidence="medium",
+                )
+            ],
+            ubo_analysis=UBOAnalysis(
+                target_entity=None,
+                ubo_list=[],
+                ownership_ubos=[],
+                foundation_ubos=[],
+                control_ubos=[],
+                fallback_ubos=[],
+                chains=[],
+                notes=["Fast chart partial finalization used to avoid worker timeout."],
+                unresolved_ambiguities=[
+                    "chart_builder:local_partial_timeout_avoidance",
+                    "graph:partial_survivor_only",
+                    "target_entity:ambiguous",
+                ],
+            ),
+        )
+
+        payload = build_response_payload(result)
+
+        candidates_by_name = {candidate["name"]: candidate["entity_id"] for candidate in payload["graph"]["target_candidates"]}
+        self.assertEqual(
+            candidates_by_name["IMFARR Beteiligungs GmbH"],
+            "company_imfarr_beteiligungs_gmbh",
+        )
+        self.assertEqual(
+            candidates_by_name["MONTIBUS Projektentwicklungs GmbH"],
+            "company_montibus_projektentwicklungs_gmbh",
+        )
+
+    def test_build_response_payload_persists_survivor_filtered_ambiguity_details(self):
+        result = FinalUBOResult(
+            entities=[
+                sample_entity(entity_id="company-1", name="IMFARR Beteiligungs GmbH"),
+                sample_entity(
+                    entity_id="company-2",
+                    name="MONTIBUS Projektentwicklungs GmbH",
+                    registration_number="FN 450364a",
+                ),
+            ],
+            relationships=[
+                sample_relationship(
+                    relationship_id="rel-1",
+                    from_name="IMFARR Beteiligungs GmbH",
+                    to_name="MONTIBUS Projektentwicklungs GmbH",
+                    ownership_percent=74.5,
+                    confidence="medium",
+                )
+            ],
+            ubo_analysis=UBOAnalysis(
+                target_entity=None,
+                ubo_list=[],
+                ownership_ubos=[],
+                foundation_ubos=[],
+                control_ubos=[],
+                fallback_ubos=[],
+                chains=[],
+                notes=["Fast chart partial finalization used to avoid worker timeout."],
+                unresolved_ambiguities=[
+                    "chart_ambiguous_edge:Projekt: Palais am Parlament | 50% Farro Construction GmbH",
+                    "chart_unresolved_percentage:50% Partner: EP-Immo Beteiligungsgesellschaft m.b.H. 25% SN Beteiligungen Holding AG (+25% stille Beteiligung) 100% Montibus Kreuzberg GmbH MONTIBUS Projektentwicklungs GmbH",
+                    "chart_unresolved_percentage:ACP Beteiligungsgesellschaft mbH 100% Deutschland AG Frankfurt, HRB 116801",
+                    "chart_builder:local_partial_timeout_avoidance",
+                    "graph:partial_survivor_only",
+                    "target_entity:ambiguous",
+                ],
+                ambiguous_edges=["Projekt: Palais am Parlament | 50% Farro Construction GmbH"],
+                unresolved_percentages=[
+                    "50% Partner: EP-Immo Beteiligungsgesellschaft m.b.H. 25% SN Beteiligungen Holding AG (+25% stille Beteiligung) 100% Montibus Kreuzberg GmbH MONTIBUS Projektentwicklungs GmbH",
+                    "ACP Beteiligungsgesellschaft mbH 100% Deutschland AG Frankfurt, HRB 116801",
+                ],
+            ),
+        )
+
+        payload = build_response_payload(result)
+
+        detail_messages = [detail["message"] for detail in payload["ubo_analysis"]["ambiguity_details"]]
+        self.assertTrue(any("MONTIBUS Projektentwicklungs GmbH" in message for message in detail_messages))
+        self.assertFalse(any("ACP Beteiligungsgesellschaft" in message for message in detail_messages))
+
     def test_fast_chart_partial_filters_merged_legal_form_labels_and_timeline_noise(self):
         result = FinalUBOResult(
             entities=[
