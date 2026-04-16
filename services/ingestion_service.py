@@ -12,6 +12,7 @@ import logging
 import os
 import re
 import zipfile
+from collections import defaultdict
 from typing import Any
 from xml.etree import ElementTree as ET
 
@@ -192,6 +193,101 @@ def _extract_image_ocr_text(
     if anchor and anchor not in normalized:
         return normalize_whitespace(f"{anchor}\n{normalized}")
     return normalized or anchor
+
+
+def _decode_visual_page_image(visual_page: VisualDocumentPage) -> Image.Image | None:
+    try:
+        _header, encoded = visual_page.data_url.split(",", 1)
+        with Image.open(io.BytesIO(base64.b64decode(encoded))) as image:
+            return _flatten_image_to_rgb(ImageOps.exif_transpose(image))
+    except Exception:
+        return None
+
+
+def _extract_chart_ocr_text_from_image(image: Image.Image, *, lang: str = "deu+eng") -> str:
+    """Recover chart labels locally before falling back to expensive vision.
+
+    Dense organigrams often contain plenty of readable box text, but general
+    multimodal calls still time out because they must solve both OCR and graph
+    reconstruction at once. This helper extracts only local OCR text from a
+    small set of chart tiles so the downstream parser gets a deterministic
+    evidence base first.
+    """
+
+    normalized = _flatten_image_to_rgb(image)
+    candidate_regions = [normalized]
+    width, height = normalized.size
+    if width >= 48 and height >= 48:
+        tile_width = max(1, width // 2)
+        tile_height = max(1, height // 3)
+        for row in range(3):
+            for col in range(2):
+                left = col * tile_width
+                upper = row * tile_height
+                right = width if col == 1 else min(width, (col + 1) * tile_width)
+                lower = height if row == 2 else min(height, (row + 1) * tile_height)
+                candidate_regions.append(normalized.crop((left, upper, right, lower)))
+
+    seen_lines: set[str] = set()
+    recovered_lines: list[str] = []
+    for region in candidate_regions:
+        for config in ("--psm 6", "--psm 11"):
+            try:
+                text = pytesseract.image_to_string(region, lang=lang, config=config)
+            except Exception:
+                continue
+            for raw_line in text.splitlines():
+                line = normalize_whitespace(raw_line)
+                if len(line) < 3:
+                    continue
+                if not re.search(r"[A-Za-zÄÖÜäöü]", line):
+                    continue
+                if sum(char.isalpha() for char in line) < 3:
+                    continue
+                if line in seen_lines:
+                    continue
+                seen_lines.add(line)
+                recovered_lines.append(line)
+    return "\n".join(recovered_lines)
+
+
+def extract_text_from_chart_visual_pages(
+    visual_pages: list[VisualDocumentPage],
+    filename: str,
+    *,
+    lang: str = "deu+eng",
+) -> list[DocumentSegment]:
+    """Derive OCR-first chart text from already prepared visual pages.
+
+    This keeps chart hard-cases off the giant "understand the whole diagram"
+    path. We only surface short local OCR text snippets per page and still keep
+    all raw image data ephemeral.
+    """
+
+    recovered_by_page: defaultdict[int | None, list[str]] = defaultdict(list)
+    for visual_page in visual_pages[:2]:
+        image = _decode_visual_page_image(visual_page)
+        if image is None:
+            continue
+        text = _extract_chart_ocr_text_from_image(image, lang=lang)
+        normalized = normalize_whitespace(text)
+        if normalized:
+            recovered_by_page[visual_page.page].append(normalized)
+
+    segments: list[DocumentSegment] = []
+    for page, snippets in sorted(recovered_by_page.items(), key=lambda item: (item[0] is None, item[0] or 0)):
+        merged = normalize_whitespace("\n".join(snippets))
+        if not merged:
+            continue
+        segments.append(DocumentSegment(source_file=filename or None, page=page, text=merged))
+    if segments:
+        log_event(
+            logging.INFO,
+            f"Recovered chart OCR text for {len(segments)} visual pages",
+            step="extract_chart_ocr",
+            status="ok",
+        )
+    return segments
 
 
 def extract_text_from_identity_image(raw: bytes, filename: str, *, lang: str = "deu+eng") -> list[DocumentSegment]:
@@ -732,7 +828,12 @@ def route_uploaded_file(raw: bytes, filename: str, content_type: str) -> FileIng
             segments=[],
             visual_pages=[visual_page],
         )
-        ocr_segments = extract_text_from_identity_image(raw, filename) if document_class == "identity_document" else []
+        if document_class == "identity_document":
+            ocr_segments = extract_text_from_identity_image(raw, filename)
+        elif document_class == "organigram_or_structure_chart":
+            ocr_segments = extract_text_from_chart_visual_pages([visual_page], filename)
+        else:
+            ocr_segments = []
         log_event(logging.INFO, "Pipeline selected=vision for uploaded image", step="ingestion_route", status="ok")
         return FileIngestionPlan(
             pipeline="vision",
@@ -806,6 +907,10 @@ def route_uploaded_file(raw: bytes, filename: str, content_type: str) -> FileIng
             segments=combined_segments,
             visual_pages=visual_pages,
         )
+        if document_class == "organigram_or_structure_chart" and visual_pages:
+            chart_ocr_segments = extract_text_from_chart_visual_pages(visual_pages, filename)
+            combined_segments = merge_pdf_text_segments(combined_segments, chart_ocr_segments)
+            relevant_segments = filter_relevant_segments(combined_segments) if combined_segments else []
         return FileIngestionPlan(
             pipeline=inspection.pipeline,
             segments=combined_segments,

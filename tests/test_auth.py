@@ -2830,6 +2830,18 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertTrue(plan.segments)
         self.assertIn("EMANUEL KAUSEL", plan.segments[0].text)
 
+    def test_route_uploaded_file_adds_chart_ocr_segments_for_image_file(self):
+        def fake_chart_ocr(_image, **kwargs):
+            return "ACF Privatstiftung\nIMFARR Beteiligungs GmbH\n93,93%"
+
+        with patch("services.ingestion_service.pytesseract.image_to_string", side_effect=fake_chart_ocr):
+            plan = main.route_uploaded_file(make_png_bytes(), "organigramm imfarr group.png", "image/png")
+
+        self.assertEqual(plan.pipeline, "vision")
+        self.assertEqual(plan.document_class, "organigram_or_structure_chart")
+        self.assertTrue(plan.segments)
+        self.assertTrue(any("IMFARR Beteiligungs GmbH" in segment.text for segment in plan.segments))
+
     def test_route_uploaded_file_uses_text_pipeline_for_text_pdf(self):
         inspection = main.PdfInspectionResult(
             text_segments=[main.DocumentSegment(source_file="doc.pdf", page=1, text="Acme GmbH shareholder register")],
@@ -2884,6 +2896,29 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertEqual(plan.document_class, "identity_document")
         self.assertTrue(plan.segments)
         self.assertIn("EMANUEL KAUSEL", plan.segments[0].text)
+
+    def test_route_uploaded_file_augments_chart_pdf_with_chart_ocr_segments(self):
+        inspection = main.PdfInspectionResult(
+            text_segments=[],
+            total_text_chars=20,
+            page_count=1,
+            low_text_pages=[1],
+            substantial_text_pages=[],
+            pipeline="vision",
+        )
+
+        def fake_chart_ocr(_image, **kwargs):
+            return "ACF Privatstiftung\nIMFARR Beteiligungs GmbH\n4Pro Projektmanagement"
+
+        with patch.object(main, "inspect_pdf_character", return_value=inspection):
+            with patch.object(main, "render_pdf_pages_to_images", return_value=[sample_visual_page(source_file="organigramm imfarr group.pdf", page=1)]):
+                with patch("services.ingestion_service.convert_from_bytes", return_value=[Image.new("RGB", (1200, 800), color="white")]):
+                    with patch("services.ingestion_service.pytesseract.image_to_string", side_effect=fake_chart_ocr):
+                        plan = main.route_uploaded_file(b"%PDF", "organigramm imfarr group.pdf", "application/pdf")
+
+        self.assertEqual(plan.document_class, "organigram_or_structure_chart")
+        self.assertTrue(plan.segments)
+        self.assertTrue(any("IMFARR Beteiligungs GmbH" in segment.text for segment in plan.segments))
 
     def test_route_uploaded_file_uses_hybrid_pipeline_for_mixed_pdf(self):
         inspection = main.PdfInspectionResult(
