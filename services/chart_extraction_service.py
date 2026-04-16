@@ -25,6 +25,8 @@ class LocalChartExtractionResult:
     microcase_segments: list[DocumentSegment] = field(default_factory=list)
     microcase_visual_pages: list[VisualDocumentPage] = field(default_factory=list)
     observability: dict[str, int] = field(default_factory=dict)
+    skip_upstream_fallback: bool = False
+    degraded_reason: str | None = None
 
 
 def should_use_local_chart_builder(plan: FileIngestionPlan) -> bool:
@@ -80,7 +82,14 @@ def build_local_chart_extraction(plan: FileIngestionPlan) -> LocalChartExtractio
         page_line_counts[page_candidate.page] = max_line_index
     visual_pages_by_page = {visual_page.page: visual_page for visual_page in plan.visual_pages}
     microcase_visual_pages: list[VisualDocumentPage] = []
-    for region in assembly.microcase_regions[:2]:
+    chart_pages_detected = assembly.observability.get("chart_pages_detected", 0)
+    chart_candidates_extracted = assembly.observability.get("chart_candidates_extracted", 0)
+    unresolved_count = (
+        assembly.observability.get("ambiguous_edge_count", 0)
+        + assembly.observability.get("unresolved_percentage_count", 0)
+    )
+    max_microcases = 1 if chart_pages_detected >= 4 or chart_candidates_extracted >= 24 else 2
+    for region in assembly.microcase_regions[:max_microcases]:
         visual_page = visual_pages_by_page.get(region.page)
         if visual_page is None:
             continue
@@ -98,17 +107,37 @@ def build_local_chart_extraction(plan: FileIngestionPlan) -> LocalChartExtractio
         for ambiguity in assembly.chunk_result.ambiguities
         if ambiguity.startswith(("chart_", "chart:"))
     ]
-    parser_sufficient = not unresolved_markers and not assembly.microcase_segments
+    skip_upstream_fallback = (
+        chart_pages_detected >= 5
+        or chart_candidates_extracted >= 30
+        or unresolved_count >= 8
+    )
+    parser_sufficient = skip_upstream_fallback or (not unresolved_markers and not assembly.microcase_segments)
     parser_notes = [
         "chart_builder:local_graph_assembly"
     ]
-    if assembly.microcase_segments:
+    degraded_reason: str | None = None
+    if skip_upstream_fallback:
+        degraded_reason = "chart_builder:local_partial_timeout_avoidance"
+        parser_notes.append(degraded_reason)
+        chunk_result = ChunkExtractionResult.model_validate(
+            {
+                "entities": [entity.model_dump(mode="json") for entity in assembly.chunk_result.entities],
+                "relationships": [relationship.model_dump(mode="json") for relationship in assembly.chunk_result.relationships],
+                "ambiguities": [*assembly.chunk_result.ambiguities, degraded_reason],
+            }
+        )
+    else:
+        chunk_result = assembly.chunk_result
+    if not skip_upstream_fallback and assembly.microcase_segments:
         parser_notes.append("chart_builder:microcase_fallback_required")
     return LocalChartExtractionResult(
-        chunk_result=assembly.chunk_result,
+        chunk_result=chunk_result,
         parser_sufficient=parser_sufficient,
         parser_notes=parser_notes,
-        microcase_segments=assembly.microcase_segments,
-        microcase_visual_pages=microcase_visual_pages[:2],
+        microcase_segments=assembly.microcase_segments[:max_microcases],
+        microcase_visual_pages=microcase_visual_pages[:max_microcases],
         observability=assembly.observability,
+        skip_upstream_fallback=skip_upstream_fallback,
+        degraded_reason=degraded_reason,
     )

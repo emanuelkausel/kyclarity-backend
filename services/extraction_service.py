@@ -1207,7 +1207,9 @@ async def extract_payload_from_uploads(file_payloads: list) -> dict[str, Any]:
                 )
                 pages_by_operational_class[operational_class] += page_count
                 filtered_segments = split_plan.relevant_segments or split_plan.segments
+                chart_builder_started = time.perf_counter()
                 chart_local_result = build_local_chart_extraction(split_plan)
+                chart_builder_duration_ms = round((time.perf_counter() - chart_builder_started) * 1000, 2)
                 if chart_local_result is not None:
                     deterministic_result = chart_local_result.chunk_result
                     parser_sufficient = chart_local_result.parser_sufficient
@@ -1218,11 +1220,19 @@ async def extract_payload_from_uploads(file_payloads: list) -> dict[str, Any]:
                             "Activated local chart builder "
                             f"(pages={chart_local_result.observability.get('chart_pages_detected', 0)}, "
                             f"candidates={chart_local_result.observability.get('chart_candidates_extracted', 0)}, "
-                            f"microcases={chart_local_result.observability.get('llm_microcase_count', 0)})"
+                            f"microcases={chart_local_result.observability.get('llm_microcase_count', 0)}, "
+                            f"duration_ms={chart_builder_duration_ms})"
                         ),
                         step="chart_builder",
                         status="ok" if parser_sufficient else "partial",
                     )
+                    if chart_local_result.skip_upstream_fallback:
+                        log_event(
+                            logging.INFO,
+                            "Skipped chart micro-case fallback to avoid worker timeout on dense chart document",
+                            step="chart_builder_timeout_avoidance",
+                            status="fallback",
+                        )
                 else:
                     deterministic_result, parser_sufficient, parser_notes = build_deterministic_document_facts(split_plan)
                 llm_segments = prepare_segments_for_llm(

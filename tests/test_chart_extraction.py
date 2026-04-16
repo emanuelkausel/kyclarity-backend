@@ -119,6 +119,35 @@ class ChartExtractionTests(unittest.TestCase):
         self.assertLessEqual(len(result.microcase_visual_pages), 2)
         self.assertTrue(all(page.data_url.startswith("data:image/") for page in result.microcase_visual_pages))
 
+    def test_local_chart_extraction_skips_upstream_fallback_for_dense_multi_page_chart(self):
+        segments = [
+            DocumentSegment(
+                source_file="chart.pdf",
+                page=page,
+                text=(
+                    "IMFARR Beteiligungs GmbH\n"
+                    "NFL Capital Partners S.à r.l.\n"
+                    "Acme Projekt GmbH\n"
+                    "75% IMFARR / 25% SN Bet. Holding AG\n"
+                    "Acme Holding GmbH 75% Beta Projekt GmbH\n"
+                    "50% ALARA Co\n"
+                ),
+            )
+            for page in range(1, 6)
+        ]
+        plan = sample_chart_plan(segments=segments)
+        plan.visual_pages = [sample_chart_plan(segments=[segments[0]]).visual_pages[0] for _ in range(5)]
+        for index, visual_page in enumerate(plan.visual_pages, start=1):
+            visual_page.page = index
+
+        result = build_local_chart_extraction(plan)
+
+        self.assertIsNotNone(result)
+        self.assertTrue(result.skip_upstream_fallback)
+        self.assertTrue(result.parser_sufficient)
+        self.assertIn("chart_builder:local_partial_timeout_avoidance", result.chunk_result.ambiguities)
+        self.assertLessEqual(len(result.microcase_segments), 1)
+
     def test_chart_builder_routes_only_chart_like_inputs(self):
         chart_plan = sample_chart_plan(
             segments=[DocumentSegment(source_file="chart.pdf", page=1, text="Acme GmbH\n75% Owner AG")]
@@ -172,6 +201,42 @@ class ChartExtractionTests(unittest.TestCase):
 
         self.assertTrue(chunked_mock.called or single_mock.called)
         self.assertEqual(payload["document_result_type"], "corporate")
+
+    def test_extract_payload_from_uploads_skips_upstream_for_dense_chart_timeout_avoidance(self):
+        segments = [
+            DocumentSegment(
+                source_file="chart.pdf",
+                page=page,
+                text=(
+                    "IMFARR Beteiligungs GmbH\n"
+                    "NFL Capital Partners S.à r.l.\n"
+                    "Acme Projekt GmbH\n"
+                    "75% IMFARR / 25% SN Bet. Holding AG\n"
+                    "Acme Holding GmbH 75% Beta Projekt GmbH\n"
+                    "50% ALARA Co\n"
+                ),
+            )
+            for page in range(1, 6)
+        ]
+        plan = sample_chart_plan(segments=segments)
+        plan.visual_pages = [sample_chart_plan(segments=[segments[0]]).visual_pages[0] for _ in range(5)]
+        for index, visual_page in enumerate(plan.visual_pages, start=1):
+            visual_page.page = index
+
+        with (
+            patch("services.extraction_service.route_uploaded_file", return_value=plan),
+            patch("services.extraction_service.split_plan_for_operational_classes", return_value=[plan]),
+            patch("services.extraction_service.process_chunked_document_call", new=AsyncMock(side_effect=AssertionError("should not call chunked"))),
+            patch("services.extraction_service.process_single_document_call", new=AsyncMock(side_effect=AssertionError("should not call single"))),
+        ):
+            payload = asyncio.run(
+                extract_payload_from_uploads(
+                    [UploadedFilePayload(filename="chart.pdf", content_type="application/pdf", raw=b"fake")]
+                )
+            )
+
+        self.assertEqual(payload["document_result_type"], "corporate")
+        self.assertIn("chart_builder:local_partial_timeout_avoidance", payload["ambiguity_flags"])
 
 
 if __name__ == "__main__":
