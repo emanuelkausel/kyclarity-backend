@@ -30,6 +30,7 @@ from parsers import share_capital as share_capital_parser
 from schemas import ChunkExtractionResult, Entity, FinalUBOResult, Relationship, UBOAnalysis
 from services.auth_service import get_auth_observability_snapshot, validate_auth_configuration
 from services import extraction_service as extraction_service_module
+from services.ingestion_service import extract_text_from_chart_visual_pages
 from services.postprocess_service import (
     _condense_organigram_graph,
     _is_organigram_like_document,
@@ -2919,6 +2920,38 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertEqual(plan.document_class, "organigram_or_structure_chart")
         self.assertTrue(plan.segments)
         self.assertTrue(any("IMFARR Beteiligungs GmbH" in segment.text for segment in plan.segments))
+
+    def test_route_uploaded_file_keeps_chart_pdf_visual_page_budget_broad_in_hybrid_mode(self):
+        inspection = main.PdfInspectionResult(
+            text_segments=[main.DocumentSegment(source_file="organigramm.pdf", page=1, text="Organigramm IMFARR Group")],
+            total_text_chars=400,
+            page_count=6,
+            low_text_pages=[1, 2, 3, 4, 5, 6],
+            substantial_text_pages=[1],
+            pipeline="hybrid",
+        )
+        rendered = [sample_visual_page(source_file="organigramm.pdf", page=index + 1) for index in range(6)]
+
+        with patch.object(main, "inspect_pdf_character", return_value=inspection):
+            with patch.object(main, "render_pdf_pages_to_images", return_value=rendered) as render_mock:
+                plan = main.route_uploaded_file(b"%PDF", "Struktur IMFARR Group.pdf", "application/pdf")
+
+        self.assertEqual(plan.document_class, "organigram_or_structure_chart")
+        rendered_pages = render_mock.call_args.args[2]
+        self.assertEqual(len(rendered_pages), min(inspection.page_count, main.MAX_VISUAL_PAGES_VISION))
+
+    def test_extract_text_from_chart_visual_pages_uses_all_rendered_pages(self):
+        visual_pages = [sample_visual_page(source_file="organigramm.pdf", page=index + 1) for index in range(3)]
+
+        with patch("services.ingestion_service._decode_visual_page_image", return_value=Image.new("RGB", (1200, 800), color="white")):
+            with patch(
+                "services.ingestion_service._extract_chart_ocr_text_from_image",
+                side_effect=["Alpha GmbH", "Beta GmbH", "Gamma GmbH"],
+            ):
+                segments = extract_text_from_chart_visual_pages(visual_pages, "organigramm.pdf")
+
+        self.assertEqual([segment.page for segment in segments], [1, 2, 3])
+        self.assertEqual([segment.text for segment in segments], ["Alpha GmbH", "Beta GmbH", "Gamma GmbH"])
 
     def test_route_uploaded_file_uses_hybrid_pipeline_for_mixed_pdf(self):
         inspection = main.PdfInspectionResult(

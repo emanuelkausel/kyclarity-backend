@@ -265,7 +265,7 @@ def extract_text_from_chart_visual_pages(
     """
 
     recovered_by_page: defaultdict[int | None, list[str]] = defaultdict(list)
-    for visual_page in visual_pages[:2]:
+    for visual_page in visual_pages:
         image = _decode_visual_page_image(visual_page)
         if image is None:
             continue
@@ -866,7 +866,19 @@ def route_uploaded_file(raw: bytes, filename: str, content_type: str) -> FileIng
         )
         combined_segments = merge_pdf_text_segments(inspection.text_segments, ocr_segments)
         relevant_segments = filter_relevant_segments(combined_segments) if combined_segments else []
-        pipeline_visual_limit = MAX_VISUAL_PAGES_VISION if inspection.pipeline == "vision" else MAX_VISUAL_PAGES_HYBRID
+        chart_visual_hint = bool(
+            re.search(r"\b(organigramm|organigram|structure chart|ownership chart|legend|diagramm|ubo)\b", normalize_whitespace(filename), re.I)
+            or any(
+                re.search(r"\b(organigramm|organigram|structure chart|ownership chart|legend|diagramm|ubo)\b", segment.text, re.I)
+                for segment in combined_segments
+                if segment.text
+            )
+        )
+        pipeline_visual_limit = (
+            MAX_VISUAL_PAGES_VISION
+            if inspection.pipeline == "vision" or chart_visual_hint
+            else MAX_VISUAL_PAGES_HYBRID
+        )
         ownership_pages = [
             segment.page
             for segment in relevant_segments
