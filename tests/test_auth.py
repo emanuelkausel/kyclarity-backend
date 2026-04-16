@@ -3275,9 +3275,64 @@ class ExtractHardeningTests(unittest.TestCase):
             ("Example Family Foundation", "Sample Group Holding GmbH", "owns"),
             {(rel.from_entity_name, rel.to_entity_name, rel.relationship_type) for rel in condensed_relationships},
         )
-        self.assertNotIn(
+        self.assertIn(
             "Development Partner Co-Investment S.a r.l.",
             {entity.name for entity in condensed_entities},
+        )
+        self.assertNotIn(
+            ("Virtus Beteiligungs GmbH", "Development Partner Co-Investment S.a r.l.", "owns"),
+            {(rel.from_entity_name, rel.to_entity_name, rel.relationship_type) for rel in condensed_relationships},
+        )
+
+    def test_condense_organigram_graph_preserves_additional_company_entities_without_weak_edges(self):
+        entities = [
+            sample_entity(entity_id="company-1", name="Target GmbH", canonical_name="target gmbh", registration_number="FN 100000a"),
+            sample_entity(entity_id="company-2", name="Holding GmbH", canonical_name="holding gmbh", registration_number="FN 100000b"),
+            sample_entity(entity_id="company-3", name="Minority GmbH", canonical_name="minority gmbh", registration_number="FN 100000c"),
+            sample_entity(entity_id="company-4", name="Detached Project GmbH", canonical_name="detached project gmbh", registration_number="FN 100000d"),
+            sample_entity(entity_id="person-1", entity_type="person", name="Alice Example", canonical_name="alice example", jurisdiction=None),
+        ]
+        relationships = [
+            sample_relationship(
+                relationship_id="rel-1",
+                from_entity_name="Holding GmbH",
+                to_entity_name="Target GmbH",
+                relationship_type="owns",
+                ownership_percent=90.0,
+                evidence_text="",
+            ),
+            sample_relationship(
+                relationship_id="rel-2",
+                from_entity_name="Minority GmbH",
+                to_entity_name="Target GmbH",
+                relationship_type="owns",
+                ownership_percent=10.0,
+                evidence_text="",
+            ),
+            sample_relationship(
+                relationship_id="rel-3",
+                from_entity_name="Alice Example",
+                to_entity_name="Target GmbH",
+                relationship_type="managing_director_of",
+                ownership_percent=None,
+                evidence_text="",
+            ),
+        ]
+
+        condensed_entities, condensed_relationships, _target_name = _condense_organigram_graph(
+            entities,
+            relationships,
+            [main.DocumentSegment(source_file="synthetic_structure_chart.pdf", page=1, text="")],
+        )
+
+        self.assertIn("Detached Project GmbH", {entity.name for entity in condensed_entities})
+        self.assertEqual(
+            {
+                ("Holding GmbH", "Target GmbH", "owns"),
+                ("Minority GmbH", "Target GmbH", "owns"),
+                ("Alice Example", "Target GmbH", "managing_director_of"),
+            },
+            {(rel.from_entity_name, rel.to_entity_name, rel.relationship_type) for rel in condensed_relationships},
         )
 
     def test_condense_organigram_graph_uses_filename_hint_for_group_target(self):

@@ -807,6 +807,34 @@ def _condense_organigram_graph(
         for entity in entities
         if canonicalize_name(entity.name) in retained_keys
     ]
+    retained_company_keys = {
+        canonicalize_name(entity.name)
+        for entity in retained_entities
+        if entity.entity_type in {"company", "foundation", "trust"}
+    }
+    if retained_relationships:
+        # Keep a limited set of standalone legal entities visible for chart-like
+        # documents. This preserves recognition breadth without inventing weak
+        # edges or forcing the frontend to infer structural connectivity.
+        supplemental_company_entities = [
+            entity
+            for entity in entities
+            if entity.entity_type in {"company", "foundation", "trust"}
+            and canonicalize_name(entity.name) not in retained_company_keys
+            and confidence_rank(entity.confidence) >= confidence_rank("medium")
+        ]
+        supplemental_company_entities.sort(
+            key=lambda entity: (
+                -confidence_rank(entity.confidence),
+                0 if entity.registration_number else 1,
+                0 if entity.address else 1,
+                entity.page if entity.page is not None else 10_000,
+                canonicalize_name(entity.name),
+            )
+        )
+        supplemental_slots = max(0, 12 - len(retained_company_keys))
+        if supplemental_slots:
+            retained_entities.extend(supplemental_company_entities[:supplemental_slots])
     filename_hinted_target = any(token in (focus_target.name or "").lower() for token in _organigram_filename_tokens(segments))
     if not retained_relationships:
         return entities, relationships, focus_target.name
