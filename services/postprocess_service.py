@@ -296,6 +296,30 @@ def build_fast_chart_partial_output(
             return True
         if "%" in normalized:
             return True
+        # Timeline labels and numbered legend entries frequently inherit a
+        # legal-form token from nearby OCR, but they should never survive as
+        # entities in the public partial graph.
+        if re.search(r"\b\d{1,2}\.\d{1,2}\.\d{4}\b", normalized):
+            return True
+        if re.search(r"\b(?:ubo|projekte?\s+in|weitere\s+deu|weitere\s+lux)\b", normalized, re.I):
+            return True
+        # Short generic legal-form stubs are section labels or OCR damage, not
+        # resolvable legal entities with ownership meaning.
+        if re.fullmatch(r"privatstiftung", normalized, re.I):
+            return True
+        if re.fullmatch(r"gmbh\s+holding\s+ag", normalized, re.I):
+            return True
+        if re.fullmatch(r"gmbh\s+schaft\s+mbh", normalized, re.I):
+            return True
+        legal_form_matches = re.findall(
+            r"\b(?:gmbh(?:\s*&\s*co\s*kg)?|ag|kg|og|ohg|s\.?\s*a\.?\s*r\.?\s*l\.?|sarl|scsp|privatstiftung|stiftung)\b",
+            normalized,
+            re.I,
+        )
+        # Merged strips like "Foo GmbH Bar GmbH" are common chart OCR failures.
+        # Rejecting them is safer than inventing a synthetic combined company.
+        if len(legal_form_matches) >= 2:
+            return True
         if re.search(
             r"\b(?:fn|firmenbuch|hrb|hra|uid|stnr|rcs|projekt|partner|weitere|gr[üu]ndung|"
             r"rathausstr|straße|str\.|platz|gebäude)\b",

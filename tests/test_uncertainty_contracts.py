@@ -536,3 +536,69 @@ class UncertaintyContractTests(unittest.TestCase):
 
         self.assertEqual(payload["ubo_analysis"]["ambiguity_details"][0]["code"], "chart:registration_reference_unbound")
         self.assertEqual(payload["ubo_analysis"]["ambiguity_details"][0]["message"], message)
+
+    def test_fast_chart_partial_filters_merged_legal_form_labels_and_timeline_noise(self):
+        result = FinalUBOResult(
+            entities=[
+                sample_entity(entity_id="company-1", name="IMFARR Beteiligungs GmbH"),
+                sample_entity(
+                    entity_id="company-2",
+                    name="Central Park CP GmbH Virtus Siebenundzwanzig Beteiligungs GmbH",
+                ),
+                sample_entity(entity_id="company-3", name="12.11.2021 NFa Privatstiftung 1"),
+                sample_entity(entity_id="company-4", name="DP AG Projekte in deutschen Projektgesellschaften:"),
+                sample_entity(entity_id="company-5", name="Privatstiftung", entity_type="foundation"),
+            ],
+            relationships=[],
+            ubo_analysis=UBOAnalysis(
+                target_entity=None,
+                ubo_list=[],
+                ownership_ubos=[],
+                foundation_ubos=[],
+                control_ubos=[],
+                fallback_ubos=[],
+                chains=[],
+                notes=[],
+                unresolved_ambiguities=[],
+            ),
+        )
+
+        filtered = build_fast_chart_partial_output(result, [])
+
+        self.assertEqual([entity.name for entity in filtered.entities], ["IMFARR Beteiligungs GmbH"])
+
+    def test_fast_chart_partial_drops_structural_edges_to_filtered_chart_blobs(self):
+        result = FinalUBOResult(
+            entities=[
+                sample_entity(entity_id="company-1", name="IMFARR Beteiligungs GmbH"),
+                sample_entity(
+                    entity_id="company-2",
+                    name="Montibus Kreuzberg GmbH MONTIBUS Projektentwicklungs GmbH",
+                ),
+            ],
+            relationships=[
+                sample_relationship(
+                    relationship_id="rel-1",
+                    from_name="IMFARR Beteiligungs GmbH",
+                    to_name="Montibus Kreuzberg GmbH MONTIBUS Projektentwicklungs GmbH",
+                    relationship_type="owns",
+                    ownership_percent=50.0,
+                )
+            ],
+            ubo_analysis=UBOAnalysis(
+                target_entity=None,
+                ubo_list=[],
+                ownership_ubos=[],
+                foundation_ubos=[],
+                control_ubos=[],
+                fallback_ubos=[],
+                chains=[],
+                notes=[],
+                unresolved_ambiguities=[],
+            ),
+        )
+
+        filtered = build_fast_chart_partial_output(result, [])
+
+        self.assertEqual(len(filtered.entities), 1)
+        self.assertFalse(filtered.relationships)
