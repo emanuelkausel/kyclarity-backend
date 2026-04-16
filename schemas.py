@@ -181,6 +181,12 @@ class UBOAnalysis(BaseModel):
     chains: list[UBOChain] = Field(default_factory=list)
     notes: list[str] = Field(default_factory=list)
     unresolved_ambiguities: list[str] = Field(default_factory=list)
+    ambiguous_entities: list[str] = Field(default_factory=list)
+    ambiguous_edges: list[str] = Field(default_factory=list)
+    unresolved_percentages: list[str] = Field(default_factory=list)
+    unresolved_directions: list[str] = Field(default_factory=list)
+    unsupported_regions: list[str] = Field(default_factory=list)
+    weak_evidence_flags: list[str] = Field(default_factory=list)
 
 
 class FinalUBOResult(BaseModel):

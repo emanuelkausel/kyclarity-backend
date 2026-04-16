@@ -154,6 +154,40 @@ class UncertaintyContractTests(unittest.TestCase):
         self.assertEqual(rel_payload["provenance"], "repaired")
         self.assertTrue(rel_payload["ambiguity_flags"])
 
+    def test_build_response_payload_exposes_structured_chart_uncertainty_fields(self):
+        result = FinalUBOResult(
+            entities=[sample_entity(entity_id="a", name="Acme GmbH")],
+            relationships=[],
+            ubo_analysis=UBOAnalysis(
+                target_entity="Acme GmbH",
+                ubo_list=[],
+                ownership_ubos=[],
+                foundation_ubos=[],
+                control_ubos=[],
+                fallback_ubos=[],
+                chains=[],
+                notes=[],
+                unresolved_ambiguities=[
+                    "chart_ambiguous_entity:SN Bet. Holding AG",
+                    "chart_unresolved_percentage:50% ALARA Co",
+                    "chart_weak_evidence:Acme Holding GmbH 75% Beta Projekt GmbH",
+                ],
+                ambiguous_entities=["SN Bet. Holding AG"],
+                unresolved_percentages=["50% ALARA Co"],
+                weak_evidence_flags=["Acme Holding GmbH 75% Beta Projekt GmbH"],
+            ),
+        )
+
+        payload = build_response_payload(result)
+
+        self.assertIn("chart:ambiguous_entity", payload["quality"]["ambiguity_flags"])
+        self.assertEqual(payload["ubo_analysis"]["ambiguous_entities"], ["SN Bet. Holding AG"])
+        self.assertEqual(payload["ubo_analysis"]["unresolved_percentages"], ["50% ALARA Co"])
+        self.assertEqual(
+            payload["ubo_analysis"]["weak_evidence_flags"],
+            ["Acme Holding GmbH 75% Beta Projekt GmbH"],
+        )
+
     def test_post_process_skips_weak_endpoint_materialization(self):
         final_output = FinalUBOResult(
             entities=[sample_entity(entity_id="company-1", name="Acme KG", canonical_name="acme kg")],
@@ -183,6 +217,41 @@ class UncertaintyContractTests(unittest.TestCase):
         self.assertFalse(any(entity.name == "wird mit" for entity in processed.entities))
         self.assertTrue(
             any("Skipped weak endpoint materialization" in note for note in processed.ubo_analysis.unresolved_ambiguities)
+        )
+
+    def test_post_process_extracts_structured_chart_uncertainty_from_builder_markers(self):
+        final_output = FinalUBOResult(
+            entities=[sample_entity(entity_id="company-1", name="Acme GmbH", canonical_name="acme gmbh")],
+            relationships=[],
+            ubo_analysis=UBOAnalysis(
+                target_entity="Acme GmbH",
+                ubo_list=[],
+                ownership_ubos=[],
+                foundation_ubos=[],
+                control_ubos=[],
+                fallback_ubos=[],
+                chains=[],
+                notes=[],
+                unresolved_ambiguities=[],
+            ),
+        )
+
+        processed = post_process_final_output(
+            final_output,
+            [],
+            [
+                "chart_ambiguous_edge:Acme Holding GmbH 75% Beta Projekt GmbH",
+                "chart_unresolved_direction:Acme Holding GmbH 75% Beta Projekt GmbH",
+            ],
+        )
+
+        self.assertEqual(
+            processed.ubo_analysis.ambiguous_edges,
+            ["Acme Holding GmbH 75% Beta Projekt GmbH"],
+        )
+        self.assertEqual(
+            processed.ubo_analysis.unresolved_directions,
+            ["Acme Holding GmbH 75% Beta Projekt GmbH"],
         )
 
     def test_build_response_payload_downgrades_fallback_only_ubo_confidence(self):

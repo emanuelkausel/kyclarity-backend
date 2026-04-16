@@ -173,6 +173,18 @@ def _normalize_ambiguity_message(message: str) -> str:
     lowered = normalized.lower()
     if not normalized:
         return normalized
+    if normalized.startswith("chart_ambiguous_entity:"):
+        return "chart:ambiguous_entity"
+    if normalized.startswith("chart_ambiguous_edge:"):
+        return "chart:ambiguous_edge"
+    if normalized.startswith("chart_unresolved_percentage:"):
+        return "chart:unresolved_percentage"
+    if normalized.startswith("chart_unresolved_direction:"):
+        return "chart:unresolved_direction"
+    if normalized.startswith("chart_unsupported_region:"):
+        return "chart:unsupported_region"
+    if normalized.startswith("chart_weak_evidence:"):
+        return "chart:weak_evidence"
     if normalized.startswith("chart:") or normalized.startswith("target_entity:") or normalized.startswith("ubo:"):
         return normalized
     if "liability amounts were not converted into ownership percentages" in lowered:
@@ -217,6 +229,47 @@ def _build_ambiguity_details(messages: list[str]) -> list[dict[str, str]]:
         seen_pairs.add(pair)
         details.append({"code": code, "message": pair[1]})
     return details
+
+
+def _extract_chart_uncertainty_fields(messages: list[str]) -> dict[str, list[str]]:
+    """Expose chart-specific uncertainty buckets without leaking whole documents.
+
+    The chart builder emits short region snippets with a stable prefix. We keep
+    the full snippets only in dedicated uncertainty buckets so clients do not
+    need to parse `ambiguity_flags`, while the generic ambiguity layer can stay
+    code-only and compact.
+    """
+
+    buckets = {
+        "ambiguous_entities": [],
+        "ambiguous_edges": [],
+        "unresolved_percentages": [],
+        "unresolved_directions": [],
+        "unsupported_regions": [],
+        "weak_evidence_flags": [],
+    }
+    prefix_map = {
+        "chart_ambiguous_entity:": "ambiguous_entities",
+        "chart_ambiguous_edge:": "ambiguous_edges",
+        "chart_unresolved_percentage:": "unresolved_percentages",
+        "chart_unresolved_direction:": "unresolved_directions",
+        "chart_unsupported_region:": "unsupported_regions",
+        "chart_weak_evidence:": "weak_evidence_flags",
+    }
+    for message in messages:
+        normalized = normalize_whitespace(message)
+        for prefix, bucket_name in prefix_map.items():
+            if not normalized.startswith(prefix):
+                continue
+            snippet = normalize_whitespace(normalized.split(":", 1)[1])
+            if snippet:
+                buckets[bucket_name].append(snippet)
+            break
+    return {
+        key: sorted(set(values))
+        for key, values in buckets.items()
+        if values
+    }
 
 
 def build_identity_response_payload(
@@ -1305,6 +1358,9 @@ def post_process_final_output(
     if chart_quality_notes:
         unresolved_ambiguities = sorted(set([*ubo_analysis.unresolved_ambiguities, *chart_quality_notes]))
         ubo_analysis = ubo_analysis.model_copy(update={"unresolved_ambiguities": unresolved_ambiguities})
+    chart_uncertainty_fields = _extract_chart_uncertainty_fields(ubo_analysis.unresolved_ambiguities)
+    if chart_uncertainty_fields:
+        ubo_analysis = ubo_analysis.model_copy(update=chart_uncertainty_fields)
     if chart_target_name and ubo_analysis.target_entity != chart_target_name:
         ubo_analysis = ubo_analysis.model_copy(update={"target_entity": chart_target_name})
     return FinalUBOResult(

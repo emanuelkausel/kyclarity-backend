@@ -64,6 +64,7 @@ from services.cache_service import (
     get_cached_extraction_result,
     store_cached_extraction_result,
 )
+from services.chart_extraction_service import build_local_chart_extraction
 from services.ingestion_service import route_uploaded_file
 from services.job_service import purge_expired_jobs
 from services.openai_service import (
@@ -1206,12 +1207,31 @@ async def extract_payload_from_uploads(file_payloads: list) -> dict[str, Any]:
                 )
                 pages_by_operational_class[operational_class] += page_count
                 filtered_segments = split_plan.relevant_segments or split_plan.segments
-                deterministic_result, parser_sufficient, parser_notes = build_deterministic_document_facts(split_plan)
+                chart_local_result = build_local_chart_extraction(split_plan)
+                if chart_local_result is not None:
+                    deterministic_result = chart_local_result.chunk_result
+                    parser_sufficient = chart_local_result.parser_sufficient
+                    parser_notes = list(chart_local_result.parser_notes)
+                    log_event(
+                        logging.INFO,
+                        (
+                            "Activated local chart builder "
+                            f"(pages={chart_local_result.observability.get('chart_pages_detected', 0)}, "
+                            f"candidates={chart_local_result.observability.get('chart_candidates_extracted', 0)}, "
+                            f"microcases={chart_local_result.observability.get('llm_microcase_count', 0)})"
+                        ),
+                        step="chart_builder",
+                        status="ok" if parser_sufficient else "partial",
+                    )
+                else:
+                    deterministic_result, parser_sufficient, parser_notes = build_deterministic_document_facts(split_plan)
                 llm_segments = prepare_segments_for_llm(
                     filtered_segments,
                     document_class=split_plan.document_class,
                 )
-                if not llm_segments and filtered_segments:
+                if chart_local_result is not None:
+                    llm_segments = chart_local_result.microcase_segments
+                if chart_local_result is None and not llm_segments and filtered_segments:
                     llm_segments = filtered_segments[: min(len(filtered_segments), 2)]
                     log_event(
                         logging.INFO,
@@ -1225,6 +1245,12 @@ async def extract_payload_from_uploads(file_payloads: list) -> dict[str, Any]:
                     llm_segments=llm_segments,
                     document_class=split_plan.document_class,
                 )
+                if chart_local_result is not None:
+                    # Hard chart cases stay on the local OCR/deterministic path.
+                    # Any fallback escalation is restricted to a couple of
+                    # small region crops plus their text snippets instead of
+                    # re-sending full organigram pages upstream.
+                    visual_pages_for_extraction = chart_local_result.microcase_visual_pages[:2]
                 if split_plan.pipeline == "hybrid" and should_deescalate_hybrid_to_text(
                     document_class=split_plan.document_class,
                     segments=llm_segments,

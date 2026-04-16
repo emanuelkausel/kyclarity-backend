@@ -1,0 +1,178 @@
+from __future__ import annotations
+
+import asyncio
+import base64
+import io
+import unittest
+from unittest.mock import AsyncMock, patch
+
+from PIL import Image
+from config.runtime import DocumentSegment, FileIngestionPlan, UploadedFilePayload, VisualDocumentPage
+from domain.chart_graph_builder import build_chart_candidate_graph, extract_page_chart_candidates
+from services.chart_extraction_service import build_local_chart_extraction, should_use_local_chart_builder
+from services.extraction_service import extract_payload_from_uploads
+
+
+def sample_chart_plan(*, document_class: str = "organigram_or_structure_chart", segments: list[DocumentSegment]) -> FileIngestionPlan:
+    image = Image.new("RGB", (400, 900), color="white")
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG")
+    encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
+    return FileIngestionPlan(
+        pipeline="hybrid",
+        segments=segments,
+        visual_pages=[
+            VisualDocumentPage(
+                source_file="chart.pdf",
+                page=1,
+                mime_type="image/png",
+                data_url=f"data:image/png;base64,{encoded}",
+            )
+        ],
+        relevant_segments=segments,
+        strategy_hint="chart",
+        document_class=document_class,
+        decision_trace=["chart-like layout detected"],
+    )
+
+
+class ChartExtractionTests(unittest.TestCase):
+    def test_extract_page_chart_candidates_keeps_roles_percentages_and_unresolved_regions(self):
+        segments = [
+            DocumentSegment(
+                source_file="chart.pdf",
+                page=1,
+                text=(
+                    "IMFARR Beteiligungs GmbH\n"
+                    "75% IMFARR / 25% SN Bet. Holding AG\n"
+                    "GF Ernst Gassner\n"
+                    "50% ALARA Co\n"
+                ),
+            )
+        ]
+
+        pages = extract_page_chart_candidates(segments)
+
+        self.assertEqual(len(pages), 1)
+        self.assertTrue(pages[0].entities)
+        self.assertTrue(pages[0].roles)
+        self.assertTrue(pages[0].percentages)
+        self.assertTrue(pages[0].unresolved_percentages)
+
+    def test_build_chart_candidate_graph_preserves_ambiguous_direction_without_final_edge(self):
+        segments = [
+            DocumentSegment(
+                source_file="chart.pdf",
+                page=1,
+                text="Acme Holding GmbH 75% Beta Projekt GmbH",
+            )
+        ]
+
+        assembly = build_chart_candidate_graph(extract_page_chart_candidates(segments), source_file="chart.pdf")
+
+        self.assertFalse(assembly.chunk_result.relationships)
+        self.assertTrue(any(item.startswith("chart_ambiguous_edge:") for item in assembly.chunk_result.ambiguities))
+        self.assertTrue(assembly.microcase_segments)
+
+    def test_local_chart_extraction_merges_aliases_without_collapsing_distinct_companies(self):
+        segments = [
+            DocumentSegment(
+                source_file="chart.pdf",
+                page=1,
+                text=(
+                    "NFL Capital Partners S.à r.l.\n"
+                    "75% IMFARR / 25% SN Bet. Holding AG\n"
+                ),
+            ),
+            DocumentSegment(
+                source_file="chart.pdf",
+                page=2,
+                text=(
+                    "SN Beteiligungen Holding AG\n"
+                    "YN Beteiligungen Holding AG\n"
+                    "IMFARR Beteiligungs GmbH\n"
+                ),
+            ),
+        ]
+
+        result = build_local_chart_extraction(sample_chart_plan(segments=segments))
+
+        self.assertIsNotNone(result)
+        entity_names = sorted(entity.name for entity in result.chunk_result.entities)
+        self.assertIn("SN Beteiligungen Holding AG", entity_names)
+        self.assertIn("YN Beteiligungen Holding AG", entity_names)
+        self.assertNotIn("SN Bet. Holding AG", entity_names)
+
+    def test_local_chart_extraction_builds_small_visual_microcase_crops(self):
+        segments = [
+            DocumentSegment(
+                source_file="chart.pdf",
+                page=1,
+                text="Acme Holding GmbH 75% Beta Projekt GmbH",
+            )
+        ]
+
+        result = build_local_chart_extraction(sample_chart_plan(segments=segments))
+
+        self.assertIsNotNone(result)
+        self.assertTrue(result.microcase_visual_pages)
+        self.assertLessEqual(len(result.microcase_visual_pages), 2)
+        self.assertTrue(all(page.data_url.startswith("data:image/") for page in result.microcase_visual_pages))
+
+    def test_chart_builder_routes_only_chart_like_inputs(self):
+        chart_plan = sample_chart_plan(
+            segments=[DocumentSegment(source_file="chart.pdf", page=1, text="Acme GmbH\n75% Owner AG")]
+        )
+        register_plan = sample_chart_plan(
+            document_class="corporate_register_excerpt",
+            segments=[DocumentSegment(source_file="register.pdf", page=1, text="Firmenbuchnummer FN 12345")],
+        )
+
+        self.assertTrue(should_use_local_chart_builder(chart_plan))
+        self.assertFalse(should_use_local_chart_builder(register_plan))
+
+    def test_extract_payload_from_uploads_uses_text_only_microcases_for_chart_docs(self):
+        segments = [
+            DocumentSegment(
+                source_file="chart.pdf",
+                page=1,
+                text="Acme Holding GmbH 75% Beta Projekt GmbH",
+            )
+        ]
+        plan = sample_chart_plan(segments=segments)
+        async def fake_chunked(microcase_segments):
+            self.assertTrue(microcase_segments)
+            self.assertLessEqual(len(microcase_segments), 3)
+            self.assertTrue(all(len(segment.text) < 220 for segment in microcase_segments))
+            from schemas import ChunkExtractionResult
+
+            return ChunkExtractionResult(entities=[], relationships=[], ambiguities=[])
+
+        async def fake_single(segments, visual_pages=None, document_class=None):
+            self.assertTrue(segments)
+            self.assertLessEqual(len(segments), 3)
+            self.assertTrue(all(len(segment.text) < 220 for segment in segments))
+            self.assertTrue(visual_pages)
+            self.assertLessEqual(len(visual_pages), 2)
+            from schemas import ChunkExtractionResult
+
+            return ChunkExtractionResult(entities=[], relationships=[], ambiguities=[])
+
+        with (
+            patch("services.extraction_service.route_uploaded_file", return_value=plan),
+            patch("services.extraction_service.split_plan_for_operational_classes", return_value=[plan]),
+            patch("services.extraction_service.process_chunked_document_call", side_effect=fake_chunked) as chunked_mock,
+            patch("services.extraction_service.process_single_document_call", side_effect=fake_single) as single_mock,
+        ):
+            payload = asyncio.run(
+                extract_payload_from_uploads(
+                    [UploadedFilePayload(filename="chart.pdf", content_type="application/pdf", raw=b"fake")]
+                )
+            )
+
+        self.assertTrue(chunked_mock.called or single_mock.called)
+        self.assertEqual(payload["document_result_type"], "corporate")
+
+
+if __name__ == "__main__":
+    unittest.main()

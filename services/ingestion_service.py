@@ -608,6 +608,57 @@ def build_visual_page_tiles(
         return [visual_page]
 
 
+def build_visual_page_region_crop(
+    visual_page: VisualDocumentPage,
+    *,
+    line_start: int,
+    line_end: int,
+    total_lines: int,
+    horizontal_padding_ratio: float = 0.04,
+    vertical_padding_ratio: float = 0.05,
+) -> VisualDocumentPage | None:
+    """Approximate a chart region crop from OCR line positions.
+
+    The chart builder only keeps short-lived line-index metadata, not full OCR
+    layouts. We therefore map the unresolved snippet back onto a conservative
+    vertical band of the already-rendered page image. This keeps the fallback
+    visual payload small without pretending we have exact bounding boxes.
+    """
+
+    if total_lines <= 0:
+        return None
+    try:
+        header, encoded = visual_page.data_url.split(",", 1)
+        mime_type = header.split(":", 1)[1].split(";", 1)[0]
+        with Image.open(io.BytesIO(base64.b64decode(encoded))) as image:
+            normalized = _flatten_image_to_rgb(ImageOps.exif_transpose(image))
+            width, height = normalized.size
+            if width < 32 or height < 32:
+                return visual_page
+
+            start_ratio = max(0.0, min(1.0, line_start / max(total_lines, 1)))
+            end_ratio = max(start_ratio, min(1.0, (line_end + 1) / max(total_lines, 1)))
+            left = max(0, int(width * horizontal_padding_ratio))
+            right = min(width, int(width * (1.0 - horizontal_padding_ratio)))
+            upper = max(0, int(height * max(0.0, start_ratio - vertical_padding_ratio)))
+            lower = min(height, int(height * min(1.0, end_ratio + vertical_padding_ratio)))
+            if lower - upper < max(40, height // 8):
+                center = (upper + lower) // 2
+                half_band = max(20, height // 10)
+                upper = max(0, center - half_band)
+                lower = min(height, center + half_band)
+            cropped = normalized.crop((left, upper, right, lower))
+            cropped_mime_type, cropped_data_url = image_to_multimodal_data_url(cropped)
+            return VisualDocumentPage(
+                source_file=visual_page.source_file,
+                page=visual_page.page,
+                mime_type=cropped_mime_type or mime_type,
+                data_url=cropped_data_url,
+            )
+    except Exception:
+        return None
+
+
 def extract_text_from_pdf(raw: bytes, filename: str) -> list[DocumentSegment]:
     """Extract machine-readable PDF text without invoking OCR or vision."""
 
