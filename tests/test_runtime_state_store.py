@@ -11,7 +11,7 @@ from unittest.mock import patch
 from fastapi import HTTPException
 from starlette.requests import Request
 
-from config.runtime import ExtractionJob, UploadedFilePayload
+from config.runtime import CURRENT_RESULT_VERSION, ExtractionJob, UploadedFilePayload
 from services import job_spool_service as spool_module
 from services import runtime_state_store as runtime_state_module
 from services.auth_service import AuthPrincipal, enforce_rate_limits
@@ -88,6 +88,8 @@ class RuntimeStateStoreTests(unittest.TestCase):
         self.assertEqual(get_job_by_request("client-a", "req-1").job_id, "job-1")
         self.assertEqual(reloaded_job.result["entities"][0]["evidence_text"], None)
         self.assertEqual(reloaded_job.result["entities"][0]["source_file"], None)
+        self.assertEqual(reloaded_job.result_version, CURRENT_RESULT_VERSION)
+        self.assertEqual(reloaded_job.result["result_version"], CURRENT_RESULT_VERSION)
 
         with sqlite3.connect(self.db_path) as conn:
             row = conn.execute("SELECT payload_json FROM jobs WHERE job_id = ?", ("job-1",)).fetchone()

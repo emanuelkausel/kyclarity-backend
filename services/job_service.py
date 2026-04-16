@@ -14,6 +14,12 @@ from datetime import datetime, timezone
 from typing import Any, Iterator
 
 from config.runtime import (
+    CURRENT_EXTRACTOR_VERSION,
+    CURRENT_GIT_SHA,
+    CURRENT_PIPELINE_VERSION,
+    CURRENT_POSTPROCESS_VERSION,
+    CURRENT_RESPONSE_SCHEMA_VERSION,
+    CURRENT_RESULT_VERSION,
     ExtractionJob,
     RETENTION_INCLUDE_EVIDENCE_TEXT,
     RETENTION_INCLUDE_LEGACY_IDS,
@@ -195,6 +201,41 @@ def minimize_payload_for_retention(payload: dict[str, Any] | None) -> dict[str, 
     return minimize(payload)
 
 
+def build_job_result_version_metadata() -> dict[str, Any]:
+    """Expose one stable runtime compatibility fingerprint for async job reuse."""
+
+    return {
+        "result_version": CURRENT_RESULT_VERSION,
+        "extractor_version": CURRENT_EXTRACTOR_VERSION,
+        "response_schema_version": CURRENT_RESPONSE_SCHEMA_VERSION,
+        "pipeline_version": CURRENT_PIPELINE_VERSION,
+        "postprocess_version": CURRENT_POSTPROCESS_VERSION,
+        "git_sha": CURRENT_GIT_SHA,
+    }
+
+
+def attach_job_result_version_metadata(payload: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Persist compatibility metadata alongside every completed job result."""
+
+    if payload is None:
+        return None
+    return {**payload, **build_job_result_version_metadata()}
+
+
+def job_is_compatible_with_current_runtime(job: ExtractionJob | None) -> bool:
+    """Allow reuse only when the stored completed job matches current semantics."""
+
+    if job is None or job.status != JOB_STATUS_COMPLETED:
+        return False
+    return (
+        job.result_version == CURRENT_RESULT_VERSION
+        and job.extractor_version == CURRENT_EXTRACTOR_VERSION
+        and job.response_schema_version == CURRENT_RESPONSE_SCHEMA_VERSION
+        and job.pipeline_version == CURRENT_PIPELINE_VERSION
+        and job.postprocess_version == CURRENT_POSTPROCESS_VERSION
+    )
+
+
 def serialize_job(job: ExtractionJob) -> dict[str, Any]:
     payload = {
         "job_id": job.job_id,
@@ -207,6 +248,12 @@ def serialize_job(job: ExtractionJob) -> dict[str, Any]:
         "completed_at": job.completed_at,
         "failed_at": job.failed_at,
         "retry_count": job.retry_count,
+        "result_version": job.result_version,
+        "extractor_version": job.extractor_version,
+        "response_schema_version": job.response_schema_version,
+        "pipeline_version": job.pipeline_version,
+        "postprocess_version": job.postprocess_version,
+        "git_sha": job.git_sha,
     }
     if job.result is not None:
         payload["result"] = job.result
@@ -231,6 +278,13 @@ def job_from_payload(payload: dict[str, Any]) -> ExtractionJob:
         failed_at=payload.get("failed_at"),
         retry_count=int(payload.get("retry_count") or 0),
         result=payload.get("result"),
+        result_version=payload.get("result_version") or (payload.get("result") or {}).get("result_version"),
+        extractor_version=payload.get("extractor_version") or (payload.get("result") or {}).get("extractor_version"),
+        response_schema_version=payload.get("response_schema_version")
+        or (payload.get("result") or {}).get("response_schema_version"),
+        pipeline_version=payload.get("pipeline_version") or (payload.get("result") or {}).get("pipeline_version"),
+        postprocess_version=payload.get("postprocess_version") or (payload.get("result") or {}).get("postprocess_version"),
+        git_sha=payload.get("git_sha") or (payload.get("result") or {}).get("git_sha"),
         last_error=payload.get("last_error"),
         concurrency_token=payload.get("concurrency_token"),
         spool_path=payload.get("spool_path"),
@@ -302,7 +356,15 @@ def update_job(
         job.status = status
     job.updated_at = now_iso
     if result is not None:
-        job.result = minimize_payload_for_retention(result)
+        versioned_result = attach_job_result_version_metadata(result)
+        job.result = minimize_payload_for_retention(versioned_result)
+        metadata = build_job_result_version_metadata()
+        job.result_version = metadata["result_version"]
+        job.extractor_version = metadata["extractor_version"]
+        job.response_schema_version = metadata["response_schema_version"]
+        job.pipeline_version = metadata["pipeline_version"]
+        job.postprocess_version = metadata["postprocess_version"]
+        job.git_sha = metadata["git_sha"]
     effective_error = error if error is not None else last_error
     if effective_error is not None:
         job.last_error = sanitized_job_error_payload(effective_error)

@@ -261,9 +261,10 @@ class ExtractHardeningTests(unittest.TestCase):
             files=files if files is not None else {"files": ("test.txt", io.BytesIO(b"abc"), "text/plain")},
         )
 
-    def create_job(self, *, files=None, headers=None):
+    def create_job(self, *, files=None, headers=None, params=None):
         return self.client.post(
             "/jobs",
+            params=params,
             headers=self.base_headers if headers is None else headers,
             files=files if files is not None else {"files": ("test.txt", io.BytesIO(b"abc"), "text/plain")},
         )
@@ -699,14 +700,67 @@ class ExtractHardeningTests(unittest.TestCase):
     def test_create_job_reuses_existing_job_for_same_request_id(self):
         headers = {"X-API-Key": "test-secret", "X-Request-ID": "job-req-idempotent"}
         with patch.object(main, "extract_payload_from_uploads", fake_extract_payload_from_uploads):
-            first_response = self.create_job(headers=headers)
-            self.assertEqual(first_response.status_code, 202)
-            first_payload = first_response.json()
-            second_response = self.create_job(headers=headers)
-            self.assertEqual(second_response.status_code, 200)
-            second_payload = second_response.json()
-            self.assertEqual(second_payload["job_id"], first_payload["job_id"])
-            self.wait_for_job(first_payload["job_id"], headers=headers)
+            with patch("services.job_handlers.extract_payload_from_uploads", fake_extract_payload_from_uploads):
+                first_response = self.create_job(headers=headers)
+                self.assertEqual(first_response.status_code, 202)
+                first_payload = first_response.json()
+                first_terminal = self.wait_for_job(first_payload["job_id"], headers=headers, timeout_seconds=2.0)
+                self.assertEqual(first_terminal["status"], "completed")
+                second_response = self.create_job(headers=headers)
+                self.assertEqual(second_response.status_code, 200)
+                second_payload = second_response.json()
+                self.assertEqual(second_payload["job_id"], first_payload["job_id"])
+                self.assertEqual(
+                    second_payload["result"]["result_version"],
+                    main._job_service_module.CURRENT_RESULT_VERSION,
+                )
+
+    def test_create_job_denies_reuse_when_result_version_changes(self):
+        headers = {"X-API-Key": "test-secret", "X-Request-ID": "job-req-versioned"}
+        version_kwargs_v1 = {
+            "CURRENT_RESULT_VERSION": "test-version-v1",
+            "CURRENT_EXTRACTOR_VERSION": "test-version-v1",
+            "CURRENT_RESPONSE_SCHEMA_VERSION": "test-version-v1",
+            "CURRENT_PIPELINE_VERSION": "test-version-v1",
+            "CURRENT_POSTPROCESS_VERSION": "test-version-v1",
+        }
+        version_kwargs_v2 = {
+            "CURRENT_RESULT_VERSION": "test-version-v2",
+            "CURRENT_EXTRACTOR_VERSION": "test-version-v2",
+            "CURRENT_RESPONSE_SCHEMA_VERSION": "test-version-v2",
+            "CURRENT_PIPELINE_VERSION": "test-version-v2",
+            "CURRENT_POSTPROCESS_VERSION": "test-version-v2",
+        }
+        with patch.object(main, "extract_payload_from_uploads", fake_extract_payload_from_uploads):
+            with patch("services.job_handlers.extract_payload_from_uploads", fake_extract_payload_from_uploads):
+                with patch.multiple(main._job_service_module, **version_kwargs_v1):
+                    first_response = self.create_job(headers=headers)
+                    self.assertEqual(first_response.status_code, 202)
+                    first_payload = first_response.json()
+                    first_terminal = self.wait_for_job(first_payload["job_id"], headers=headers, timeout_seconds=2.0)
+                    self.assertEqual(first_terminal["result"]["result_version"], "test-version-v1")
+                with patch.multiple(main._job_service_module, **version_kwargs_v2):
+                    second_response = self.create_job(headers=headers)
+                    self.assertEqual(second_response.status_code, 202)
+                    second_payload = second_response.json()
+                    self.assertNotEqual(second_payload["job_id"], first_payload["job_id"])
+                    second_terminal = self.wait_for_job(second_payload["job_id"], headers=headers, timeout_seconds=2.0)
+                    self.assertEqual(second_terminal["result"]["result_version"], "test-version-v2")
+
+    def test_create_job_force_reprocess_bypasses_compatible_reuse(self):
+        headers = {"X-API-Key": "test-secret", "X-Request-ID": "job-req-force"}
+        with patch.object(main, "extract_payload_from_uploads", fake_extract_payload_from_uploads):
+            with patch("services.job_handlers.extract_payload_from_uploads", fake_extract_payload_from_uploads):
+                first_response = self.create_job(headers=headers)
+                self.assertEqual(first_response.status_code, 202)
+                first_payload = first_response.json()
+                self.wait_for_job(first_payload["job_id"], headers=headers, timeout_seconds=2.0)
+
+                second_response = self.create_job(headers=headers, params={"force_reprocess": "true"})
+                self.assertEqual(second_response.status_code, 202)
+                second_payload = second_response.json()
+                self.assertNotEqual(second_payload["job_id"], first_payload["job_id"])
+                self.wait_for_job(second_payload["job_id"], headers=headers, timeout_seconds=2.0)
 
     def test_create_job_external_mode_stays_queued_without_embedded_worker(self):
         headers = {"X-API-Key": "test-secret", "X-Request-ID": "job-req-external"}

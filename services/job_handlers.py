@@ -16,17 +16,29 @@ from typing import Any
 from fastapi import HTTPException, Request, UploadFile
 from fastapi.responses import JSONResponse
 
-from config.runtime import JOB_PROCESSING_TIMEOUT_SECONDS, JOB_WORKER_MODE, REQUEST_ID_HEADER, UploadedFilePayload, auth_client_ctx, request_id_ctx, request_method_ctx, request_path_ctx
+from config.runtime import (
+    FORCE_REPROCESS_HEADER,
+    JOB_PROCESSING_TIMEOUT_SECONDS,
+    JOB_WORKER_MODE,
+    REQUEST_ID_HEADER,
+    UploadedFilePayload,
+    auth_client_ctx,
+    request_id_ctx,
+    request_method_ctx,
+    request_path_ctx,
+)
 from domain.logging_utils import get_request_id_from_state, log_event, public_error_details
 from domain.privacy import clear_uploaded_file_payloads
 from services.extraction_service import extract_payload_from_uploads
 from services.job_service import create_job as persist_new_job
+from services.job_service import delete_job
 from services.job_service import get_job as load_job
 from services.job_service import (
     JOB_STATUS_PROCESSING,
     JOB_STATUS_QUEUED,
     TERMINAL_JOB_STATUSES,
     get_job_by_request,
+    job_is_compatible_with_current_runtime,
     serialize_job,
     update_job,
     utc_now_iso,
@@ -164,6 +176,10 @@ async def create_job(request: Request, files: list[UploadFile]):
     if not files:
         raise HTTPException(status_code=400, detail="No files uploaded.")
 
+    force_reprocess = (
+        str(request.query_params.get("force_reprocess", "")).strip().lower() in {"1", "true", "yes", "on"}
+        or str(request.headers.get(FORCE_REPROCESS_HEADER, "")).strip().lower() in {"1", "true", "yes", "on"}
+    )
     request_id = get_request_id_from_state(request)
     principal = getattr(request.state, "auth_principal", None)
     if principal is None:
@@ -174,11 +190,21 @@ async def create_job(request: Request, files: list[UploadFile]):
 
     try:
         existing_job = get_job_by_request(principal.client_id, request_id)
-        if existing_job is not None:
+        if existing_job is not None and not force_reprocess and (
+            existing_job.status not in TERMINAL_JOB_STATUSES
+            or job_is_compatible_with_current_runtime(existing_job)
+        ):
             from services.auth_service import release_concurrent_job_slot
 
             release_concurrent_job_slot(client_id=principal.client_id, token=concurrency_token)
             return JSONResponse(serialize_job(existing_job), status_code=200)
+        if existing_job is not None and existing_job.status in TERMINAL_JOB_STATUSES:
+            # The durable job store currently enforces one row per
+            # (client_id, request_id). Incompatible completed jobs therefore
+            # have to be replaced before a fresh run can be enqueued. We keep
+            # the compatibility gate explicit here so a future archival path
+            # can swap this delete for a versioned-history strategy.
+            delete_job(existing_job.job_id)
 
         filenames: list[str] = []
         for uploaded_file in files:
