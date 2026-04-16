@@ -284,13 +284,41 @@ def _has_low_signal_ocr_pattern(value: str) -> bool:
     percent_or_numeric_tokens = sum(
         1 for token in word_tokens if re.fullmatch(r"[+\-]?(?:\d+(?:[.,]\d+)*)%?", token)
     )
+    lp_family_tokens = sum(1 for token in word_tokens if token.lower() in {"lp", "mlp", "gp"})
     if len(word_tokens) >= 4 and percent_or_numeric_tokens / len(word_tokens) >= 0.7:
         return True
+    if len(word_tokens) >= 4 and (percent_or_numeric_tokens + lp_family_tokens) / len(word_tokens) >= 0.7:
+        return True
+    if len(word_tokens) >= 5 and lp_family_tokens / len(word_tokens) >= 0.35:
+        return True
     if re.fullmatch(r"(?:[+\-]?(?:\d+(?:[.,]\d+)*)%?\s*){3,}", normalized):
+        return True
+    if re.fullmatch(
+        r"(?:(?:[+\-]?(?:\d+(?:[.,]\d+)*)%?)|(?:lp|mlp|gp)\s*){4,}",
+        normalized,
+        re.I,
+    ):
         return True
     if re.search(r"(?:\b[A-Za-z]\b\s*){8,}", normalized):
         return True
     return False
+
+
+def _is_former_name_parenthetical_artifact(value: str) -> bool:
+    """Detect standalone history labels that should not survive as entities."""
+
+    normalized = normalize_whitespace(value)
+    return bool(re.fullmatch(r"\((?:vormals|ehemals)\b.+\)", normalized, re.I))
+
+
+def _normalize_registration_identifier(value: str | None) -> str:
+    """Canonicalize register identifiers so OCR spacing does not create duplicates."""
+
+    normalized = normalize_whitespace(value or "")
+    if not normalized:
+        return ""
+    condensed = _condense_legal_form_text(normalized.upper())
+    return condensed
 
 
 def _build_ambiguity_details(messages: list[str]) -> list[dict[str, str]]:
@@ -509,11 +537,70 @@ def build_fast_chart_partial_output(
         return False
 
     def _keep_fast_chart_entity(entity: Entity) -> bool:
+        if _is_former_name_parenthetical_artifact(entity.name):
+            return False
         if entity.entity_type == "person":
             return not _is_implausible_chart_blob(entity.name)
         if entity.entity_type in {"company", "foundation", "trust"}:
             return not _is_implausible_chart_blob(entity.name) and _has_plausible_legal_form_tail(entity.name)
         return True
+
+    def _resolve_registration_number_collisions(
+        entities: list[Entity],
+    ) -> tuple[list[Entity], dict[str, str]]:
+        """Collapse duplicate register IDs to the most plausible canonical label.
+
+        Register identifiers are usually more stable than chart OCR names. When
+        two surviving entities carry the same normalized register number, we keep
+        the strongest canonical label and remap weaker variants onto it so the
+        public graph does not expose duplicate companies for one register ID.
+        """
+
+        groups: defaultdict[str, list[Entity]] = defaultdict(list)
+        for entity in entities:
+            register_key = _normalize_registration_identifier(entity.registration_number)
+            if register_key:
+                groups[register_key].append(entity)
+
+        keep_by_name: dict[str, Entity] = {canonicalize_name(entity.name): entity for entity in entities}
+        remap_by_name: dict[str, str] = {}
+
+        def _collision_score(entity: Entity) -> tuple[int, int, int, int]:
+            return (
+                0 if _is_former_name_parenthetical_artifact(entity.name) else 1,
+                1 if _has_plausible_legal_form_tail(entity.name) else 0,
+                1 if entity.registration_number else 0,
+                confidence_rank(entity.confidence),
+            )
+
+        for collided_entities in groups.values():
+            if len(collided_entities) < 2:
+                continue
+            distinct_labels = {canonicalize_name(entity.name) for entity in collided_entities}
+            if len(distinct_labels) < 2:
+                continue
+            canonical_entity = sorted(
+                collided_entities,
+                key=lambda entity: (
+                    _collision_score(entity),
+                    len(normalize_whitespace(entity.name)),
+                ),
+                reverse=True,
+            )[0]
+            canonical_name = canonicalize_name(canonical_entity.name)
+            for entity in collided_entities:
+                entity_name = canonicalize_name(entity.name)
+                if entity_name == canonical_name:
+                    continue
+                keep_by_name.pop(entity_name, None)
+                remap_by_name[entity_name] = canonical_entity.name
+
+        filtered_entities = [
+            entity
+            for entity in entities
+            if canonicalize_name(entity.name) in keep_by_name
+        ]
+        return filtered_entities, remap_by_name
 
     def _is_materially_noisy_chart_partial(
         unresolved_messages: list[str],
@@ -554,9 +641,25 @@ def build_fast_chart_partial_output(
     deduped_entities = deduplicate_entities(normalized_entities)
     deduped_relationships = deduplicate_relationships(normalized_relationships)
     merged_entities = merge_entities(deduped_entities) if deduped_entities else []
+    merged_entities, remapped_entity_names = _resolve_registration_number_collisions(merged_entities)
     entity_type_by_name = {canonicalize_name(entity.name): entity.entity_type for entity in merged_entities}
     filtered_relationships = []
     for relationship in deduped_relationships:
+        remapped_from_name = remapped_entity_names.get(
+            canonicalize_name(relationship.from_entity_name),
+            relationship.from_entity_name,
+        )
+        remapped_to_name = remapped_entity_names.get(
+            canonicalize_name(relationship.to_entity_name),
+            relationship.to_entity_name,
+        )
+        if remapped_from_name != relationship.from_entity_name or remapped_to_name != relationship.to_entity_name:
+            relationship = relationship.model_copy(
+                update={
+                    "from_entity_name": remapped_from_name,
+                    "to_entity_name": remapped_to_name,
+                }
+            )
         from_key = canonicalize_name(relationship.from_entity_name)
         to_key = canonicalize_name(relationship.to_entity_name)
         from_type = entity_type_by_name.get(from_key)

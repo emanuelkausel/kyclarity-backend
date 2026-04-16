@@ -700,6 +700,87 @@ class UncertaintyContractTests(unittest.TestCase):
 
         self.assertEqual([entity.name for entity in filtered.entities], ["Montibus Holding S.à r.l."])
 
+    def test_fast_chart_partial_collapses_duplicate_registration_number_survivors(self):
+        result = FinalUBOResult(
+            entities=[
+                sample_entity(
+                    entity_id="company-1",
+                    name="MONTIBUS Projektentwicklungs GmbH",
+                    registration_number="FN 450364a",
+                ),
+                sample_entity(
+                    entity_id="company-2",
+                    name="SRB Projektentwicklung GmbH",
+                    registration_number="FN450364A",
+                ),
+                sample_entity(
+                    entity_id="company-3",
+                    name="IMFARR Beteiligungs GmbH",
+                ),
+            ],
+            relationships=[
+                sample_relationship(
+                    relationship_id="rel-1",
+                    from_name="IMFARR Beteiligungs GmbH",
+                    to_name="SRB Projektentwicklung GmbH",
+                    relationship_type="owns",
+                    ownership_percent=74.5,
+                )
+            ],
+            ubo_analysis=UBOAnalysis(
+                target_entity=None,
+                ubo_list=[],
+                ownership_ubos=[],
+                foundation_ubos=[],
+                control_ubos=[],
+                fallback_ubos=[],
+                chains=[],
+                notes=[],
+                unresolved_ambiguities=[],
+            ),
+        )
+
+        filtered = build_fast_chart_partial_output(result, [])
+
+        self.assertEqual(
+            sorted(entity.name for entity in filtered.entities),
+            ["IMFARR Beteiligungs GmbH", "MONTIBUS Projektentwicklungs GmbH"],
+        )
+        self.assertEqual(filtered.relationships[0].to_entity_name, "MONTIBUS Projektentwicklungs GmbH")
+
+    def test_fast_chart_partial_drops_standalone_former_name_parenthetical_entities(self):
+        result = FinalUBOResult(
+            entities=[
+                sample_entity(entity_id="company-1", name="IMSA Beteiligungen Holding S.a r.l."),
+                sample_entity(
+                    entity_id="company-2",
+                    name="(vormals Silberturm Beteiligungen 1 S.A.R.L.)",
+                    registration_number="RCS B12345",
+                ),
+                sample_entity(
+                    entity_id="company-3",
+                    name="(ehemals Alpha Beteiligungen GmbH)",
+                    registration_number="FN 12345a",
+                ),
+            ],
+            relationships=[],
+            ubo_analysis=UBOAnalysis(
+                target_entity=None,
+                ubo_list=[],
+                ownership_ubos=[],
+                foundation_ubos=[],
+                control_ubos=[],
+                fallback_ubos=[],
+                chains=[],
+                notes=[],
+                unresolved_ambiguities=[],
+            ),
+        )
+
+        filtered = build_fast_chart_partial_output(result, [])
+
+        self.assertEqual([entity.name for entity in filtered.entities], ["IMSA Beteiligungen Holding S.a r.l."])
+
     def test_build_response_payload_caps_oversized_ambiguity_payloads(self):
         long_snippets = [
             f"chart_weak_evidence:Corrupted OCR strip {index} " + ("A" * 400)
@@ -772,6 +853,40 @@ class UncertaintyContractTests(unittest.TestCase):
         detail_messages = [item["message"] for item in payload["ubo_analysis"]["ambiguity_details"]]
         self.assertTrue(any("Readable survivor example" in message for message in detail_messages))
         self.assertFalse(any("100% 100% 100%" in message for message in detail_messages))
+
+    def test_build_response_payload_drops_lp_mlp_gp_percentage_spam(self):
+        result = FinalUBOResult(
+            entities=[sample_entity(entity_id="company-1", name="Acme GmbH")],
+            relationships=[],
+            ubo_analysis=UBOAnalysis(
+                target_entity=None,
+                ubo_list=[],
+                ownership_ubos=[],
+                foundation_ubos=[],
+                control_ubos=[],
+                fallback_ubos=[],
+                chains=[],
+                notes=[],
+                unresolved_ambiguities=[
+                    "chart_unresolved_percentage:44,94% LP 44,94% LP 100% 10,1% LP 0,01% MLP",
+                    "chart_unresolved_percentage:10,1% LP 0,01% MLP Kastenbauer 0,01% GP",
+                    "chart_weak_evidence:Readable ambiguity example with named parties and ownership context",
+                ],
+                unresolved_percentages=[
+                    "44,94% LP 44,94% LP 100% 10,1% LP 0,01% MLP",
+                    "10,1% LP 0,01% MLP Kastenbauer 0,01% GP",
+                ],
+                weak_evidence_flags=["Readable ambiguity example with named parties and ownership context"],
+            ),
+        )
+
+        payload = build_response_payload(result)
+
+        self.assertFalse(payload["ubo_analysis"]["unresolved_percentages"])
+        self.assertEqual(
+            payload["ubo_analysis"]["weak_evidence_flags"],
+            ["Readable ambiguity example with named parties and ownership context"],
+        )
 
     def test_build_response_payload_downgrades_lone_surviving_structural_edge_in_noisy_chart_partial(self):
         result = FinalUBOResult(
@@ -852,3 +967,38 @@ class UncertaintyContractTests(unittest.TestCase):
         self.assertEqual(payload["relationships"][0]["resolution_status"], "resolved")
         self.assertEqual(payload["relationships"][0]["provenance"], "inferred")
         self.assertNotEqual(payload["relationships"][0]["provenance"], "partial_noisy_chart_survivor")
+
+    def test_fast_chart_partial_preserves_clean_alias_entity_with_distinct_registration_numbers(self):
+        result = FinalUBOResult(
+            entities=[
+                sample_entity(
+                    entity_id="company-1",
+                    name="Montibus Holding S.à r.l.",
+                    registration_number="RCS B260328",
+                ),
+                sample_entity(
+                    entity_id="company-2",
+                    name="IMSA Beteiligungen Holding S.a r.l.",
+                    registration_number="RCS B260331",
+                ),
+            ],
+            relationships=[],
+            ubo_analysis=UBOAnalysis(
+                target_entity=None,
+                ubo_list=[],
+                ownership_ubos=[],
+                foundation_ubos=[],
+                control_ubos=[],
+                fallback_ubos=[],
+                chains=[],
+                notes=[],
+                unresolved_ambiguities=[],
+            ),
+        )
+
+        filtered = build_fast_chart_partial_output(result, [])
+
+        self.assertEqual(
+            sorted(entity.name for entity in filtered.entities),
+            ["IMSA Beteiligungen Holding S.a r.l.", "Montibus Holding S.à r.l."],
+        )
