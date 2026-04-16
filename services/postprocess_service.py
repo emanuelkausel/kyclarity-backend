@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import re
+import unicodedata
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
@@ -217,6 +218,81 @@ def _normalize_ambiguity_message(message: str) -> str:
     return normalized
 
 
+def _condense_legal_form_text(value: str) -> str:
+    """Normalize Unicode and punctuation noise before legal-form heuristics."""
+
+    decomposed = unicodedata.normalize("NFKD", value)
+    ascii_only = "".join(char for char in decomposed if not unicodedata.combining(char))
+    return re.sub(r"[^a-z0-9]+", "", ascii_only.lower())
+
+
+def _count_legal_form_signatures(value: str) -> int:
+    """Count legal-form signatures robustly across OCR punctuation variants."""
+
+    condensed = _condense_legal_form_text(value)
+    if not condensed:
+        return 0
+    signatures = [
+        "gmbhcokg",
+        "privatstiftung",
+        "stiftung",
+        "scsp",
+        "sarl",
+        "gmbh",
+        "ohg",
+        "ag",
+        "kg",
+        "og",
+    ]
+    count = 0
+    cursor = 0
+    while cursor < len(condensed):
+        matched = None
+        for signature in signatures:
+            if condensed.startswith(signature, cursor):
+                matched = signature
+                break
+        if matched is None:
+            cursor += 1
+            continue
+        count += 1
+        cursor += len(matched)
+    return count
+
+
+def _has_low_signal_ocr_pattern(value: str) -> bool:
+    """Detect snippets that are too corrupted to expose in public output."""
+
+    normalized = normalize_whitespace(value)
+    if not normalized:
+        return True
+    word_tokens = re.findall(r"[A-Za-zÀ-ÖØ-öø-ÿ0-9%]+", normalized)
+    if not word_tokens:
+        return True
+    alpha_tokens = [token for token in word_tokens if any(char.isalpha() for char in token)]
+    alpha_chars = sum(1 for char in normalized if char.isalpha())
+    alnum_chars = sum(1 for char in normalized if char.isalnum())
+    if alnum_chars and alpha_chars / alnum_chars < 0.22:
+        return True
+    if len(alpha_tokens) >= 6:
+        single_char_alpha_tokens = sum(1 for token in alpha_tokens if len(token) == 1)
+        if single_char_alpha_tokens / len(alpha_tokens) >= 0.35:
+            return True
+        diversity = len({token.lower() for token in alpha_tokens}) / len(alpha_tokens)
+        if diversity < 0.35:
+            return True
+    percent_or_numeric_tokens = sum(
+        1 for token in word_tokens if re.fullmatch(r"[+\-]?(?:\d+(?:[.,]\d+)*)%?", token)
+    )
+    if len(word_tokens) >= 4 and percent_or_numeric_tokens / len(word_tokens) >= 0.7:
+        return True
+    if re.fullmatch(r"(?:[+\-]?(?:\d+(?:[.,]\d+)*)%?\s*){3,}", normalized):
+        return True
+    if re.search(r"(?:\b[A-Za-z]\b\s*){8,}", normalized):
+        return True
+    return False
+
+
 def _build_ambiguity_details(messages: list[str]) -> list[dict[str, str]]:
     """Preserve operator-facing explanations without forcing clients to parse prose."""
 
@@ -226,7 +302,8 @@ def _build_ambiguity_details(messages: list[str]) -> list[dict[str, str]]:
     seen_lookup: set[tuple[str, str]] = set()
     for message in messages:
         code = _normalize_ambiguity_message(message)
-        pair = (code, _normalize_public_ambiguity_snippet(message))
+        detail_message = _normalize_public_ambiguity_detail_message(message)
+        pair = (code, detail_message)
         if not pair[1] or pair in seen_lookup:
             continue
         seen_lookup.add(pair)
@@ -242,6 +319,30 @@ def _build_ambiguity_details(messages: list[str]) -> list[dict[str, str]]:
             }
         )
     return details
+
+
+def _normalize_public_ambiguity_detail_message(value: str) -> str:
+    """Preserve stable ambiguity codes while dropping unreadable chart snippets."""
+
+    normalized = normalize_whitespace(value)
+    chart_prefixes = (
+        "chart_ambiguous_entity:",
+        "chart_ambiguous_edge:",
+        "chart_unresolved_percentage:",
+        "chart_unresolved_direction:",
+        "chart_unsupported_region:",
+        "chart_weak_evidence:",
+    )
+    if not normalized.startswith(chart_prefixes):
+        return _normalize_public_ambiguity_snippet(normalized)
+    prefix, suffix = normalized.split(":", 1)
+    cleaned_suffix = _normalize_public_ambiguity_snippet(
+        suffix,
+        max_length=max(80, 240 - len(prefix) - 1),
+    )
+    if not cleaned_suffix:
+        return ""
+    return f"{prefix}:{cleaned_suffix}"
 
 
 def _extract_chart_uncertainty_fields(messages: list[str]) -> dict[str, list[str]]:
@@ -295,9 +396,12 @@ def _normalize_public_ambiguity_snippet(value: str, *, max_length: int = 240) ->
     """
 
     normalized = normalize_whitespace(value)
+    if _has_low_signal_ocr_pattern(normalized):
+        return ""
     if len(normalized) <= max_length:
         return normalized
-    return f"{normalized[: max_length - 1].rstrip()}…"
+    truncated = f"{normalized[: max_length - 1].rstrip()}…"
+    return "" if _has_low_signal_ocr_pattern(truncated) else truncated
 
 
 def _cap_public_ambiguity_items(values: list[str], *, max_items: int = 12) -> list[str]:
@@ -342,10 +446,11 @@ def build_fast_chart_partial_output(
 
         return bool(
             re.search(
-                r"\b(?:gmbh(?:\s*&\s*co\s*kg)?|ag|kg|og|ohg|s\.?\s*a\.?\s*r\.?\s*l\.?|sarl|scsp|privatstiftung|stiftung)\b(?:\s*\([^)]*\))?[,.]?$",
+                r"(?:gmbh(?:\s*&\s*co\s*kg)?|ag|kg|og|ohg|scsp|privatstiftung|stiftung)(?:\s*\([^)]*\))?[,.]?$",
                 normalize_whitespace(value),
                 re.I,
             )
+            or _condense_legal_form_text(value).endswith("sarl")
         )
 
     def _is_implausible_chart_blob(value: str) -> bool:
@@ -381,14 +486,18 @@ def build_fast_chart_partial_output(
             return True
         if re.fullmatch(r"gmbh\s+schaft\s+mbh", normalized, re.I):
             return True
-        legal_form_matches = re.findall(
-            r"\b(?:gmbh(?:\s*&\s*co\s*kg)?|ag|kg|og|ohg|s\.?\s*a\.?\s*r\.?\s*l\.?|sarl|scsp|privatstiftung|stiftung)\b",
-            normalized,
-            re.I,
-        )
+        legal_form_matches = _count_legal_form_signatures(normalized)
         # Merged strips like "Foo GmbH Bar GmbH" are common chart OCR failures.
         # Rejecting them is safer than inventing a synthetic combined company.
-        if len(legal_form_matches) >= 2:
+        if legal_form_matches >= 2:
+            return True
+        # Some merged strips hide a second entity behind a register/location
+        # tail even when OCR only preserves one legal-form signature cleanly.
+        if re.search(
+            r"\b(?:gmbh|ag|kg|scsp|stiftung)\b[\s,;:]+[A-Z0-9][^|]{12,}$",
+            normalized,
+            re.I,
+        ) and not _has_plausible_legal_form_tail(normalized):
             return True
         if re.search(
             r"\b(?:fn|firmenbuch|hrb|hra|uid|stnr|rcs|projekt|partner|weitere|gr[üu]ndung|"
@@ -1199,6 +1308,17 @@ def build_response_payload(result: FinalUBOResult) -> dict[str, Any]:
             reason="noisy_chart_partial",
         )
         target_entity = None
+    noisy_chart_survivor_edge = (
+        "Fast chart partial finalization used to avoid worker timeout." in result.ubo_analysis.notes
+        and target_resolution.status != "resolved"
+        and sum(1 for relationship in result.relationships if _is_structural_relationship(relationship.relationship_type)) == 1
+        and (
+            bool(result.ubo_analysis.weak_evidence_flags)
+            or bool(result.ubo_analysis.unresolved_percentages)
+            or bool(result.ubo_analysis.ambiguous_edges)
+            or bool(result.ubo_analysis.unresolved_directions)
+        )
+    )
     if result.ubo_analysis.target_entity:
         explicit_target = resolve_entity_reference_detailed(
             result.ubo_analysis.target_entity,
@@ -1266,8 +1386,6 @@ def build_response_payload(result: FinalUBOResult) -> dict[str, Any]:
             [from_resolution.status, to_resolution.status],
             [from_resolution.confidence, to_resolution.confidence],
         )
-        relationship_resolution_statuses.append(resolution_status)
-        relationship_resolution_confidences.append(resolution_confidence)
         if relationship_ambiguities:
             ambiguity_flags.append(
                 f"relationship:{relationship.relationship_type}:{normalize_relationship_endpoint_name(relationship.from_entity_name)}->{normalize_relationship_endpoint_name(relationship.to_entity_name)}"
@@ -1277,6 +1395,13 @@ def build_response_payload(result: FinalUBOResult) -> dict[str, Any]:
             provenance = "inferred"
         elif from_entity is None or to_entity is None:
             provenance = "repaired"
+        if noisy_chart_survivor_edge and _is_structural_relationship(relationship.relationship_type):
+            relationship_ambiguities.append("chart:noisy_partial_survivor")
+            resolution_status = "ambiguous"
+            resolution_confidence = "low"
+            provenance = "partial_noisy_chart_survivor"
+        relationship_resolution_statuses.append(resolution_status)
+        relationship_resolution_confidences.append(resolution_confidence)
         relationships_payload.append(
             {
                 "id": stable_relationship_id(relationship, from_entity_id, to_entity_id),

@@ -672,6 +672,34 @@ class UncertaintyContractTests(unittest.TestCase):
 
         self.assertEqual([entity.name for entity in filtered.entities], ["MONTIBUS Projektentwicklungs GmbH"])
 
+    def test_fast_chart_partial_suppresses_merged_sarl_variant_entities(self):
+        result = FinalUBOResult(
+            entities=[
+                sample_entity(entity_id="company-1", name="Montibus Holding S.à r.l."),
+                sample_entity(entity_id="company-2", name="Airgate One Beteiligung S.à r.l. Hugos Wohngärten GmbH,"),
+                sample_entity(
+                    entity_id="company-3",
+                    name="4Pro Projektmanagement- und KommunikationsgmbH IMFARR HDG Beteiligungs GmbH",
+                ),
+            ],
+            relationships=[],
+            ubo_analysis=UBOAnalysis(
+                target_entity=None,
+                ubo_list=[],
+                ownership_ubos=[],
+                foundation_ubos=[],
+                control_ubos=[],
+                fallback_ubos=[],
+                chains=[],
+                notes=[],
+                unresolved_ambiguities=[],
+            ),
+        )
+
+        filtered = build_fast_chart_partial_output(result, [])
+
+        self.assertEqual([entity.name for entity in filtered.entities], ["Montibus Holding S.à r.l."])
+
     def test_build_response_payload_caps_oversized_ambiguity_payloads(self):
         long_snippets = [
             f"chart_weak_evidence:Corrupted OCR strip {index} " + ("A" * 400)
@@ -705,6 +733,90 @@ class UncertaintyContractTests(unittest.TestCase):
         self.assertEqual(ambiguity_details[-1]["code"], "summary:omitted")
         self.assertTrue(all(len(item["message"]) <= 241 for item in ambiguity_details[:-1]))
 
+    def test_build_response_payload_drops_low_signal_ocr_garbage_ambiguities(self):
+        result = FinalUBOResult(
+            entities=[sample_entity(entity_id="company-1", name="Acme GmbH")],
+            relationships=[],
+            ubo_analysis=UBOAnalysis(
+                target_entity=None,
+                ubo_list=[],
+                ownership_ubos=[],
+                foundation_ubos=[],
+                control_ubos=[],
+                fallback_ubos=[],
+                chains=[],
+                notes=[],
+                unresolved_ambiguities=[
+                    "chart_weak_evidence:100% 100% 100% 100% 100% 100%",
+                    "chart_weak_evidence:A B C D E F G H I J",
+                    "chart_unresolved_percentage:10,1% 89,9% 10,1%",
+                    "chart_ambiguous_edge:Readable survivor example Montibus Holding S.à r.l. 50% Partner SN Beteiligungen Holding AG",
+                ],
+                weak_evidence_flags=[
+                    "100% 100% 100% 100% 100% 100%",
+                    "A B C D E F G H I J",
+                ],
+                unresolved_percentages=["10,1% 89,9% 10,1%"],
+                ambiguous_edges=["Readable survivor example Montibus Holding S.à r.l. 50% Partner SN Beteiligungen Holding AG"],
+            ),
+        )
+
+        payload = build_response_payload(result)
+
+        self.assertFalse(payload["ubo_analysis"]["weak_evidence_flags"])
+        self.assertFalse(payload["ubo_analysis"]["unresolved_percentages"])
+        self.assertEqual(
+            payload["ubo_analysis"]["ambiguous_edges"],
+            ["Readable survivor example Montibus Holding S.à r.l. 50% Partner SN Beteiligungen Holding AG"],
+        )
+        detail_messages = [item["message"] for item in payload["ubo_analysis"]["ambiguity_details"]]
+        self.assertTrue(any("Readable survivor example" in message for message in detail_messages))
+        self.assertFalse(any("100% 100% 100%" in message for message in detail_messages))
+
+    def test_build_response_payload_downgrades_lone_surviving_structural_edge_in_noisy_chart_partial(self):
+        result = FinalUBOResult(
+            entities=[
+                sample_entity(entity_id="company-1", name="IMFARR Beteiligungs GmbH"),
+                sample_entity(entity_id="company-2", name="MONTIBUS Projektentwicklungs GmbH"),
+            ],
+            relationships=[
+                sample_relationship(
+                    relationship_id="rel-1",
+                    from_name="IMFARR Beteiligungs GmbH",
+                    to_name="MONTIBUS Projektentwicklungs GmbH",
+                    relationship_type="owns",
+                    ownership_percent=74.5,
+                    confidence="medium",
+                )
+            ],
+            ubo_analysis=UBOAnalysis(
+                target_entity=None,
+                ubo_list=[],
+                ownership_ubos=[],
+                foundation_ubos=[],
+                control_ubos=[],
+                fallback_ubos=[],
+                chains=[],
+                notes=["Fast chart partial finalization used to avoid worker timeout."],
+                unresolved_ambiguities=[
+                    "chart_builder:local_partial_timeout_avoidance",
+                    "chart:weak_evidence",
+                    "chart:unresolved_direction",
+                ],
+                weak_evidence_flags=["Readable but weak chart survivor example"],
+                unresolved_directions=["Readable but weak direction survivor example"],
+            ),
+        )
+
+        payload = build_response_payload(result)
+        relationship_payload = payload["relationships"][0]
+
+        self.assertEqual(payload["graph"]["target_resolution_status"], "ambiguous")
+        self.assertEqual(relationship_payload["resolution_status"], "ambiguous")
+        self.assertEqual(relationship_payload["resolution_confidence"], "low")
+        self.assertEqual(relationship_payload["provenance"], "partial_noisy_chart_survivor")
+        self.assertIn("chart:noisy_partial_survivor", relationship_payload["ambiguity_flags"])
+
     def test_build_response_payload_preserves_clean_single_edge_target_resolution(self):
         result = FinalUBOResult(
             entities=[
@@ -737,3 +849,6 @@ class UncertaintyContractTests(unittest.TestCase):
 
         self.assertEqual(payload["graph"]["target_resolution_status"], "resolved")
         self.assertEqual(payload["ubo_analysis"]["target_entity_id"], "company_montibus_projektentwicklungs_gmbh")
+        self.assertEqual(payload["relationships"][0]["resolution_status"], "resolved")
+        self.assertEqual(payload["relationships"][0]["provenance"], "inferred")
+        self.assertNotEqual(payload["relationships"][0]["provenance"], "partial_noisy_chart_survivor")
