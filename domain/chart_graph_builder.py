@@ -36,6 +36,62 @@ SPLIT_OWNERSHIP_PATTERN = re.compile(
     r"(?P<p1>\d{1,3}(?:[.,]\d+)?)\s*%\s+(?P<owner1>[A-ZÄÖÜ0-9][^/]{1,120})\s*/\s*(?P<p2>\d{1,3}(?:[.,]\d+)?)\s*%\s+(?P<owner2>.+)",
     re.I,
 )
+CHART_NOISE_PATTERN = re.compile(
+    r"\b(?:fn|firmenbuch|hrb|hra|uid|stnr|rcs|handelsregister|projekt|partner|weitere|gr[üu]ndung|"
+    r"rathausstr|straße|str\.|platz|gebäude)\b",
+    re.I,
+)
+
+
+def _is_chart_mixed_ocr_block(value: str) -> bool:
+    """Reject dense OCR blends before they become entities or role endpoints.
+
+    Real chart nodes are usually short names. When a line mixes legal forms with
+    addresses, registry references, percentages, or role labels, materializing
+    it as an entity causes target-resolution drift and bogus role edges.
+    """
+
+    normalized = normalize_whitespace(value)
+    if not normalized:
+        return True
+    if len(normalized) > 120:
+        return True
+    if normalized.count("|") >= 2:
+        return True
+    if "%" in normalized:
+        return True
+    if PERSON_HINT_PATTERN.search(normalized):
+        return True
+    return bool(CHART_NOISE_PATTERN.search(normalized))
+
+
+def _looks_like_chart_entity_name(value: str, entity_type: str | None = None) -> bool:
+    """Keep chart entity materialization conservative under OCR noise."""
+
+    normalized = normalize_whitespace(value)
+    if not normalized:
+        return False
+    inferred_type = entity_type or infer_entity_type_from_name(normalized)
+    if inferred_type not in {"company", "foundation", "trust"}:
+        return False
+    if not COMPANY_LINE_PATTERN.search(normalized):
+        return False
+    return not _is_chart_mixed_ocr_block(normalized)
+
+
+def _looks_like_person_name(value: str) -> bool:
+    """Role extraction only accepts plain personal names, never company blobs."""
+
+    normalized = normalize_whitespace(value)
+    if len(normalized.split()) < 2:
+        return False
+    if COMPANY_LINE_PATTERN.search(normalized):
+        return False
+    if any(char.isdigit() for char in normalized):
+        return False
+    if any(token in normalized.lower() for token in {"partner", "projekt", "rathausstr", "straße", "str."}):
+        return False
+    return True
 
 
 @dataclass
@@ -74,7 +130,7 @@ def extract_page_chart_candidates(segments: list[DocumentSegment]) -> list[Chart
             region = _snippet(lines, page, index)
             if COMPANY_LINE_PATTERN.search(line):
                 entity_type = infer_entity_type_from_name(line)
-                if entity_type in {"company", "foundation", "trust"}:
+                if _looks_like_chart_entity_name(line, entity_type):
                     key = (entity_type, canonicalize_name(line))
                     if key not in seen_entities:
                         seen_entities.add(key)
@@ -90,14 +146,16 @@ def extract_page_chart_candidates(segments: list[DocumentSegment]) -> list[Chart
                         )
                     recent_company_lines.append(line)
                     recent_company_lines = recent_company_lines[-3:]
+                else:
+                    page_candidates.weak_evidence_flags.append(region.snippet)
             elif PERSON_HINT_PATTERN.search(line):
                 person_matches = [
                     normalize_whitespace(match)
                     for match in PERSON_NAME_PATTERN.findall(line)
-                    if len(normalize_whitespace(match).split()) >= 2
+                    if _looks_like_person_name(match)
                 ]
                 target_name = recent_company_lines[-1] if recent_company_lines else None
-                if person_matches and target_name:
+                if person_matches and target_name and _looks_like_chart_entity_name(target_name):
                     for person_name in person_matches:
                         page_candidates.roles.append(
                             ChartRoleCandidate(
@@ -253,6 +311,9 @@ def build_chart_candidate_graph(page_candidates: list[ChartPageCandidates], sour
         person_resolution = resolve_chart_entity_name(role.person_name, merged_entities)
         target_resolution = resolve_chart_entity_name(role.target_name or "", merged_entities)
         if person_resolution.resolved_name is None or target_resolution.resolved_name is None:
+            weak_evidence_flags.append(role.region.snippet)
+            continue
+        if COMPANY_LINE_PATTERN.search(person_resolution.resolved_name):
             weak_evidence_flags.append(role.region.snippet)
             continue
         relationships.append(

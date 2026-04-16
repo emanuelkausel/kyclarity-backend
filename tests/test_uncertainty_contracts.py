@@ -295,6 +295,59 @@ class UncertaintyContractTests(unittest.TestCase):
         self.assertEqual(processed.ubo_analysis.unresolved_percentages, ["50% ALARA Co"])
         self.assertIn("chart_builder:local_partial_timeout_avoidance", processed.ubo_analysis.unresolved_ambiguities)
 
+    def test_fast_chart_partial_output_filters_garbage_chart_entities_and_role_edges(self):
+        final_output = FinalUBOResult(
+            entities=[
+                sample_entity(entity_id="company-1", name="SN Beteiligungen Holding AG"),
+                sample_entity(entity_id="company-2", name="Leipzig 416 GmbH"),
+                sample_entity(
+                    entity_id="company-3",
+                    name=(
+                        "Rathausstr. 20/1, Wien | FN 488389w Käthe-Kollwitz-Straße 5, 04109 Leipzig "
+                        "Rathausstr. 20/1, Wien | FN 502002p 50% Partner SN Beteiligungen Holding AG Weitere LUX"
+                    ),
+                    confidence="medium",
+                ),
+            ],
+            relationships=[
+                sample_relationship(
+                    relationship_id="rel-1",
+                    from_name="SN Beteiligungen Holding AG",
+                    to_name="Leipzig 416 GmbH",
+                    ownership_percent=50.0,
+                    confidence="medium",
+                ),
+                sample_relationship(
+                    relationship_id="rel-2",
+                    from_name=(
+                        "Rathausstr. 20/1, Wien | FN 488389w Käthe-Kollwitz-Straße 5, 04109 Leipzig "
+                        "Rathausstr. 20/1, Wien | FN 502002p 50% Partner SN Beteiligungen Holding AG Weitere LUX"
+                    ),
+                    to_name="Leipzig 416 GmbH",
+                    relationship_type="managing_director_of",
+                    confidence="medium",
+                ),
+            ],
+            ubo_analysis=UBOAnalysis(
+                target_entity=None,
+                ubo_list=[],
+                ownership_ubos=[],
+                foundation_ubos=[],
+                control_ubos=[],
+                fallback_ubos=[],
+                chains=[],
+                notes=[],
+                unresolved_ambiguities=[],
+            ),
+        )
+
+        processed = build_fast_chart_partial_output(final_output, ["chart_builder:local_partial_timeout_avoidance"])
+
+        self.assertEqual(processed.ubo_analysis.target_entity, "Leipzig 416 GmbH")
+        self.assertEqual([entity.name for entity in processed.entities], ["SN Beteiligungen Holding AG", "Leipzig 416 GmbH"])
+        self.assertEqual(len(processed.relationships), 1)
+        self.assertEqual(processed.relationships[0].relationship_type, "owns")
+
     def test_build_response_payload_downgrades_fallback_only_ubo_confidence(self):
         entities = [
             sample_entity(entity_id="company-1", name="IMFARR Beteiligungs GmbH"),

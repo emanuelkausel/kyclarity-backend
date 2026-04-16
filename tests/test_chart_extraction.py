@@ -74,6 +74,43 @@ class ChartExtractionTests(unittest.TestCase):
         self.assertTrue(any(item.startswith("chart_ambiguous_edge:") for item in assembly.chunk_result.ambiguities))
         self.assertTrue(assembly.microcase_segments)
 
+    def test_extract_page_chart_candidates_drops_mixed_ocr_company_blobs(self):
+        segments = [
+            DocumentSegment(
+                source_file="chart.pdf",
+                page=1,
+                text=(
+                    "Leipzig 416 GmbH\n"
+                    "Rathausstr. 20/1, Wien | FN 488389w Käthe-Kollwitz-Straße 5, 04109 Leipzig "
+                    "Rathausstr. 20/1, Wien | FN 502002p 50% Partner SN Beteiligungen Holding AG Weitere LUX\n"
+                ),
+            )
+        ]
+
+        pages = extract_page_chart_candidates(segments)
+
+        self.assertEqual([entity.name for entity in pages[0].entities], ["Leipzig 416 GmbH"])
+        self.assertTrue(any("FN 488389w" in item for item in pages[0].weak_evidence_flags))
+
+    def test_build_chart_candidate_graph_skips_role_edges_from_company_like_role_sources(self):
+        segments = [
+            DocumentSegment(
+                source_file="chart.pdf",
+                page=1,
+                text=(
+                    "Leipzig 416 GmbH\n"
+                    "GF: SN Beteiligungen Holding AG\n"
+                ),
+            )
+        ]
+
+        assembly = build_chart_candidate_graph(extract_page_chart_candidates(segments), source_file="chart.pdf")
+
+        self.assertFalse(
+            any(relationship.relationship_type == "managing_director_of" for relationship in assembly.chunk_result.relationships)
+        )
+        self.assertTrue(any(item.startswith("chart_weak_evidence:") for item in assembly.chunk_result.ambiguities))
+
     def test_local_chart_extraction_merges_aliases_without_collapsing_distinct_companies(self):
         segments = [
             DocumentSegment(

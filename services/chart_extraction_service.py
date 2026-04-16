@@ -66,7 +66,15 @@ def build_local_chart_extraction(plan: FileIngestionPlan) -> LocalChartExtractio
 
     source_file = next((segment.source_file for segment in relevant_segments if segment.source_file), None)
     assembly = build_chart_candidate_graph(page_candidates, source_file=source_file)
-    if not assembly.chunk_result.entities and not assembly.chunk_result.relationships:
+    # Ambiguous chart snippets are still useful when they produce compact
+    # micro-cases for later fallback. Dropping them here would silently discard
+    # the only deterministic evidence we kept from a dense organigram page.
+    if (
+        not assembly.chunk_result.entities
+        and not assembly.chunk_result.relationships
+        and not assembly.chunk_result.ambiguities
+        and not assembly.microcase_segments
+    ):
         return None
 
     page_line_counts: dict[int | None, int] = defaultdict(int)

@@ -286,16 +286,69 @@ def build_fast_chart_partial_output(
     to add trustworthy signal under timeout pressure.
     """
 
+    def _is_implausible_chart_blob(value: str) -> bool:
+        normalized = normalize_whitespace(value)
+        if not normalized:
+            return True
+        if len(normalized) > 120:
+            return True
+        if normalized.count("|") >= 2:
+            return True
+        if "%" in normalized:
+            return True
+        if re.search(
+            r"\b(?:fn|firmenbuch|hrb|hra|uid|stnr|rcs|projekt|partner|weitere|gr[üu]ndung|"
+            r"rathausstr|straße|str\.|platz|gebäude)\b",
+            normalized,
+            re.I,
+        ):
+            return True
+        return False
+
+    def _keep_fast_chart_entity(entity: Entity) -> bool:
+        if entity.entity_type == "person":
+            return not _is_implausible_chart_blob(entity.name)
+        if entity.entity_type in {"company", "foundation", "trust"}:
+            return not _is_implausible_chart_blob(entity.name)
+        return True
+
     normalized_entities = [
         normalize_person_entity(normalize_entity(entity))
         for entity in result.entities
+        if _keep_fast_chart_entity(entity)
     ]
     normalized_relationships = [normalize_relationship(relationship) for relationship in result.relationships]
     deduped_entities = deduplicate_entities(normalized_entities)
     deduped_relationships = deduplicate_relationships(normalized_relationships)
     merged_entities = merge_entities(deduped_entities) if deduped_entities else []
-    merged_relationships = merge_relationships(deduped_relationships) if deduped_relationships else []
-    target_resolution = resolve_target_entity(merged_entities, merged_relationships)
+    entity_type_by_name = {canonicalize_name(entity.name): entity.entity_type for entity in merged_entities}
+    filtered_relationships = []
+    for relationship in deduped_relationships:
+        from_key = canonicalize_name(relationship.from_entity_name)
+        to_key = canonicalize_name(relationship.to_entity_name)
+        from_type = entity_type_by_name.get(from_key)
+        to_type = entity_type_by_name.get(to_key)
+        if from_type is None or to_type is None:
+            continue
+        if relationship.relationship_type == "managing_director_of":
+            if from_type != "person" or to_type not in {"company", "foundation", "trust"}:
+                continue
+        filtered_relationships.append(relationship)
+    merged_relationships = merge_relationships(filtered_relationships) if filtered_relationships else []
+    target_resolution = None
+    structural_targets = [
+        canonicalize_name(relationship.to_entity_name)
+        for relationship in merged_relationships
+        if relationship.relationship_type in STRUCTURAL_RELATIONSHIP_TYPES
+    ]
+    unique_structural_targets = {target for target in structural_targets if target}
+    if len(unique_structural_targets) == 1:
+        target_resolution = next(
+            (entity for entity in merged_entities if canonicalize_name(entity.name) in unique_structural_targets),
+            None,
+        )
+    if target_resolution is None:
+        target_resolution = resolve_target_entity(merged_entities, merged_relationships)
     unresolved_ambiguities = sorted(set(ambiguities))
     chart_uncertainty_fields = _extract_chart_uncertainty_fields(unresolved_ambiguities)
     ubo_analysis = {
