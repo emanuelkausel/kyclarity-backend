@@ -4321,6 +4321,62 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertEqual(registered_edge.to_entity_name, "Sample Street 1, 1010 Example City")
         self.assertIn(owns_edge.relationship_id, repaired_keys)
 
+    def test_repair_relationship_targets_resolves_chart_style_company_short_forms(self):
+        entities = [
+            sample_entity(
+                entity_id="company-target",
+                name="NFL Capital Partners S.à r.l.",
+                canonical_name="nfl capital partners s a r l",
+                registration_number="B216.672",
+            ),
+            sample_entity(
+                entity_id="company-owner-a",
+                name="IMFARR Beteiligungs GmbH",
+                canonical_name="imfarr beteiligungs gmbh",
+                registration_number="FN 301503m",
+            ),
+            sample_entity(
+                entity_id="company-owner-b",
+                name="SN Beteiligungen Holding AG",
+                canonical_name="sn beteiligungen holding ag",
+                registration_number="FN 999999x",
+                confidence="medium",
+            ),
+        ]
+        relationships = [
+            sample_relationship(
+                relationship_id="r1",
+                from_entity_name="IMFARR",
+                to_entity_name="NFL Capital Partners S.à r.l.",
+                relationship_type="owns",
+                ownership_percent=75.0,
+                evidence_text="IMFARR 75% NFL Capital Partners S.à r.l.",
+            ),
+            sample_relationship(
+                relationship_id="r2",
+                from_entity_name="SN",
+                to_entity_name="NFL Capital Partners S.à r.l.",
+                relationship_type="owns",
+                ownership_percent=25.0,
+                evidence_text="SN 25% NFL Capital Partners S.à r.l.",
+            ),
+        ]
+
+        repaired, _repaired_keys = main.repair_relationship_targets(
+            entities,
+            relationships,
+            share_capital=None,
+            contributions=[],
+        )
+
+        ownership_pairs = {
+            (rel.from_entity_name, rel.to_entity_name, rel.ownership_percent)
+            for rel in repaired
+            if rel.relationship_type == "owns"
+        }
+        self.assertIn(("IMFARR Beteiligungs GmbH", "NFL Capital Partners S.à r.l.", 75.0), ownership_pairs)
+        self.assertIn(("SN Beteiligungen Holding AG", "NFL Capital Partners S.à r.l.", 25.0), ownership_pairs)
+
     def test_build_ownership_consistency_notes_flags_implausible_total(self):
         entities = [
             sample_entity(

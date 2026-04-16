@@ -398,6 +398,8 @@ def repair_relationship_targets(
         from_entity = resolve_entity_reference(normalized.from_entity_name, alias_index=alias_index, preferred_types=source_types)
         to_entity = resolve_entity_reference(normalized.to_entity_name, alias_index=alias_index, preferred_types=target_types)
         to_entity_any = resolve_entity_reference(normalized.to_entity_name, alias_index=alias_index)
+        if from_entity is not None and from_entity.entity_type in {"person", "company", "foundation", "trust"}:
+            payload["from_entity_name"] = from_entity.name
 
         if (
             normalized.relationship_type in {"owns", "shareholder_of", "managing_director_of", "general_partner_of", "controls"}

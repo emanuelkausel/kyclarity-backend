@@ -71,6 +71,22 @@ class UncertaintyContractTests(unittest.TestCase):
         self.assertIsNone(result.entity)
         self.assertEqual(result.status, "ambiguous")
 
+    def test_reference_resolution_supports_safe_company_short_form_aliases(self):
+        entities = [
+            sample_entity(entity_id="a", name="IMFARR Beteiligungs GmbH"),
+            sample_entity(entity_id="b", name="NFL Capital Partners S.à r.l.", confidence="medium"),
+        ]
+
+        result = resolve_entity_reference_detailed(
+            "IMFARR",
+            alias_index=build_entity_alias_index(entities),
+            preferred_types=("company",),
+        )
+
+        self.assertIsNotNone(result.entity)
+        self.assertEqual(result.entity.name, "IMFARR Beteiligungs GmbH")
+        self.assertEqual(result.status, "resolved")
+
     def test_target_resolution_returns_ambiguous_when_fallback_candidates_are_tied(self):
         entities = [
             sample_entity(entity_id="a", name="Acme Holding GmbH", confidence="medium"),

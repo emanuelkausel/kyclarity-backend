@@ -6,6 +6,7 @@ post-processing, relationship repair, and target resolution modules.
 
 from __future__ import annotations
 
+import re
 from collections import defaultdict
 from dataclasses import dataclass
 
@@ -31,6 +32,35 @@ class EntityResolutionResult:
     reason: str | None = None
 
 
+def _company_short_form_aliases(entity: Entity) -> set[str]:
+    """Expose safe short-form aliases for chart-style company references.
+
+    Organigrams often abbreviate entities to a leading house-mark like
+    "IMFARR" or "SN". We only expose aliases that already exist as the first
+    token of the legal name so the backend never invents a new shorthand.
+    """
+
+    if entity.entity_type != "company":
+        return set()
+    primary_name = normalize_company_display_name(entity.name or "")
+    tokens = [token for token in primary_name.split() if token]
+    if len(tokens) < 2:
+        return set()
+    lead = re.sub(r"[^A-Za-z0-9&.-]", "", tokens[0]).strip()
+    if not re.fullmatch(r"[A-Z0-9&.-]{2,12}", lead or ""):
+        return set()
+
+    aliases = {canonicalize_name(lead)}
+    significant_tail = [
+        token
+        for token in tokens[1:]
+        if canonicalize_name(token) not in {"gmbh", "ag", "holding", "beteiligungs", "beteiligung", "s", "a", "r", "l", "co", "kg"}
+    ]
+    if significant_tail:
+        aliases.add(canonicalize_name(f"{lead} {' '.join(significant_tail[:2])}"))
+    return {alias for alias in aliases if alias}
+
+
 def entity_resolution_aliases(entity: Entity) -> set[str]:
     aliases = {
         canonicalize_name(entity.name),
@@ -53,6 +83,7 @@ def entity_resolution_aliases(entity: Entity) -> set[str]:
             aliases.add(normalize_company_suffixes(canonicalize_name(entity.evidence_text)))
         if entity.registration_number:
             aliases.add(canonicalize_name(entity.registration_number))
+        aliases.update(_company_short_form_aliases(entity))
     if entity.address:
         aliases.add(canonicalize_name(entity.address))
     return {alias for alias in aliases if alias}
