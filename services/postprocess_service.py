@@ -166,6 +166,59 @@ def _make_graph_payload(
     }
 
 
+def _normalize_ambiguity_message(message: str) -> str:
+    """Collapse verbose ambiguity prose into stable machine-usable codes."""
+
+    normalized = normalize_whitespace(message)
+    lowered = normalized.lower()
+    if not normalized:
+        return normalized
+    if normalized.startswith("chart:") or normalized.startswith("target_entity:") or normalized.startswith("ubo:"):
+        return normalized
+    if "liability amounts were not converted into ownership percentages" in lowered:
+        return "partnership:liability_not_ownership"
+    if "ocr-corrupted section" in lowered:
+        return "chart:ocr_corruption_detected"
+    if "labels" in lowered and "do not explicitly link each person to a specific entity" in lowered:
+        return "chart:role_attribution_ambiguous"
+    if "r.c.s. luxembourg" in lowered and "without clearly associated entity names" in lowered:
+        return "chart:registration_reference_unbound"
+    if "owner/owned entity" in lowered and "not clearly indicated" in lowered:
+        return "chart:ownership_target_ambiguous"
+    if "does not clearly specify which entity owns which" in lowered:
+        return "chart:ownership_target_ambiguous"
+    if "cannot be determined from the chunk" in lowered:
+        return "chart:ownership_target_ambiguous"
+    if "owner/parent entity is not explicitly stated" in lowered:
+        return "chart:ownership_context_missing"
+    if "do not clearly specify which entity owns which" in lowered:
+        return "chart:ownership_context_missing"
+    if "not clearly tied to a specific owned entity" in lowered:
+        return "chart:ownership_context_missing"
+    if "standalone percentages" in lowered and "therefore no ownership relationships were created" in lowered:
+        return "chart:ownership_context_missing"
+    if normalized.startswith("Skipped weak endpoint materialization"):
+        return "relationship:endpoint_materialization_skipped"
+    if normalized == "target unresolved":
+        return "target_entity:unresolved"
+    return normalized
+
+
+def _build_ambiguity_details(messages: list[str]) -> list[dict[str, str]]:
+    """Preserve operator-facing explanations without forcing clients to parse prose."""
+
+    details: list[dict[str, str]] = []
+    seen_pairs: set[tuple[str, str]] = set()
+    for message in messages:
+        code = _normalize_ambiguity_message(message)
+        pair = (code, normalize_whitespace(message))
+        if not pair[1] or pair in seen_pairs:
+            continue
+        seen_pairs.add(pair)
+        details.append({"code": code, "message": pair[1]})
+    return details
+
+
 def build_identity_response_payload(
     entities: list[Entity],
     notes: list[str],
@@ -960,14 +1013,21 @@ def build_response_payload(result: FinalUBOResult) -> dict[str, Any]:
         confidence = "medium"
         evidence_strength = "moderate"
 
+    normalized_unresolved_ambiguities = sorted(
+        set(_normalize_ambiguity_message(message) for message in result.ubo_analysis.unresolved_ambiguities if message)
+    )
+    ambiguity_details = _build_ambiguity_details(result.ubo_analysis.unresolved_ambiguities)
     quality_payload = {
         "confidence": confidence,
         "degraded_mode": False,
         "degraded_reasons": [],
         "evidence_strength": evidence_strength,
         "evidence_coverage": evidence_coverage,
-        "ambiguity_flags": sorted(set([*ambiguity_flags, *result.ubo_analysis.unresolved_ambiguities])),
+        "ambiguity_flags": sorted(set([*ambiguity_flags, *normalized_unresolved_ambiguities])),
     }
+    ubo_analysis_payload["unresolved_ambiguities"] = normalized_unresolved_ambiguities
+    if ambiguity_details:
+        ubo_analysis_payload["ambiguity_details"] = ambiguity_details
     entity_resolution_confidence = _resolution_confidence_from_statuses(
         [target_resolution.status],
         [target_entity.confidence] if target_entity is not None else [],

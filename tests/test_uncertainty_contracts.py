@@ -279,3 +279,61 @@ class UncertaintyContractTests(unittest.TestCase):
         self.assertEqual(payload["quality"]["evidence_strength"], "weak")
         self.assertEqual(payload["quality"]["evidence_coverage"], "partial")
         self.assertIn("chart:ownership_chain_partial", payload["quality"]["ambiguity_flags"])
+
+    def test_build_response_payload_normalizes_verbose_chart_ambiguities(self):
+        result = FinalUBOResult(
+            entities=[sample_entity(entity_id="company-1", name="IMFARR Beteiligungs GmbH")],
+            relationships=[],
+            ubo_analysis=UBOAnalysis(
+                target_entity="IMFARR Beteiligungs GmbH",
+                ubo_list=[],
+                ownership_ubos=[],
+                foundation_ubos=[],
+                control_ubos=[],
+                fallback_ubos=[],
+                chains=[],
+                notes=[],
+                unresolved_ambiguities=[
+                    (
+                        "Page 7 contains multiple standalone percentages (e.g., \"50%\", \"100%\", \"6%\") "
+                        "near several company names but the chunk does not explicitly state which entity "
+                        "owns which target company for these percentages; therefore no ownership relationships "
+                        "were created for them."
+                    ),
+                    "The OCR-corrupted section containing multiple '100% GF ...' does not allow reliable attribution.",
+                ],
+            ),
+        )
+
+        payload = build_response_payload(result)
+
+        self.assertIn("chart:ownership_context_missing", payload["quality"]["ambiguity_flags"])
+        self.assertIn("chart:ocr_corruption_detected", payload["quality"]["ambiguity_flags"])
+        self.assertIn("chart:ownership_context_missing", payload["ubo_analysis"]["unresolved_ambiguities"])
+        self.assertIn("chart:ocr_corruption_detected", payload["ubo_analysis"]["unresolved_ambiguities"])
+
+    def test_build_response_payload_preserves_ambiguity_details_for_operator_context(self):
+        message = (
+            "The 'R.C.S. Luxembourg: B213.160' references appear without clearly associated entity names "
+            "in the provided excerpt."
+        )
+        result = FinalUBOResult(
+            entities=[sample_entity(entity_id="company-1", name="IMFARR Beteiligungs GmbH")],
+            relationships=[],
+            ubo_analysis=UBOAnalysis(
+                target_entity="IMFARR Beteiligungs GmbH",
+                ubo_list=[],
+                ownership_ubos=[],
+                foundation_ubos=[],
+                control_ubos=[],
+                fallback_ubos=[],
+                chains=[],
+                notes=[],
+                unresolved_ambiguities=[message],
+            ),
+        )
+
+        payload = build_response_payload(result)
+
+        self.assertEqual(payload["ubo_analysis"]["ambiguity_details"][0]["code"], "chart:registration_reference_unbound")
+        self.assertEqual(payload["ubo_analysis"]["ambiguity_details"][0]["message"], message)
