@@ -22,6 +22,7 @@ from domain.deduplication import (
     merge_entities,
     merge_relationships,
     normalize_entity,
+    normalize_relationship,
 )
 from domain.entity_utils import (
     derive_share_capital_from_contributions,
@@ -40,7 +41,7 @@ from domain.normalization import (
 from domain.reference_resolution import build_entity_alias_index, resolve_entity_reference, resolve_entity_reference_detailed
 from domain.target_resolution import resolve_target_entity, resolve_target_entity_detailed
 from parsers import share_capital as share_capital_parser
-from schemas import Entity, FinalUBOResult, Relationship
+from schemas import Entity, FinalUBOResult, Relationship, UBOAnalysis
 from services.parser_service import (
     build_parser_entity,
     build_parser_fallback_segments,
@@ -270,6 +271,51 @@ def _extract_chart_uncertainty_fields(messages: list[str]) -> dict[str, list[str
         for key, values in buckets.items()
         if values
     }
+
+
+def build_fast_chart_partial_output(
+    result: FinalUBOResult,
+    ambiguities: list[str],
+) -> FinalUBOResult:
+    """Build a conservative chart-only partial result without full graph analysis.
+
+    Dense organigrams can still overwhelm the full post-processing pipeline even
+    after local chart extraction has already decided to stop escalating. This
+    fast path preserves deterministic evidence, keeps the response contract
+    stable, and skips expensive ownership/UBO reconstruction that is unlikely
+    to add trustworthy signal under timeout pressure.
+    """
+
+    normalized_entities = [
+        normalize_person_entity(normalize_entity(entity))
+        for entity in result.entities
+    ]
+    normalized_relationships = [normalize_relationship(relationship) for relationship in result.relationships]
+    deduped_entities = deduplicate_entities(normalized_entities)
+    deduped_relationships = deduplicate_relationships(normalized_relationships)
+    merged_entities = merge_entities(deduped_entities) if deduped_entities else []
+    merged_relationships = merge_relationships(deduped_relationships) if deduped_relationships else []
+    target_resolution = resolve_target_entity(merged_entities, merged_relationships)
+    unresolved_ambiguities = sorted(set(ambiguities))
+    chart_uncertainty_fields = _extract_chart_uncertainty_fields(unresolved_ambiguities)
+    ubo_analysis = {
+        "target_entity": target_resolution.name if target_resolution is not None else None,
+        "methodology_version": "python-ubo-engine-v2",
+        "ubo_list": [],
+        "ownership_ubos": [],
+        "foundation_ubos": [],
+        "control_ubos": [],
+        "fallback_ubos": [],
+        "chains": [],
+        "notes": ["Fast chart partial finalization used to avoid worker timeout."],
+        "unresolved_ambiguities": unresolved_ambiguities,
+        **chart_uncertainty_fields,
+    }
+    return FinalUBOResult(
+        entities=merged_entities,
+        relationships=merged_relationships,
+        ubo_analysis=UBOAnalysis.model_validate(ubo_analysis),
+    )
 
 
 def build_identity_response_payload(

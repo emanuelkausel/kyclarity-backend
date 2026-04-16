@@ -86,7 +86,7 @@ from services.openai_service import (
     mark_upstream_success,
     serialize_processing_error,
 )
-from services.postprocess_service import build_response_payload, post_process_final_output
+from services.postprocess_service import build_fast_chart_partial_output, build_response_payload, post_process_final_output
 from services.postprocess_service import build_identity_response_payload
 from services.routing_service import (
     adaptive_chunk_segments,
@@ -1546,36 +1546,58 @@ async def extract_payload_from_uploads(file_payloads: list) -> dict[str, Any]:
     def build_graph_section(results: list[ChunkExtractionResult], segments: list) -> dict[str, Any] | None:
         if not results:
             return None
+        stage_started = time.perf_counter()
         deduped_entities = deduplicate_entities([entity for result in results for entity in result.entities])
         deduped_relationships = deduplicate_relationships(
             [relationship for result in results for relationship in result.relationships]
         )
+        dedupe_duration_ms = round((time.perf_counter() - stage_started) * 1000, 2)
+        merge_started = time.perf_counter()
         merged_entities = merge_entities(deduped_entities) if deduped_entities else []
         merged_relationships = merge_relationships(deduped_relationships) if deduped_relationships else []
+        merge_duration_ms = round((time.perf_counter() - merge_started) * 1000, 2)
         ambiguities = [ambiguity for result in results for ambiguity in result.ambiguities]
-        final_output = post_process_final_output(
-            FinalUBOResult.model_validate(
-                {
-                    "entities": [entity.model_dump(mode="json") for entity in merged_entities],
-                    "relationships": [relationship.model_dump(mode="json") for relationship in merged_relationships],
-                    "ubo_analysis": {
-                        "target_entity": None,
-                        "methodology_version": "python-ubo-engine-v2",
-                        "ubo_list": [],
-                        "ownership_ubos": [],
-                        "foundation_ubos": [],
-                        "control_ubos": [],
-                        "fallback_ubos": [],
-                        "chains": [],
-                        "notes": [],
-                        "unresolved_ambiguities": [],
-                    },
-                }
-            ),
-            segments,
-            ambiguities,
+        initial_output = FinalUBOResult.model_validate(
+            {
+                "entities": [entity.model_dump(mode="json") for entity in merged_entities],
+                "relationships": [relationship.model_dump(mode="json") for relationship in merged_relationships],
+                "ubo_analysis": {
+                    "target_entity": None,
+                    "methodology_version": "python-ubo-engine-v2",
+                    "ubo_list": [],
+                    "ownership_ubos": [],
+                    "foundation_ubos": [],
+                    "control_ubos": [],
+                    "fallback_ubos": [],
+                    "chains": [],
+                    "notes": [],
+                    "unresolved_ambiguities": [],
+                },
+            }
         )
-        return build_response_payload(final_output)
+        fast_chart_partial = "chart_builder:local_partial_timeout_avoidance" in ambiguities
+        finalize_started = time.perf_counter()
+        if fast_chart_partial:
+            final_output = build_fast_chart_partial_output(initial_output, ambiguities)
+        else:
+            final_output = post_process_final_output(initial_output, segments, ambiguities)
+        finalize_duration_ms = round((time.perf_counter() - finalize_started) * 1000, 2)
+        response_started = time.perf_counter()
+        payload = build_response_payload(final_output)
+        response_duration_ms = round((time.perf_counter() - response_started) * 1000, 2)
+        log_event(
+            logging.INFO,
+            (
+                "Graph section finalized "
+                f"(entities={len(merged_entities)}, relationships={len(merged_relationships)}, "
+                f"fast_chart_partial={'yes' if fast_chart_partial else 'no'}, "
+                f"dedupe_ms={dedupe_duration_ms}, merge_ms={merge_duration_ms}, "
+                f"finalize_ms={finalize_duration_ms}, response_ms={response_duration_ms})"
+            ),
+            step="graph_finalize",
+            status="ok",
+        )
+        return payload
 
     corporate_payload: dict[str, Any] | None = None
     other_payload: dict[str, Any] | None = None

@@ -5,7 +5,7 @@ import unittest
 from domain.reference_resolution import build_entity_alias_index, resolve_entity_reference_detailed
 from domain.target_resolution import resolve_target_entity_detailed
 from schemas import Entity, FinalUBOResult, Relationship, UBOAnalysis
-from services.postprocess_service import build_response_payload, post_process_final_output
+from services.postprocess_service import build_fast_chart_partial_output, build_response_payload, post_process_final_output
 
 
 def sample_entity(
@@ -253,6 +253,47 @@ class UncertaintyContractTests(unittest.TestCase):
             processed.ubo_analysis.unresolved_directions,
             ["Acme Holding GmbH 75% Beta Projekt GmbH"],
         )
+
+    def test_fast_chart_partial_output_preserves_structured_uncertainty_without_ubo_reconstruction(self):
+        final_output = FinalUBOResult(
+            entities=[
+                sample_entity(entity_id="company-1", name="IMFARR Beteiligungs GmbH"),
+                sample_entity(entity_id="company-2", name="NFL Capital Partners S.à r.l.", confidence="medium"),
+            ],
+            relationships=[
+                sample_relationship(
+                    relationship_id="rel-1",
+                    from_name="IMFARR Beteiligungs GmbH",
+                    to_name="NFL Capital Partners S.à r.l.",
+                    ownership_percent=75.0,
+                    confidence="medium",
+                )
+            ],
+            ubo_analysis=UBOAnalysis(
+                target_entity=None,
+                ubo_list=[],
+                ownership_ubos=[],
+                foundation_ubos=[],
+                control_ubos=[],
+                fallback_ubos=[],
+                chains=[],
+                notes=[],
+                unresolved_ambiguities=[],
+            ),
+        )
+
+        processed = build_fast_chart_partial_output(
+            final_output,
+            [
+                "chart_builder:local_partial_timeout_avoidance",
+                "chart_unresolved_percentage:50% ALARA Co",
+            ],
+        )
+
+        self.assertEqual(processed.ubo_analysis.ubo_list, [])
+        self.assertIn("Fast chart partial finalization used to avoid worker timeout.", processed.ubo_analysis.notes)
+        self.assertEqual(processed.ubo_analysis.unresolved_percentages, ["50% ALARA Co"])
+        self.assertIn("chart_builder:local_partial_timeout_avoidance", processed.ubo_analysis.unresolved_ambiguities)
 
     def test_build_response_payload_downgrades_fallback_only_ubo_confidence(self):
         entities = [
