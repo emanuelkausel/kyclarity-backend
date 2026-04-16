@@ -1058,6 +1058,89 @@ class UncertaintyContractTests(unittest.TestCase):
         self.assertEqual(payload["relationships"][0]["provenance"], "inferred")
         self.assertNotEqual(payload["relationships"][0]["provenance"], "partial_noisy_chart_survivor")
 
+    def test_survivor_only_public_ambiguities_prioritize_local_context(self):
+        result = FinalUBOResult(
+            entities=[
+                sample_entity(entity_id="company-1", name="IMFARR Beteiligungs GmbH"),
+                sample_entity(
+                    entity_id="company-2",
+                    name="MONTIBUS Projektentwicklungs GmbH",
+                    registration_number="FN 450364a",
+                ),
+            ],
+            relationships=[
+                sample_relationship(
+                    relationship_id="rel-1",
+                    from_name="IMFARR Beteiligungs GmbH",
+                    to_name="MONTIBUS Projektentwicklungs GmbH",
+                    relationship_type="owns",
+                    ownership_percent=74.5,
+                    confidence="medium",
+                )
+            ],
+            ubo_analysis=UBOAnalysis(
+                target_entity=None,
+                ubo_list=[],
+                ownership_ubos=[],
+                foundation_ubos=[],
+                control_ubos=[],
+                fallback_ubos=[],
+                chains=[],
+                notes=["Fast chart partial finalization used to avoid worker timeout."],
+                unresolved_ambiguities=[
+                    "chart:ambiguous_edge",
+                    "chart:unresolved_direction",
+                    "chart:unresolved_percentage",
+                    "chart:weak_evidence",
+                    "chart_builder:local_partial_timeout_avoidance",
+                    "graph:partial_survivor_only",
+                    "target_entity:ambiguous",
+                    (
+                        "chart_unresolved_percentage:50% Partner: EP-Immo Beteiligungsgesellschaft m.b.H. "
+                        "25% SN Beteiligungen Holding AG (+25% stille Beteiligung) 100% Montibus Kreuzberg GmbH "
+                        "MONTIBUS Projektentwicklungs GmbH"
+                    ),
+                    (
+                        "chart_unresolved_percentage:50% GF: Adrian-Florin Ivanovici, Susanne Schnopfhagen-Metzger "
+                        "Berlin, Mediaspree, Helen-Ernst-Str. (verkauft) 50% GF: Christian Strauss, Detlef Koch "
+                        "Projekt: Leer | 50% EP-Immo Beteiligungsgesellschaft m.b.H."
+                    ),
+                    (
+                        "chart_ambiguous_edge:MONTIBUS Projektentwicklungs GmbH Rathausstr. 20/1, Wien | FN 450364a "
+                        "| 74,50% IMFARR / 25,5% ALARA Consulting GmbH"
+                    ),
+                ],
+                unresolved_percentages=[
+                    (
+                        "50% Partner: EP-Immo Beteiligungsgesellschaft m.b.H. 25% SN Beteiligungen Holding AG "
+                        "(+25% stille Beteiligung) 100% Montibus Kreuzberg GmbH MONTIBUS Projektentwicklungs GmbH"
+                    ),
+                    (
+                        "50% GF: Adrian-Florin Ivanovici, Susanne Schnopfhagen-Metzger Berlin, Mediaspree, "
+                        "Helen-Ernst-Str. (verkauft) 50% GF: Christian Strauss, Detlef Koch Projekt: Leer | "
+                        "50% EP-Immo Beteiligungsgesellschaft m.b.H."
+                    ),
+                ],
+                weak_evidence_flags=[
+                    "MONTIBUS Projektentwicklungs GmbH FN 450364a 74,50% IMFARR / 25,5% ALARA Consulting GmbH",
+                    "Berlin Tower (RIU) 50% GF Christian Strauss, Detlef Koch 50% EP-Immo Beteiligungsgesellschaft",
+                ],
+                unresolved_directions=[
+                    "MONTIBUS Projektentwicklungs GmbH FN 450364a 74,50% IMFARR / 25,5% ALARA Consulting GmbH",
+                    "Projekt: Palais am Parlament | 50% Farro Construction GmbH 50% SN Beteiligungen Holding AG",
+                ],
+            ),
+        )
+
+        payload = build_response_payload(result)
+
+        unresolved_percentages = payload["ubo_analysis"]["unresolved_percentages"]
+        self.assertTrue(any("montibus" in item.lower() for item in unresolved_percentages))
+        self.assertFalse(any("helen-ernst-str" in item.lower() for item in unresolved_percentages))
+        ambiguity_detail_messages = [detail["message"] for detail in payload["ubo_analysis"]["ambiguity_details"]]
+        self.assertTrue(any("montibus" in message.lower() for message in ambiguity_detail_messages))
+        self.assertFalse(any("palais am parlament" in message.lower() for message in ambiguity_detail_messages))
+
     def test_fast_chart_partial_preserves_clean_alias_entity_with_distinct_registration_numbers(self):
         result = FinalUBOResult(
             entities=[

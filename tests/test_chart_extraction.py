@@ -408,6 +408,9 @@ class ChartExtractionTests(unittest.TestCase):
         self.assertIn("connected_subgraph_only", payload["graph"])
         self.assertEqual(payload["graph"]["global_graph_status"], "partial_noisy_chart")
         self.assertTrue(payload["graph"]["connected_subgraph_only"])
+        target_candidate_ids = {candidate["entity_id"] for candidate in payload["graph"]["target_candidates"]}
+        self.assertIn("company_imfarr_beteiligungs_gmbh", target_candidate_ids)
+        self.assertIn("company_montibus_projektentwicklungs_gmbh", target_candidate_ids)
 
 
 if __name__ == "__main__":

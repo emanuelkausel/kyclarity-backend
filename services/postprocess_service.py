@@ -494,7 +494,7 @@ def _build_target_candidates(
         ),
         reverse=True,
     )
-    return [
+    candidates = [
         {
             "entity_id": stable_entity_ids.get(id(entity)),
             "name": entity.name,
@@ -504,6 +504,62 @@ def _build_target_candidates(
         for entity in ranked[:5]
         if stable_entity_ids.get(id(entity))
     ]
+    return candidates
+
+
+def _entity_identity_key(
+    *,
+    name: str | None,
+    registration_number: str | None,
+) -> tuple[str, str]:
+    """Build a stable public entity identity that survives Pydantic copying.
+
+    Some late post-processing steps can operate on copied entity instances. The
+    public response, however, needs target candidates to map back onto the
+    surviving entity payload deterministically. Registration number outranks
+    OCR name noise; canonicalized name is the fallback when no register ID is
+    available.
+    """
+
+    return (
+        _normalize_registration_identifier(registration_number),
+        canonicalize_name(name or ""),
+    )
+
+
+def _build_public_entity_id_lookup(
+    entities_payload: list[dict[str, Any]],
+) -> dict[tuple[str, str], str]:
+    """Index surviving public entities by register-first identity."""
+
+    lookup: dict[tuple[str, str], str] = {}
+    for entity in entities_payload:
+        entity_id = entity.get("id")
+        if not entity_id:
+            continue
+        lookup[_entity_identity_key(name=entity.get("name"), registration_number=entity.get("registration_number"))] = entity_id
+    return lookup
+
+
+def _remap_target_candidates_to_public_entities(
+    target_candidates: list[dict[str, Any]],
+    entities_payload: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Attach public entity IDs even when candidate objects were copied earlier."""
+
+    entity_lookup = _build_public_entity_id_lookup(entities_payload)
+    remapped: list[dict[str, Any]] = []
+    for candidate in target_candidates:
+        public_entity_id = candidate.get("entity_id")
+        if not public_entity_id:
+            public_entity_id = entity_lookup.get(
+                _entity_identity_key(
+                    name=candidate.get("name"),
+                    registration_number=candidate.get("registration_number"),
+                )
+            )
+        remapped.append({**candidate, "entity_id": public_entity_id})
+    return remapped
 
 
 def _determine_global_graph_status(
@@ -527,6 +583,111 @@ def _determine_global_graph_status(
     if "graph:connected_subgraph_only" in all_flags:
         return "connected_subgraph_only", True
     return "full_graph", False
+
+
+def _survivor_context_tokens(
+    entities_payload: list[dict[str, Any]],
+    relationships_payload: list[dict[str, Any]],
+) -> set[str]:
+    """Collect short context tokens for survivor-local ambiguity prioritization."""
+
+    stop_tokens = {
+        "gmbh",
+        "projekt",
+        "holding",
+        "beteiligungs",
+        "beteiligung",
+        "partner",
+        "consulting",
+        "development",
+        "group",
+        "unternehmen",
+    }
+    tokens: set[str] = set()
+    for entity in entities_payload:
+        name = normalize_whitespace(entity.get("name") or "")
+        registration_number = normalize_whitespace(entity.get("registration_number") or "")
+        if name:
+            tokens.add(name.lower())
+            for token in re.findall(r"[A-Za-zÀ-ÖØ-öø-ÿ0-9]{4,}", name):
+                lowered = token.lower()
+                if lowered not in stop_tokens and len(lowered) >= 5:
+                    tokens.add(lowered)
+        if registration_number:
+            tokens.add(registration_number.lower())
+            tokens.add(_normalize_registration_identifier(registration_number))
+    for relationship in relationships_payload:
+        for endpoint_key in ("from", "to"):
+            endpoint = normalize_whitespace(relationship.get(endpoint_key) or "")
+            if not endpoint:
+                continue
+            tokens.add(endpoint.lower())
+            for token in re.findall(r"[A-Za-zÀ-ÖØ-öø-ÿ0-9]{4,}", endpoint):
+                lowered = token.lower()
+                if lowered not in stop_tokens and len(lowered) >= 5:
+                    tokens.add(lowered)
+    return {token for token in tokens if token}
+
+
+def _ambiguity_locality_score(value: str, context_tokens: set[str]) -> tuple[int, int]:
+    """Prefer survivor-near ambiguity snippets over global poster noise."""
+
+    normalized = normalize_whitespace(value).lower()
+    if not normalized:
+        return (0, 0)
+    token_hits = sum(1 for token in context_tokens if token and token in normalized)
+    exact_name_hits = sum(1 for token in context_tokens if len(token) > 10 and token in normalized)
+    return (exact_name_hits, token_hits)
+
+
+def _prioritize_survivor_local_ambiguities(
+    values: list[str],
+    *,
+    context_tokens: set[str],
+    max_items: int = 6,
+) -> list[str]:
+    """Keep public ambiguity payloads aligned with the surviving subgraph.
+
+    Once the graph is condensed to a survivor-only public view, global poster
+    noise becomes actively misleading. We therefore keep survivor-local snippets
+    first and only retain a very small fallback sample when nothing local is
+    available.
+    """
+
+    scored: list[tuple[tuple[int, int], str]] = []
+    for value in values:
+        score = _ambiguity_locality_score(value, context_tokens)
+        scored.append((score, value))
+    local = [value for score, value in scored if score[0] > 0 or score[1] >= 2]
+    if local:
+        return _cap_public_ambiguity_items(local, max_items=max_items)
+    return _cap_public_ambiguity_items(values, max_items=min(3, max_items))
+
+
+def _filter_ambiguity_details_for_survivor_context(
+    details: list[dict[str, str]],
+    *,
+    context_tokens: set[str],
+    max_items: int = 8,
+) -> list[dict[str, str]]:
+    """Trim generic ambiguity details to survivor-relevant examples when possible."""
+
+    prioritized: list[tuple[tuple[int, int], dict[str, str]]] = []
+    for detail in details:
+        if detail.get("code") == "summary:omitted":
+            continue
+        prioritized.append((_ambiguity_locality_score(detail.get("message", ""), context_tokens), detail))
+    local_details = [detail for score, detail in prioritized if score > (0, 0)]
+    kept = local_details[:max_items] if local_details else [detail for _, detail in prioritized[: min(3, max_items)]]
+    omitted_count = max(0, len(prioritized) - len(kept))
+    if omitted_count:
+        kept.append(
+            {
+                "code": "summary:omitted",
+                "message": f"{omitted_count} additional ambiguity snippets omitted from public output.",
+            }
+        )
+    return kept
 
 
 def _normalize_public_ambiguity_detail_message(value: str) -> str:
@@ -1789,6 +1950,7 @@ def build_response_payload(result: FinalUBOResult) -> dict[str, Any]:
     for list_key in ("ubo_list", "ownership_ubos", "foundation_ubos", "control_ubos", "fallback_ubos"):
         ubo_analysis_payload[list_key] = _attach_ubo_entity_id(ubo_analysis_payload.get(list_key, []))
 
+    ambiguity_details = _build_ambiguity_details(result.ubo_analysis.unresolved_ambiguities)
     high_conf_entities = sum(1 for entity in result.entities if entity.confidence == "high")
     high_conf_relationships = sum(1 for relationship in result.relationships if relationship.confidence == "high")
     fallback_only_ubos = bool(result.ubo_analysis.ubo_list) and not (
@@ -1817,7 +1979,6 @@ def build_response_payload(result: FinalUBOResult) -> dict[str, Any]:
         confidence = "medium"
         evidence_strength = "moderate"
 
-    ambiguity_details = _build_ambiguity_details(result.ubo_analysis.unresolved_ambiguities)
     quality_payload = {
         "confidence": confidence,
         "degraded_mode": False,
@@ -1837,7 +1998,10 @@ def build_response_payload(result: FinalUBOResult) -> dict[str, Any]:
         relationship_resolution_statuses,
         relationship_resolution_confidences,
     )
-    target_candidates = _build_target_candidates(result.entities, result.relationships, stable_entity_ids)
+    target_candidates = _remap_target_candidates_to_public_entities(
+        _build_target_candidates(result.entities, result.relationships, stable_entity_ids),
+        entities_payload,
+    )
     global_graph_status, connected_subgraph_only = _determine_global_graph_status(
         entities=result.entities,
         relationships=result.relationships,
@@ -1846,6 +2010,25 @@ def build_response_payload(result: FinalUBOResult) -> dict[str, Any]:
         target_resolution_status=target_resolution.status,
         relationship_resolution_confidence=relationship_resolution_confidence,
     )
+    if global_graph_status == "partial_noisy_chart" and connected_subgraph_only:
+        survivor_context = _survivor_context_tokens(entities_payload, relationships_payload)
+        for list_key in (
+            "ambiguous_entities",
+            "ambiguous_edges",
+            "unresolved_percentages",
+            "unresolved_directions",
+            "unsupported_regions",
+            "weak_evidence_flags",
+        ):
+            if ubo_analysis_payload.get(list_key):
+                ubo_analysis_payload[list_key] = _prioritize_survivor_local_ambiguities(
+                    ubo_analysis_payload[list_key],
+                    context_tokens=survivor_context,
+                )
+        ambiguity_details = _filter_ambiguity_details_for_survivor_context(
+            ambiguity_details,
+            context_tokens=survivor_context,
+        )
     graph_payload = _make_graph_payload(
         target_entity_id=resolved_target_entity_id,
         target_resolution_status=target_resolution.status,
