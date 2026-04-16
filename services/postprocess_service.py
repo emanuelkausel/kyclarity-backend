@@ -14,7 +14,7 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
-from config.jurisdictions import strip_person_titles
+from config.jurisdictions import detect_legal_form, strip_person_titles
 from config.runtime import RESPONSE_INCLUDE_EVIDENCE_TEXT, RESPONSE_INCLUDE_LEGACY_IDS, RESPONSE_INCLUDE_SOURCE_FILE
 from domain.deduplication import (
     deduplicate_entities,
@@ -270,6 +270,7 @@ def _has_low_signal_ocr_pattern(value: str) -> bool:
     if not word_tokens:
         return True
     alpha_tokens = [token for token in word_tokens if any(char.isalpha() for char in token)]
+    lowered_tokens = [token.lower() for token in word_tokens]
     alpha_chars = sum(1 for char in normalized if char.isalpha())
     alnum_chars = sum(1 for char in normalized if char.isalnum())
     if alnum_chars and alpha_chars / alnum_chars < 0.22:
@@ -285,11 +286,105 @@ def _has_low_signal_ocr_pattern(value: str) -> bool:
         1 for token in word_tokens if re.fullmatch(r"[+\-]?(?:\d+(?:[.,]\d+)*)%?", token)
     )
     lp_family_tokens = sum(1 for token in word_tokens if token.lower() in {"lp", "mlp", "gp"})
+    register_tokens = sum(
+        1
+        for token in lowered_tokens
+        if token in {"fn", "hrb", "hra", "rcs", "firmenbuch", "stnr", "uid", "projekt", "partner", "gf"}
+    )
     if len(word_tokens) >= 4 and percent_or_numeric_tokens / len(word_tokens) >= 0.7:
         return True
     if len(word_tokens) >= 4 and (percent_or_numeric_tokens + lp_family_tokens) / len(word_tokens) >= 0.7:
         return True
     if len(word_tokens) >= 5 and lp_family_tokens / len(word_tokens) >= 0.35:
+        return True
+    if len(word_tokens) >= 6 and percent_or_numeric_tokens >= 2 and register_tokens >= 2:
+        readable_context_tokens = sum(
+            1
+            for token in lowered_tokens
+            if token
+            not in {
+                "fn",
+                "hrb",
+                "hra",
+                "rcs",
+                "firmenbuch",
+                "stnr",
+                "uid",
+                "projekt",
+                "partner",
+                "gf",
+                "lp",
+                "mlp",
+                "gp",
+            }
+            and any(char.isalpha() for char in token)
+            and len(token) > 3
+        )
+        if readable_context_tokens < 3:
+            return True
+    legal_form_signatures = _count_legal_form_signatures(normalized)
+    if (
+        percent_or_numeric_tokens >= 1
+        and legal_form_signatures >= 2
+        and (normalized.endswith(",") or normalized.lstrip().startswith(("+", "-")))
+    ):
+        return True
+    if (
+        len(word_tokens) >= 8
+        and percent_or_numeric_tokens >= 2
+        and register_tokens >= 3
+        and (percent_or_numeric_tokens + register_tokens) / len(word_tokens) >= 0.45
+    ):
+        return True
+    if (
+        len(word_tokens) >= 8
+        and percent_or_numeric_tokens >= 2
+        and lp_family_tokens >= 2
+    ):
+        readable_context_tokens = sum(
+            1
+            for token in lowered_tokens
+            if token
+            not in {
+                "lp",
+                "mlp",
+                "gp",
+                "fn",
+                "hrb",
+                "hra",
+                "rcs",
+                "firmenbuch",
+                "stnr",
+                "uid",
+                "projekt",
+                "partner",
+                "gf",
+            }
+            and any(char.isalpha() for char in token)
+            and len(token) > 3
+        )
+        if (percent_or_numeric_tokens + lp_family_tokens) / len(word_tokens) >= 0.5 or readable_context_tokens < 4:
+            return True
+    if (
+        percent_or_numeric_tokens >= 2
+        and lp_family_tokens >= 2
+        and legal_form_signatures >= 1
+        and re.search(r"\b(?:straße|strasse|verwaltung|verwaltungs)\b", normalized, re.I)
+    ):
+        return True
+    if (
+        len(word_tokens) >= 8
+        and percent_or_numeric_tokens >= 2
+        and register_tokens >= 1
+        and re.search(r"\b(?:straße|strasse|verwaltung|verwaltungs)\b", normalized, re.I)
+    ):
+        return True
+    if (
+        len(word_tokens) >= 8
+        and percent_or_numeric_tokens >= 3
+        and re.search(r"\b(?:fn|hrb|hra|rcs|firmenbuch)\b", normalized, re.I)
+        and normalized.count("|") >= 1
+    ):
         return True
     if re.fullmatch(r"(?:[+\-]?(?:\d+(?:[.,]\d+)*)%?\s*){3,}", normalized):
         return True
@@ -319,6 +414,19 @@ def _normalize_registration_identifier(value: str | None) -> str:
         return ""
     condensed = _condense_legal_form_text(normalized.upper())
     return condensed
+
+
+def _coerce_obvious_chart_entity_type(entity: Entity) -> Entity:
+    """Upgrade only unambiguous foundation names without guessing broadly."""
+
+    if entity.entity_type != "company":
+        return entity
+    normalized = normalize_whitespace(entity.name)
+    if re.search(r"\bprivatstiftung\b", normalized, re.I):
+        return entity.model_copy(update={"entity_type": "foundation"})
+    if re.search(r"\bstiftung\b", normalized, re.I) and not detect_legal_form(normalized):
+        return entity.model_copy(update={"entity_type": "foundation"})
+    return entity
 
 
 def _build_ambiguity_details(messages: list[str]) -> list[dict[str, str]]:
@@ -633,7 +741,7 @@ def build_fast_chart_partial_output(
         )
 
     normalized_entities = [
-        normalize_person_entity(normalize_entity(entity))
+        _coerce_obvious_chart_entity_type(normalize_person_entity(normalize_entity(entity)))
         for entity in result.entities
         if _keep_fast_chart_entity(entity)
     ]

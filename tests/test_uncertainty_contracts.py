@@ -888,6 +888,48 @@ class UncertaintyContractTests(unittest.TestCase):
             ["Readable ambiguity example with named parties and ownership context"],
         )
 
+    def test_build_response_payload_drops_percentage_register_hybrid_ambiguities(self):
+        result = FinalUBOResult(
+            entities=[sample_entity(entity_id="company-1", name="Acme GmbH")],
+            relationships=[],
+            ubo_analysis=UBOAnalysis(
+                target_entity=None,
+                ubo_list=[],
+                ownership_ubos=[],
+                foundation_ubos=[],
+                control_ubos=[],
+                fallback_ubos=[],
+                chains=[],
+                notes=[],
+                unresolved_ambiguities=[
+                    "chart_unresolved_percentage:+ Detlef Koch 100% Airgate One Beteiligung S.à r.l. Hugos Wohngärten GmbH,",
+                    "chart_unresolved_percentage:10,1% LP 0,01% MLP Kastenbauer 0,01% GP Kastenbauer Straße Straße SCS Verwaltungs S.à r.l.",
+                    "chart_weak_evidence:100% Volksgartenstraße 5/6, 1010 Wien | Firmenbuch: FN 479303h 100% Rathausstr. 20/1, 1010 Wien | Firmenbuch: FN 551337s GF: Dipl.-Ing. Nematollah Farrokhnia GF: Adrian-Florin Ivanovici 90% Virtus Dreiundzwanzig Beteiligungs GmbH",
+                    "chart_weak_evidence:Readable ambiguity example with named parties and ownership context",
+                ],
+                unresolved_percentages=[
+                    "+ Detlef Koch 100% Airgate One Beteiligung S.à r.l. Hugos Wohngärten GmbH,",
+                    "10,1% LP 0,01% MLP Kastenbauer 0,01% GP Kastenbauer Straße Straße SCS Verwaltungs S.à r.l.",
+                ],
+                weak_evidence_flags=[
+                    "100% Volksgartenstraße 5/6, 1010 Wien | Firmenbuch: FN 479303h 100% Rathausstr. 20/1, 1010 Wien | Firmenbuch: FN 551337s GF: Dipl.-Ing. Nematollah Farrokhnia GF: Adrian-Florin Ivanovici 90% Virtus Dreiundzwanzig Beteiligungs GmbH",
+                    "Readable ambiguity example with named parties and ownership context",
+                ],
+            ),
+        )
+
+        payload = build_response_payload(result)
+
+        self.assertFalse(payload["ubo_analysis"]["unresolved_percentages"])
+        self.assertEqual(
+            payload["ubo_analysis"]["weak_evidence_flags"],
+            ["Readable ambiguity example with named parties and ownership context"],
+        )
+        detail_messages = [item["message"] for item in payload["ubo_analysis"]["ambiguity_details"]]
+        self.assertFalse(any("Airgate One Beteiligung" in message for message in detail_messages))
+        self.assertFalse(any("Volksgartenstraße 5/6" in message for message in detail_messages))
+        self.assertTrue(any("Readable ambiguity example" in message for message in detail_messages))
+
     def test_build_response_payload_downgrades_lone_surviving_structural_edge_in_noisy_chart_partial(self):
         result = FinalUBOResult(
             entities=[
@@ -1001,4 +1043,57 @@ class UncertaintyContractTests(unittest.TestCase):
         self.assertEqual(
             sorted(entity.name for entity in filtered.entities),
             ["IMSA Beteiligungen Holding S.a r.l.", "Montibus Holding S.à r.l."],
+        )
+
+    def test_fast_chart_partial_coerces_obvious_privatstiftung_entities_to_foundation(self):
+        result = FinalUBOResult(
+            entities=[
+                sample_entity(entity_id="company-1", name="ACF Privatstiftung"),
+                sample_entity(entity_id="company-2", name="IMFARR Beteiligungs GmbH"),
+            ],
+            relationships=[],
+            ubo_analysis=UBOAnalysis(
+                target_entity=None,
+                ubo_list=[],
+                ownership_ubos=[],
+                foundation_ubos=[],
+                control_ubos=[],
+                fallback_ubos=[],
+                chains=[],
+                notes=[],
+                unresolved_ambiguities=[],
+            ),
+        )
+
+        filtered = build_fast_chart_partial_output(result, [])
+        entity_types = {entity.name: entity.entity_type for entity in filtered.entities}
+
+        self.assertEqual(entity_types["ACF Privatstiftung"], "foundation")
+        self.assertEqual(entity_types["IMFARR Beteiligungs GmbH"], "company")
+
+    def test_fast_chart_partial_does_not_guess_suspicious_name_normalization_without_strong_evidence(self):
+        result = FinalUBOResult(
+            entities=[
+                sample_entity(entity_id="company-1", name="Virtus Vierzehn Beteilig GmbH"),
+                sample_entity(entity_id="company-2", name="KIE Kritzendorf Immobilenentwicklung GmbH"),
+            ],
+            relationships=[],
+            ubo_analysis=UBOAnalysis(
+                target_entity=None,
+                ubo_list=[],
+                ownership_ubos=[],
+                foundation_ubos=[],
+                control_ubos=[],
+                fallback_ubos=[],
+                chains=[],
+                notes=[],
+                unresolved_ambiguities=[],
+            ),
+        )
+
+        filtered = build_fast_chart_partial_output(result, [])
+
+        self.assertEqual(
+            sorted(entity.name for entity in filtered.entities),
+            ["KIE Kritzendorf Immobilenentwicklung GmbH", "Virtus Vierzehn Beteilig GmbH"],
         )
