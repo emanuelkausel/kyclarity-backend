@@ -64,7 +64,7 @@ from services.cache_service import (
     get_cached_extraction_result,
     store_cached_extraction_result,
 )
-from services.chart_extraction_service import build_local_chart_extraction
+from services.chart_extraction_service import assess_chart_routing, build_local_chart_extraction
 from services.ingestion_service import route_uploaded_file
 from services.job_service import purge_expired_jobs
 from services.openai_service import (
@@ -1207,6 +1207,18 @@ async def extract_payload_from_uploads(file_payloads: list) -> dict[str, Any]:
                 )
                 pages_by_operational_class[operational_class] += page_count
                 filtered_segments = split_plan.relevant_segments or split_plan.segments
+                chart_routing = assess_chart_routing(split_plan)
+                if chart_routing.signals:
+                    log_event(
+                        logging.INFO,
+                        (
+                            f"Chart routing decision={'chart_path' if chart_routing.is_chart_heavy_document else 'default_path'}; "
+                            f"reasons={'; '.join(chart_routing.reasons[:4]) or 'none'}"
+                        ),
+                        step="chart_routing",
+                        status="ok",
+                        details=chart_routing.signals,
+                    )
                 chart_builder_started = time.perf_counter()
                 chart_local_result = build_local_chart_extraction(split_plan)
                 chart_builder_duration_ms = round((time.perf_counter() - chart_builder_started) * 1000, 2)

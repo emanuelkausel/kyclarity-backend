@@ -6,11 +6,14 @@ import io
 import unittest
 from unittest.mock import AsyncMock, patch
 
-from PIL import Image
+from PIL import Image, ImageDraw
 from config.runtime import DocumentSegment, FileIngestionPlan, UploadedFilePayload, VisualDocumentPage
 from domain.chart_graph_builder import build_chart_candidate_graph, extract_page_chart_candidates
-from services.chart_extraction_service import build_local_chart_extraction, should_use_local_chart_builder
+from domain.chart_graph_builder import extract_layout_chart_candidates
+from domain.chart_layout import ChartBBox, ChartCluster, ChartConnectorCandidate, ChartPageLayout, ChartTextRegion
+from services.chart_extraction_service import assess_chart_routing, build_local_chart_extraction, should_use_local_chart_builder
 from services.extraction_service import extract_payload_from_uploads
+from services.postprocess_service import build_response_payload
 
 
 def sample_chart_plan(*, document_class: str = "organigram_or_structure_chart", segments: list[DocumentSegment]) -> FileIngestionPlan:
@@ -37,6 +40,93 @@ def sample_chart_plan(*, document_class: str = "organigram_or_structure_chart", 
 
 
 class ChartExtractionTests(unittest.TestCase):
+    def test_assess_chart_routing_uses_layout_and_chart_signals_additively(self):
+        generic_chart_plan = sample_chart_plan(
+            document_class="generic_unstructured_document",
+            segments=[DocumentSegment(source_file="chart.pdf", page=1, text="Acme GmbH\n75% Owner AG\nBeta Projekt GmbH")],
+        )
+        register_plan = sample_chart_plan(
+            document_class="corporate_register_excerpt",
+            segments=[DocumentSegment(source_file="register.pdf", page=1, text="Firmenbuchnummer FN 12345")],
+        )
+
+        chart_decision = assess_chart_routing(generic_chart_plan)
+        register_decision = assess_chart_routing(register_plan)
+
+        self.assertTrue(chart_decision.is_chart_heavy_document)
+        self.assertFalse(register_decision.is_chart_heavy_document)
+        self.assertIn("chart_hits", chart_decision.signals)
+
+    def test_extract_layout_chart_candidates_builds_local_graph_candidates_from_geometry(self):
+        top_cluster = ChartCluster(
+            page=1,
+            cluster_id="c1",
+            bbox=ChartBBox(0.20, 0.10, 0.45, 0.18),
+            regions=[ChartTextRegion(page=1, text="IMFARR Beteiligungs GmbH", bbox=ChartBBox(0.20, 0.10, 0.45, 0.18), region_type="entity", block_id="b1")],
+            cluster_type="entity",
+        )
+        percent_cluster = ChartCluster(
+            page=1,
+            cluster_id="c2",
+            bbox=ChartBBox(0.28, 0.30, 0.38, 0.34),
+            regions=[ChartTextRegion(page=1, text="74,5%", bbox=ChartBBox(0.28, 0.30, 0.38, 0.34), region_type="percentage", block_id="b2")],
+            cluster_type="percentage",
+        )
+        bottom_cluster = ChartCluster(
+            page=1,
+            cluster_id="c3",
+            bbox=ChartBBox(0.18, 0.48, 0.52, 0.58),
+            regions=[ChartTextRegion(page=1, text="MONTIBUS Projektentwicklungs GmbH", bbox=ChartBBox(0.18, 0.48, 0.52, 0.58), region_type="entity", block_id="b3")],
+            cluster_type="entity",
+        )
+        layout = ChartPageLayout(
+            page=1,
+            regions=[*top_cluster.regions, *percent_cluster.regions, *bottom_cluster.regions],
+            clusters=[top_cluster, percent_cluster, bottom_cluster],
+            connectors=[ChartConnectorCandidate(page=1, source_cluster_id="c1", target_cluster_id="c3", orientation="vertical", strength=0.82)],
+            chart_signal_count=6,
+            text_signal_count=0,
+            quadrants_used=3,
+        )
+
+        pages = extract_layout_chart_candidates([layout])
+
+        self.assertEqual(len(pages), 1)
+        self.assertEqual([entity.name for entity in pages[0].entities], ["IMFARR Beteiligungs GmbH", "MONTIBUS Projektentwicklungs GmbH"])
+        self.assertEqual(len(pages[0].edges), 1)
+        self.assertEqual(pages[0].edges[0].ownership_percent, 74.5)
+
+    def test_extract_layout_chart_candidates_keeps_role_labels_out_of_entities(self):
+        entity_cluster = ChartCluster(
+            page=1,
+            cluster_id="entity",
+            bbox=ChartBBox(0.20, 0.10, 0.45, 0.18),
+            regions=[ChartTextRegion(page=1, text="ACF Privatstiftung", bbox=ChartBBox(0.20, 0.10, 0.45, 0.18), region_type="entity", block_id="b1")],
+            cluster_type="entity",
+        )
+        role_cluster = ChartCluster(
+            page=1,
+            cluster_id="role",
+            bbox=ChartBBox(0.22, 0.20, 0.50, 0.28),
+            regions=[ChartTextRegion(page=1, text="GF Nazli Farrokhnia", bbox=ChartBBox(0.22, 0.20, 0.50, 0.28), region_type="role", block_id="b2")],
+            cluster_type="role",
+        )
+        layout = ChartPageLayout(
+            page=1,
+            regions=[*entity_cluster.regions, *role_cluster.regions],
+            clusters=[entity_cluster, role_cluster],
+            connectors=[],
+            chart_signal_count=2,
+            text_signal_count=0,
+            quadrants_used=1,
+        )
+
+        pages = extract_layout_chart_candidates([layout])
+
+        self.assertEqual([entity.name for entity in pages[0].entities], ["ACF Privatstiftung"])
+        self.assertEqual(len(pages[0].roles), 1)
+        self.assertEqual(pages[0].roles[0].person_name, "Nazli Farrokhnia")
+
     def test_extract_page_chart_candidates_keeps_roles_percentages_and_unresolved_regions(self):
         segments = [
             DocumentSegment(
@@ -274,6 +364,50 @@ class ChartExtractionTests(unittest.TestCase):
 
         self.assertEqual(payload["document_result_type"], "corporate")
         self.assertIn("chart_builder:local_partial_timeout_avoidance", payload["ambiguity_flags"])
+
+    def test_build_response_payload_exposes_explicit_graph_contract_fields(self):
+        from schemas import FinalUBOResult, UBOAnalysis
+        from tests.test_uncertainty_contracts import sample_entity, sample_relationship
+
+        result = FinalUBOResult(
+            entities=[
+                sample_entity(entity_id="company-1", name="IMFARR Beteiligungs GmbH"),
+                sample_entity(entity_id="company-2", name="MONTIBUS Projektentwicklungs GmbH"),
+            ],
+            relationships=[
+                sample_relationship(
+                    relationship_id="rel-1",
+                    from_name="IMFARR Beteiligungs GmbH",
+                    to_name="MONTIBUS Projektentwicklungs GmbH",
+                    relationship_type="owns",
+                    ownership_percent=74.5,
+                    confidence="medium",
+                )
+            ],
+            ubo_analysis=UBOAnalysis(
+                target_entity=None,
+                ubo_list=[],
+                ownership_ubos=[],
+                foundation_ubos=[],
+                control_ubos=[],
+                fallback_ubos=[],
+                chains=[],
+                notes=["Fast chart partial finalization used to avoid worker timeout."],
+                unresolved_ambiguities=[
+                    "chart_builder:local_partial_timeout_avoidance",
+                    "graph:partial_survivor_only",
+                    "target_entity:ambiguous",
+                ],
+            ),
+        )
+
+        payload = build_response_payload(result)
+
+        self.assertIn("target_candidates", payload["graph"])
+        self.assertIn("global_graph_status", payload["graph"])
+        self.assertIn("connected_subgraph_only", payload["graph"])
+        self.assertEqual(payload["graph"]["global_graph_status"], "partial_noisy_chart")
+        self.assertTrue(payload["graph"]["connected_subgraph_only"])
 
 
 if __name__ == "__main__":

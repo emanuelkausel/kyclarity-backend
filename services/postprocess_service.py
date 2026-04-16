@@ -158,6 +158,9 @@ def _make_graph_payload(
     graph_type: str | None,
     entity_resolution_confidence: str,
     relationship_resolution_confidence: str,
+    target_candidates: list[dict[str, Any]] | None = None,
+    global_graph_status: str | None = None,
+    connected_subgraph_only: bool = False,
 ) -> dict[str, Any]:
     return {
         "target_entity_id": target_entity_id,
@@ -165,6 +168,9 @@ def _make_graph_payload(
         "graph_type": graph_type,
         "entity_resolution_confidence": entity_resolution_confidence,
         "relationship_resolution_confidence": relationship_resolution_confidence,
+        "target_candidates": target_candidates or [],
+        "global_graph_status": global_graph_status,
+        "connected_subgraph_only": connected_subgraph_only,
     }
 
 
@@ -455,6 +461,72 @@ def _build_ambiguity_details(messages: list[str]) -> list[dict[str, str]]:
             }
         )
     return details
+
+
+def _build_target_candidates(
+    entities: list[Entity],
+    relationships: list[Relationship],
+    stable_entity_ids: dict[int, str],
+) -> list[dict[str, Any]]:
+    """Expose a few deterministic target candidates so the frontend never guesses."""
+
+    company_like = {
+        canonicalize_name(entity.name): entity
+        for entity in entities
+        if entity.entity_type in {"company", "foundation", "trust"}
+    }
+    incoming: defaultdict[str, int] = defaultdict(int)
+    incident: defaultdict[str, int] = defaultdict(int)
+    for relationship in relationships:
+        from_key = canonicalize_name(relationship.from_entity_name)
+        to_key = canonicalize_name(relationship.to_entity_name)
+        incident[from_key] += 1
+        incident[to_key] += 1
+        if _is_structural_relationship(relationship.relationship_type):
+            incoming[to_key] += 1
+    ranked = sorted(
+        company_like.values(),
+        key=lambda entity: (
+            incoming.get(canonicalize_name(entity.name), 0),
+            incident.get(canonicalize_name(entity.name), 0),
+            1 if entity.registration_number else 0,
+            confidence_rank(entity.confidence),
+        ),
+        reverse=True,
+    )
+    return [
+        {
+            "entity_id": stable_entity_ids.get(id(entity)),
+            "name": entity.name,
+            "registration_number": entity.registration_number,
+            "confidence": entity.confidence,
+        }
+        for entity in ranked[:5]
+        if stable_entity_ids.get(id(entity))
+    ]
+
+
+def _determine_global_graph_status(
+    *,
+    entities: list[Entity],
+    relationships: list[Relationship],
+    ambiguity_flags: list[str],
+    normalized_unresolved_ambiguities: list[str],
+    target_resolution_status: str,
+    relationship_resolution_confidence: str,
+) -> tuple[str, bool]:
+    """State explicitly whether the public graph is full, condensed, or noisy."""
+
+    all_flags = set([*ambiguity_flags, *normalized_unresolved_ambiguities])
+    if not entities or not relationships:
+        return "no_reliable_graph", False
+    if "graph:partial_survivor_only" in all_flags:
+        return "partial_noisy_chart", True
+    if target_resolution_status in {"ambiguous", "unresolved"} and relationship_resolution_confidence == "low":
+        return "partial_noisy_chart", False
+    if "graph:connected_subgraph_only" in all_flags:
+        return "connected_subgraph_only", True
+    return "full_graph", False
 
 
 def _normalize_public_ambiguity_detail_message(value: str) -> str:
@@ -956,6 +1028,9 @@ def build_identity_response_payload(
         graph_type=None,
         entity_resolution_confidence="high" if holders or documents else "low",
         relationship_resolution_confidence="high",
+        target_candidates=[],
+        global_graph_status="no_reliable_graph",
+        connected_subgraph_only=False,
     )
     return {
         "holders": holders,
@@ -1762,12 +1837,24 @@ def build_response_payload(result: FinalUBOResult) -> dict[str, Any]:
         relationship_resolution_statuses,
         relationship_resolution_confidences,
     )
+    target_candidates = _build_target_candidates(result.entities, result.relationships, stable_entity_ids)
+    global_graph_status, connected_subgraph_only = _determine_global_graph_status(
+        entities=result.entities,
+        relationships=result.relationships,
+        ambiguity_flags=ambiguity_flags,
+        normalized_unresolved_ambiguities=normalized_unresolved_ambiguities,
+        target_resolution_status=target_resolution.status,
+        relationship_resolution_confidence=relationship_resolution_confidence,
+    )
     graph_payload = _make_graph_payload(
         target_entity_id=resolved_target_entity_id,
         target_resolution_status=target_resolution.status,
         graph_type=_infer_graph_type(result.entities, result.relationships, target_entity),
         entity_resolution_confidence=entity_resolution_confidence,
         relationship_resolution_confidence=relationship_resolution_confidence,
+        target_candidates=target_candidates,
+        global_graph_status=global_graph_status,
+        connected_subgraph_only=connected_subgraph_only,
     )
     return {
         "entities": entities_payload,
@@ -1967,11 +2054,15 @@ def post_process_final_output(
     )
     chart_target_name: str | None = None
     if _is_organigram_like_document(segments, merged_relationships):
+        original_entity_count = len(merged_entities)
+        original_relationship_count = len(merged_relationships)
         merged_entities, merged_relationships, chart_target_name = _condense_organigram_graph(
             merged_entities,
             merged_relationships,
             segments,
         )
+        if len(merged_entities) < original_entity_count or len(merged_relationships) < original_relationship_count:
+            ambiguities = [*ambiguities, "graph:connected_subgraph_only"]
     ubo_analysis = build_ubo_analysis(
         merged_entities,
         merged_relationships,

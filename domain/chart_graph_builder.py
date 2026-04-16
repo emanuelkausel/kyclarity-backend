@@ -16,6 +16,7 @@ from domain.chart_candidates import (
     ChartRegionRef,
     ChartRoleCandidate,
 )
+from domain.chart_layout import ChartCluster, ChartPageLayout
 from domain.chart_resolution import merge_chart_entities, normalize_chart_snippet, resolve_chart_entity_name
 from domain.normalization import canonicalize_name, normalize_whitespace
 from schemas import ChunkExtractionResult, Entity, Relationship
@@ -41,6 +42,8 @@ CHART_NOISE_PATTERN = re.compile(
     r"rathausstr|straße|str\.|platz|gebäude)\b",
     re.I,
 )
+REGISTER_ID_PATTERN = re.compile(r"\b(?:FN|HRB|HRA|RCS)\s*[:.]?\s*([A-Z0-9/-]+)\b", re.I)
+JURISDICTION_PATTERN = re.compile(r"\b(?:Wien|Austria|Österreich|Germany|Deutschland|Luxembourg|München|Berlin)\b", re.I)
 
 
 def _is_chart_mixed_ocr_block(value: str) -> bool:
@@ -111,6 +114,257 @@ def _snippet(lines: list[str], page: int | None, line_index: int, radius: int = 
         line_end=end - 1,
         snippet=normalize_chart_snippet("\n".join(lines[start:end])),
     )
+
+
+def _region_ref_from_cluster(cluster: ChartCluster, *, snippet: str | None = None, region_type: str | None = None) -> ChartRegionRef:
+    return ChartRegionRef(
+        page=cluster.page,
+        line_start=0,
+        line_end=0,
+        snippet=normalize_chart_snippet(snippet or cluster.text),
+        cluster_id=cluster.cluster_id,
+        bbox=(
+            cluster.bbox.left,
+            cluster.bbox.top,
+            cluster.bbox.right,
+            cluster.bbox.bottom,
+        ),
+        region_type=region_type or cluster.cluster_type,
+    )
+
+
+def _extract_cluster_registration_number(text: str) -> str | None:
+    match = REGISTER_ID_PATTERN.search(normalize_whitespace(text))
+    if not match:
+        return None
+    prefix = normalize_whitespace(match.group(0).split()[0])
+    return f"{prefix} {match.group(1)}".strip()
+
+
+def _extract_cluster_aliases(text: str) -> tuple[str, ...]:
+    aliases: list[str] = []
+    for pattern in (r"\((?:vormals|ehemals)\s+(.+?)\)", r"(?:vormals|ehemals)\s+([^|]+)"):
+        match = re.search(pattern, text, re.I)
+        if match:
+            alias = normalize_whitespace(match.group(1))
+            if alias and alias not in aliases:
+                aliases.append(alias)
+    return tuple(aliases)
+
+
+def _extract_cluster_jurisdiction(text: str) -> str | None:
+    match = JURISDICTION_PATTERN.search(normalize_whitespace(text))
+    if not match:
+        return None
+    token = match.group(0).lower()
+    if token in {"wien", "österreich", "austria"}:
+        return "Austria"
+    if token in {"deutschland", "germany", "münchen", "berlin"}:
+        return "Germany"
+    if token == "luxembourg":
+        return "Luxembourg"
+    return None
+
+
+def _connector_strength_between(layout: ChartPageLayout, source_cluster_id: str, target_cluster_id: str) -> float:
+    for connector in layout.connectors:
+        if {connector.source_cluster_id, connector.target_cluster_id} == {source_cluster_id, target_cluster_id}:
+            return connector.strength
+    return 0.0
+
+
+def _distance_between_clusters(source: ChartCluster, target: ChartCluster) -> float:
+    return abs(source.bbox.center_x - target.bbox.center_x) + abs(source.bbox.center_y - target.bbox.center_y)
+
+
+def extract_layout_chart_candidates(
+    layout_pages: list[ChartPageLayout],
+    fallback_segments: list[DocumentSegment] | None = None,
+) -> list[ChartPageCandidates]:
+    """Extract candidates from chart-aware OCR regions instead of flat text blobs."""
+
+    pages: list[ChartPageCandidates] = []
+    fallback_by_page: dict[int | None, str] = {
+        segment.page: normalize_whitespace(segment.text)
+        for segment in (fallback_segments or [])
+        if normalize_whitespace(segment.text)
+    }
+
+    for layout in layout_pages:
+        page_candidates = ChartPageCandidates(page=layout.page, local_subgraph_count=len(layout.clusters))
+        entity_clusters = [cluster for cluster in layout.clusters if cluster.cluster_type == "entity"]
+        if not entity_clusters and fallback_by_page.get(layout.page):
+            pages.extend(extract_page_chart_candidates([DocumentSegment(source_file="", page=layout.page, text=fallback_by_page[layout.page])]))
+            continue
+
+        for cluster in entity_clusters:
+            cluster_text = cluster.text
+            entity_lines = [
+                region.text
+                for region in cluster.regions
+                if region.region_type == "entity" and _looks_like_chart_entity_name(region.text)
+            ]
+            if not entity_lines:
+                continue
+            canonical_line = max(entity_lines, key=lambda value: (1 if detect_legal_form(value) else 0, len(value)))
+            page_candidates.entities.append(
+                ChartEntityCandidate(
+                    name=canonical_line,
+                    entity_type=infer_entity_type_from_name(canonical_line),
+                    page=layout.page,
+                    confidence="high",
+                    provenance_type="layout_cluster",
+                    region=_region_ref_from_cluster(cluster, snippet=cluster_text, region_type="entity"),
+                    registration_number=_extract_cluster_registration_number(cluster_text),
+                    jurisdiction=_extract_cluster_jurisdiction(cluster_text),
+                    aliases=_extract_cluster_aliases(cluster_text),
+                )
+            )
+
+        for cluster in layout.clusters:
+            cluster_text = cluster.text
+            region_ref = _region_ref_from_cluster(cluster, snippet=cluster_text, region_type=cluster.cluster_type)
+            if cluster.cluster_type == "role":
+                target_cluster = None
+                target_distance = 10.0
+                for entity_cluster in entity_clusters:
+                    distance = _distance_between_clusters(cluster, entity_cluster)
+                    if distance < target_distance:
+                        target_cluster = entity_cluster
+                        target_distance = distance
+                person_matches = [
+                    normalize_whitespace(match)
+                    for match in PERSON_NAME_PATTERN.findall(cluster_text)
+                    if _looks_like_person_name(match)
+                ]
+                target_name = None
+                if target_cluster is not None:
+                    entity_lines = [
+                        region.text
+                        for region in target_cluster.regions
+                        if region.region_type == "entity" and _looks_like_chart_entity_name(region.text)
+                    ]
+                    if entity_lines:
+                        target_name = entity_lines[0]
+                if person_matches and target_name:
+                    for person_name in person_matches:
+                        page_candidates.roles.append(
+                            ChartRoleCandidate(
+                                person_name=person_name,
+                                target_name=target_name,
+                                relationship_type="managing_director_of",
+                                page=layout.page,
+                                confidence="medium",
+                                provenance_type="layout_cluster",
+                                region=region_ref,
+                                role_label=cluster_text,
+                            )
+                        )
+                else:
+                    page_candidates.weak_evidence_flags.append(region_ref.snippet)
+            elif cluster.cluster_type == "percentage":
+                percent_match = PERCENT_PATTERN.search(cluster_text)
+                percent = normalize_ownership_percent(percent_match.group(0)) if percent_match else None
+                page_candidates.percentages.append(
+                    ChartPercentageCandidate(
+                        value=percent,
+                        page=layout.page,
+                        confidence="medium" if percent is not None else "low",
+                        provenance_type="layout_cluster",
+                        region=region_ref,
+                        label=cluster_text,
+                    )
+                )
+                candidate_pairs: list[tuple[float, ChartCluster, ChartCluster]] = []
+                for source_index, first_cluster in enumerate(entity_clusters):
+                    for second_cluster in entity_clusters[source_index + 1 :]:
+                        if first_cluster.cluster_id == second_cluster.cluster_id:
+                            continue
+                        source_cluster, target_cluster = sorted(
+                            [first_cluster, second_cluster],
+                            key=lambda cluster_item: (
+                                cluster_item.bbox.center_y,
+                                cluster_item.bbox.center_x,
+                            ),
+                        )
+                        vertical_between = (
+                            min(source_cluster.bbox.center_y, target_cluster.bbox.center_y)
+                            <= cluster.bbox.center_y
+                            <= max(source_cluster.bbox.center_y, target_cluster.bbox.center_y)
+                        )
+                        horizontal_between = (
+                            min(source_cluster.bbox.center_x, target_cluster.bbox.center_x)
+                            <= cluster.bbox.center_x
+                            <= max(source_cluster.bbox.center_x, target_cluster.bbox.center_x)
+                        )
+                        connector_strength = _connector_strength_between(layout, source_cluster.cluster_id, target_cluster.cluster_id)
+                        if not vertical_between and not horizontal_between and connector_strength <= 0:
+                            continue
+                        alignment_bonus = 0.25 if vertical_between or horizontal_between else 0.0
+                        score = connector_strength + alignment_bonus - _distance_between_clusters(source_cluster, target_cluster)
+                        candidate_pairs.append((score, source_cluster, target_cluster))
+                if not candidate_pairs:
+                    page_candidates.unresolved_percentages.append(region_ref.snippet)
+                    page_candidates.microcase_regions.append(region_ref)
+                    continue
+                candidate_pairs.sort(key=lambda item: item[0], reverse=True)
+                best_score, source_cluster, target_cluster = candidate_pairs[0]
+                best_connector_strength = _connector_strength_between(
+                    layout,
+                    source_cluster.cluster_id,
+                    target_cluster.cluster_id,
+                )
+                if len(candidate_pairs) > 1 and abs(best_score - candidate_pairs[1][0]) < 0.08:
+                    page_candidates.ambiguous_edges.append(region_ref.snippet)
+                    page_candidates.unresolved_directions.append(region_ref.snippet)
+                    page_candidates.unresolved_percentages.append(region_ref.snippet)
+                    page_candidates.microcase_regions.append(region_ref)
+                    continue
+                source_name = next(
+                    (
+                        region.text
+                        for region in source_cluster.regions
+                        if region.region_type == "entity" and _looks_like_chart_entity_name(region.text)
+                    ),
+                    None,
+                )
+                target_name = next(
+                    (
+                        region.text
+                        for region in target_cluster.regions
+                        if region.region_type == "entity" and _looks_like_chart_entity_name(region.text)
+                    ),
+                    None,
+                )
+                if not source_name or not target_name or percent is None:
+                    page_candidates.unresolved_percentages.append(region_ref.snippet)
+                    page_candidates.microcase_regions.append(region_ref)
+                    continue
+                direction_resolved = False
+                if source_cluster.bbox.center_y < target_cluster.bbox.center_y and best_connector_strength > 0.25:
+                    direction_resolved = True
+                page_candidates.edges.append(
+                    ChartEdgeCandidate(
+                        from_name=source_name,
+                        to_name=target_name,
+                        relationship_type="owns",
+                        ownership_percent=percent,
+                        ownership_basis="unknown",
+                        page=layout.page,
+                        confidence="medium" if direction_resolved else "low",
+                        provenance_type="layout_reconstruction",
+                        direction_resolved=direction_resolved,
+                        region=region_ref,
+                        source_cluster_id=source_cluster.cluster_id,
+                        target_cluster_id=target_cluster.cluster_id,
+                    )
+                )
+                if not direction_resolved:
+                    page_candidates.unresolved_directions.append(region_ref.snippet)
+            elif cluster.cluster_type == "alias_history":
+                page_candidates.weak_evidence_flags.append(region_ref.snippet)
+        pages.append(page_candidates)
+    return pages
 
 
 def extract_page_chart_candidates(segments: list[DocumentSegment]) -> list[ChartPageCandidates]:
@@ -252,7 +506,32 @@ def build_chart_candidate_graph(page_candidates: list[ChartPageCandidates], sour
                 page=entity.page,
                 entity_type=entity.entity_type,
             )
-            entity_payloads.append(parser_entity.model_copy(update={"confidence": entity.confidence}))
+            entity_payloads.append(
+                parser_entity.model_copy(
+                    update={
+                        "confidence": entity.confidence,
+                        "registration_number": entity.registration_number,
+                        "jurisdiction": entity.jurisdiction or parser_entity.jurisdiction,
+                    }
+                )
+            )
+            for alias in entity.aliases:
+                if _looks_like_chart_entity_name(alias, entity.entity_type):
+                    entity_payloads.append(
+                        build_parser_entity(
+                            name=alias,
+                            evidence_text=entity.region.snippet or alias,
+                            source_file=source_file,
+                            page=entity.page,
+                            entity_type=entity.entity_type,
+                        ).model_copy(
+                            update={
+                                "confidence": "low",
+                                "registration_number": entity.registration_number,
+                                "jurisdiction": entity.jurisdiction,
+                            }
+                        )
+                    )
         raw_edges.extend(page.edges)
         raw_roles.extend(page.roles)
         ambiguous_entities.extend(page.ambiguous_entities)
@@ -357,5 +636,6 @@ def build_chart_candidate_graph(page_candidates: list[ChartPageCandidates], sour
             "ambiguous_edge_count": len(set(ambiguous_edges)),
             "unresolved_percentage_count": len(set(unresolved_percentages)),
             "llm_microcase_count": min(len(microcase_segments), 3),
+            "local_subgraph_count": sum(page.local_subgraph_count for page in page_candidates),
         },
     )

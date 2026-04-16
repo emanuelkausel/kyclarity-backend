@@ -12,7 +12,8 @@ from dataclasses import dataclass, field
 from collections import defaultdict
 
 from config.runtime import DocumentSegment, FileIngestionPlan, VisualDocumentPage
-from domain.chart_graph_builder import build_chart_candidate_graph, extract_page_chart_candidates
+from domain.chart_graph_builder import build_chart_candidate_graph, extract_layout_chart_candidates, extract_page_chart_candidates
+from domain.chart_layout import decompose_chart_visual_pages
 from schemas import ChunkExtractionResult
 from services.ingestion_service import build_visual_page_region_crop
 
@@ -29,7 +30,14 @@ class LocalChartExtractionResult:
     degraded_reason: str | None = None
 
 
-def should_use_local_chart_builder(plan: FileIngestionPlan) -> bool:
+@dataclass(frozen=True)
+class ChartRoutingDecision:
+    is_chart_heavy_document: bool
+    reasons: tuple[str, ...]
+    signals: dict[str, int]
+
+
+def assess_chart_routing(plan: FileIngestionPlan) -> ChartRoutingDecision:
     """Route only strong chart signals into the local organigram builder.
 
     The chart builder is intentionally narrow so register-style and text-first
@@ -37,30 +45,80 @@ def should_use_local_chart_builder(plan: FileIngestionPlan) -> bool:
     """
 
     if plan.document_class == "organigram_or_structure_chart":
-        return True
+        return ChartRoutingDecision(
+            is_chart_heavy_document=True,
+            reasons=("document_class=organigram_or_structure_chart",),
+            signals={"document_class_match": 1},
+        )
     if plan.document_class != "generic_unstructured_document":
-        return False
+        return ChartRoutingDecision(is_chart_heavy_document=False, reasons=("structured_non_chart_document",), signals={})
     relevant = plan.relevant_segments or plan.segments
-    if len(relevant) < 2:
-        return False
+    layout_pages = decompose_chart_visual_pages(plan.visual_pages) if plan.visual_pages else []
+    layout_chart_signals = sum(page.chart_signal_count for page in layout_pages)
+    layout_text_signals = sum(page.text_signal_count for page in layout_pages)
+    quadrants_used = sum(page.quadrants_used for page in layout_pages)
+    if len(relevant) < 2 and not layout_pages:
+        return ChartRoutingDecision(is_chart_heavy_document=False, reasons=("insufficient_signal",), signals={})
     chart_hits = sum(
         1
         for segment in relevant
         if "%" in segment.text and any(token in segment.text.lower() for token in ("gmbh", "ag", "holding", "scsp"))
     )
-    return chart_hits >= 2
+    repeated_legal_forms = sum(segment.text.lower().count("gmbh") + segment.text.lower().count(" ag") for segment in relevant)
+    is_chart_heavy = bool(
+        chart_hits >= 2
+        or (chart_hits >= 1 and repeated_legal_forms >= 2)
+        or layout_chart_signals >= 8
+        or (layout_chart_signals >= 5 and quadrants_used >= 3 and layout_chart_signals > layout_text_signals)
+    )
+    reasons: list[str] = []
+    if chart_hits >= 2:
+        reasons.append("dense_percentage_clusters")
+    if layout_chart_signals >= 8:
+        reasons.append("layout_chart_regions_detected")
+    if quadrants_used >= 3 and layout_chart_signals > layout_text_signals:
+        reasons.append("high_spatial_dispersion_of_chart_regions")
+    if repeated_legal_forms >= 6:
+        reasons.append("repeated_legal_forms")
+    if not reasons and is_chart_heavy:
+        reasons.append("fallback_chart_signal_threshold")
+    return ChartRoutingDecision(
+        is_chart_heavy_document=is_chart_heavy,
+        reasons=tuple(reasons),
+        signals={
+            "chart_hits": chart_hits,
+            "layout_chart_signals": layout_chart_signals,
+            "layout_text_signals": layout_text_signals,
+            "quadrants_used": quadrants_used,
+            "repeated_legal_forms": repeated_legal_forms,
+        },
+    )
+
+
+def should_use_local_chart_builder(plan: FileIngestionPlan) -> bool:
+    return assess_chart_routing(plan).is_chart_heavy_document
 
 
 def build_local_chart_extraction(plan: FileIngestionPlan) -> LocalChartExtractionResult | None:
     """Assemble a local deterministic chart graph from OCR/text segments."""
 
-    if not should_use_local_chart_builder(plan):
+    routing = assess_chart_routing(plan)
+    if not routing.is_chart_heavy_document:
         return None
     relevant_segments = plan.relevant_segments or plan.segments
-    if not relevant_segments:
+    if not relevant_segments and not plan.visual_pages:
         return None
 
-    page_candidates = extract_page_chart_candidates(relevant_segments)
+    layout_pages = decompose_chart_visual_pages(plan.visual_pages) if plan.visual_pages else []
+    page_candidates = extract_layout_chart_candidates(layout_pages, relevant_segments) if layout_pages else extract_page_chart_candidates(relevant_segments)
+    if (
+        relevant_segments
+        and (
+            not page_candidates
+            or not any(page.entities or page.edges or page.roles for page in page_candidates)
+        )
+    ):
+        page_candidates = extract_page_chart_candidates(relevant_segments)
     if not page_candidates:
         return None
 

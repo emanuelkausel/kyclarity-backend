@@ -16,6 +16,9 @@ class ChartRegionRef:
     line_start: int
     line_end: int
     snippet: str
+    cluster_id: str | None = None
+    bbox: tuple[float, float, float, float] | None = None
+    region_type: str | None = None
 
 
 @dataclass(frozen=True)
@@ -26,6 +29,9 @@ class ChartEntityCandidate:
     confidence: str
     provenance_type: str
     region: ChartRegionRef
+    registration_number: str | None = None
+    jurisdiction: str | None = None
+    aliases: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -40,6 +46,8 @@ class ChartEdgeCandidate:
     provenance_type: str
     direction_resolved: bool
     region: ChartRegionRef
+    source_cluster_id: str | None = None
+    target_cluster_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -51,6 +59,7 @@ class ChartRoleCandidate:
     confidence: str
     provenance_type: str
     region: ChartRegionRef
+    role_label: str | None = None
 
 
 @dataclass(frozen=True)
@@ -60,6 +69,7 @@ class ChartPercentageCandidate:
     confidence: str
     provenance_type: str
     region: ChartRegionRef
+    label: str | None = None
 
 
 @dataclass
@@ -76,3 +86,4 @@ class ChartPageCandidates:
     unsupported_regions: list[str] = field(default_factory=list)
     weak_evidence_flags: list[str] = field(default_factory=list)
     microcase_regions: list[ChartRegionRef] = field(default_factory=list)
+    local_subgraph_count: int = 0
