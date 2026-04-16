@@ -974,6 +974,54 @@ class UncertaintyContractTests(unittest.TestCase):
         self.assertEqual(relationship_payload["provenance"], "partial_noisy_chart_survivor")
         self.assertIn("chart:noisy_partial_survivor", relationship_payload["ambiguity_flags"])
 
+    def test_fast_chart_partial_keeps_only_connected_survivor_component_for_noisy_partial(self):
+        result = FinalUBOResult(
+            entities=[
+                sample_entity(entity_id="company-1", name="IMFARR Beteiligungs GmbH"),
+                sample_entity(entity_id="company-2", name="MONTIBUS Projektentwicklungs GmbH"),
+                sample_entity(entity_id="company-3", name="ACF Privatstiftung"),
+                sample_entity(entity_id="company-4", name="RF & IR Immo Invest GmbH"),
+            ],
+            relationships=[
+                sample_relationship(
+                    relationship_id="rel-1",
+                    from_name="IMFARR Beteiligungs GmbH",
+                    to_name="MONTIBUS Projektentwicklungs GmbH",
+                    relationship_type="owns",
+                    ownership_percent=74.5,
+                    confidence="medium",
+                )
+            ],
+            ubo_analysis=UBOAnalysis(
+                target_entity=None,
+                ubo_list=[],
+                ownership_ubos=[],
+                foundation_ubos=[],
+                control_ubos=[],
+                fallback_ubos=[],
+                chains=[],
+                notes=[],
+                unresolved_ambiguities=[],
+            ),
+        )
+
+        filtered = build_fast_chart_partial_output(
+            result,
+            [
+                "chart_builder:local_partial_timeout_avoidance",
+                "chart:weak_evidence",
+                "chart:unresolved_direction",
+                "chart:unresolved_percentage",
+            ],
+        )
+
+        self.assertEqual(
+            sorted(entity.name for entity in filtered.entities),
+            ["IMFARR Beteiligungs GmbH", "MONTIBUS Projektentwicklungs GmbH"],
+        )
+        self.assertEqual(len(filtered.relationships), 1)
+        self.assertIn("graph:partial_survivor_only", filtered.ubo_analysis.unresolved_ambiguities)
+
     def test_build_response_payload_preserves_clean_single_edge_target_resolution(self):
         result = FinalUBOResult(
             entities=[

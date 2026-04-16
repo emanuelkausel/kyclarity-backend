@@ -740,6 +740,43 @@ def build_fast_chart_partial_output(
             or unresolved_direction_count >= 2
         )
 
+    def _limit_to_surviving_structural_component(
+        entities: list[Entity],
+        relationships: list[Relationship],
+    ) -> tuple[list[Entity], list[Relationship]]:
+        """Expose only the connected survivor component in noisy partial charts.
+
+        When a dense chart collapses to one surviving ownership edge, returning
+        every disconnected leftover entity from other pages makes the public
+        graph look broader and more trustworthy than the evidence supports. In
+        that situation we keep only the entities directly connected to the
+        surviving structural component and drop unrelated residual branches.
+        """
+
+        structural_relationships = [
+            relationship
+            for relationship in relationships
+            if _is_structural_relationship(relationship.relationship_type)
+        ]
+        if not structural_relationships:
+            return entities, relationships
+
+        connected_keys: set[str] = set()
+        for relationship in structural_relationships:
+            connected_keys.add(canonicalize_name(relationship.from_entity_name))
+            connected_keys.add(canonicalize_name(relationship.to_entity_name))
+
+        filtered_entities = [
+            entity for entity in entities if canonicalize_name(entity.name) in connected_keys
+        ]
+        filtered_relationships = [
+            relationship
+            for relationship in relationships
+            if canonicalize_name(relationship.from_entity_name) in connected_keys
+            and canonicalize_name(relationship.to_entity_name) in connected_keys
+        ]
+        return filtered_entities, filtered_relationships
+
     normalized_entities = [
         _coerce_obvious_chart_entity_type(normalize_person_entity(normalize_entity(entity)))
         for entity in result.entities
@@ -793,6 +830,13 @@ def build_fast_chart_partial_output(
         merged_entities,
         merged_relationships,
     )
+    if materially_noisy_partial:
+        merged_entities, merged_relationships = _limit_to_surviving_structural_component(
+            merged_entities,
+            merged_relationships,
+        )
+        if merged_relationships and "graph:partial_survivor_only" not in unresolved_ambiguities:
+            unresolved_ambiguities.append("graph:partial_survivor_only")
     unique_structural_targets = {target for target in structural_targets if target}
     if len(unique_structural_targets) == 1 and not materially_noisy_partial and len(merged_relationships) > 1:
         target_resolution = next(
