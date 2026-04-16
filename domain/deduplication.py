@@ -18,6 +18,7 @@ from domain.entity_utils import entity_merge_priority, is_likely_ocr_person_name
 from domain.logging_utils import log_event
 from domain.normalization import (
     canonicalize_name,
+    company_matching_aliases,
     company_core_name,
     confidence_rank,
     normalize_company_display_name,
@@ -213,6 +214,8 @@ def should_deduplicate_entity_pair(a: Entity, b: Entity) -> bool:
         )
     if company_names_conflict(a, b):
         return False
+    if company_matching_aliases(a.name) & company_matching_aliases(b.name):
+        return True
     return (
         company_core_name(a.name) == company_core_name(b.name)
         or entity_similarity(a, b) >= 0.97

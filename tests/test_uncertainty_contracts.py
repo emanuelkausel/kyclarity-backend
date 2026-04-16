@@ -87,6 +87,26 @@ class UncertaintyContractTests(unittest.TestCase):
         self.assertEqual(result.entity.name, "IMFARR Beteiligungs GmbH")
         self.assertEqual(result.status, "resolved")
 
+    def test_reference_resolution_expands_company_abbreviation_tokens(self):
+        entities = [
+            sample_entity(entity_id="a", name="SN Beteiligungen Holding AG"),
+            sample_entity(entity_id="b", name="Virtus Siebenundzwanzig Beteiligungs GmbH"),
+        ]
+
+        short_result = resolve_entity_reference_detailed(
+            "SN Bet. Holding AG",
+            alias_index=build_entity_alias_index(entities),
+            preferred_types=("company",),
+        )
+        numeric_result = resolve_entity_reference_detailed(
+            "Virtus 27 Bet. GmbH",
+            alias_index=build_entity_alias_index(entities),
+            preferred_types=("company",),
+        )
+
+        self.assertEqual(short_result.entity.name, "SN Beteiligungen Holding AG")
+        self.assertEqual(numeric_result.entity.name, "Virtus Siebenundzwanzig Beteiligungs GmbH")
+
     def test_target_resolution_returns_ambiguous_when_fallback_candidates_are_tied(self):
         entities = [
             sample_entity(entity_id="a", name="Acme Holding GmbH", confidence="medium"),

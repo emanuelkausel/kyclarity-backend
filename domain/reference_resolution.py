@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from config.jurisdictions import strip_person_titles
 from domain.normalization import (
     canonicalize_name,
+    company_matching_aliases,
     confidence_rank,
     normalize_company_display_name,
     normalize_company_suffixes,
@@ -84,6 +85,8 @@ def entity_resolution_aliases(entity: Entity) -> set[str]:
         if entity.registration_number:
             aliases.add(canonicalize_name(entity.registration_number))
         aliases.update(_company_short_form_aliases(entity))
+        aliases.update(company_matching_aliases(entity.name))
+        aliases.update(company_matching_aliases(entity.canonical_name))
     if entity.address:
         aliases.add(canonicalize_name(entity.address))
     return {alias for alias in aliases if alias}
@@ -118,6 +121,7 @@ def resolve_entity_reference_detailed(
         normalized_company_name,
         canonicalize_name(reference_registration or ""),
     ]
+    lookup_keys.extend(company_matching_aliases(name))
     matched_by = "exact"
     for key in lookup_keys:
         if not key:

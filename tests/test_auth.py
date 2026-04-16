@@ -4437,6 +4437,39 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertIn(("IMFARR Beteiligungs GmbH", "NFL Capital Partners S.à r.l.", 75.0), ownership_pairs)
         self.assertIn(("SN Beteiligungen Holding AG", "NFL Capital Partners S.à r.l.", 25.0), ownership_pairs)
 
+    def test_deduplicate_entities_merges_company_abbreviation_and_number_variants(self):
+        entities = [
+            sample_entity(
+                entity_id="company-a",
+                name="SN Bet. Holding AG",
+                canonical_name="sn bet holding ag",
+            ),
+            sample_entity(
+                entity_id="company-b",
+                name="SN Beteiligungen Holding AG",
+                canonical_name="sn beteiligungen holding ag",
+                registration_number="FN 100001x",
+            ),
+            sample_entity(
+                entity_id="company-c",
+                name="Virtus 27 Bet. GmbH",
+                canonical_name="virtus 27 bet gmbh",
+            ),
+            sample_entity(
+                entity_id="company-d",
+                name="Virtus Siebenundzwanzig Beteiligungs GmbH",
+                canonical_name="virtus siebenundzwanzig beteiligungs gmbh",
+                registration_number="FN 100002x",
+            ),
+        ]
+
+        deduped = main.deduplicate_entities(entities)
+        names = {entity.name for entity in deduped}
+
+        self.assertIn("SN Beteiligungen Holding AG", names)
+        self.assertIn("Virtus Siebenundzwanzig Beteiligungs GmbH", names)
+        self.assertEqual(len(deduped), 2)
+
     def test_build_ownership_consistency_notes_flags_implausible_total(self):
         entities = [
             sample_entity(
