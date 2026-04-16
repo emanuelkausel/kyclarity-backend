@@ -58,7 +58,8 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
     """Attach request metadata once so logs and error payloads stay correlated."""
 
     async def dispatch(self, request, call_next):
-        purge_expired_jobs()
+        if request.url.path not in {"/health", "/"}:
+            purge_expired_jobs()
         request_id = request.headers.get(REQUEST_ID_HEADER) or str(uuid.uuid4())
         request.state.request_id = request_id
 

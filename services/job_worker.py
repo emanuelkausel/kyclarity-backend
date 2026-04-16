@@ -87,7 +87,7 @@ async def _process_claimed_job(job_id: str, worker_id: str) -> None:
         if job.status != JOB_STATUS_PROCESSING:
             update_job(job, status=JOB_STATUS_PROCESSING)
         payload = await asyncio.wait_for(
-            extraction_service.extract_payload_from_uploads(file_payloads),
+            job_handlers.execute_job_extraction(file_payloads),
             timeout=JOB_PROCESSING_TIMEOUT_SECONDS,
         )
         update_job(job, status=JOB_STATUS_COMPLETED, result=payload)

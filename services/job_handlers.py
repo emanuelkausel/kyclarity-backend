@@ -40,6 +40,24 @@ from services.runtime_state_store import RuntimeStateUnavailableError
 from services.upload_service import read_upload_bytes, validate_upload
 
 
+def _run_extraction_job_sync(file_payloads: list[UploadedFilePayload]) -> dict[str, Any]:
+    """Run async extraction in a dedicated worker thread event loop.
+
+    Embedded job workers share a process with the HTTP app. Running the full
+    extraction coroutine on the main loop lets OCR/PDF work starve cheap
+    health-check requests. Spinning up a separate loop inside a worker thread
+    keeps the web loop responsive while preserving the async extraction stack.
+    """
+
+    return asyncio.run(extract_payload_from_uploads(file_payloads))
+
+
+async def execute_job_extraction(file_payloads: list[UploadedFilePayload]) -> dict[str, Any]:
+    """Offload heavy queued extraction away from the web event loop."""
+
+    return await asyncio.to_thread(_run_extraction_job_sync, file_payloads)
+
+
 def build_job_error_payload(exc: Exception) -> dict[str, Any]:
     """Normalize terminal background-job failures into the public job shape."""
 
@@ -98,7 +116,7 @@ async def process_extraction_job(job_id: str, file_payloads: list[UploadedFilePa
         if job.status == JOB_STATUS_QUEUED:
             update_job(job, status=JOB_STATUS_PROCESSING)
         payload = await asyncio.wait_for(
-            extract_payload_from_uploads(file_payloads),
+            execute_job_extraction(file_payloads),
             timeout=JOB_PROCESSING_TIMEOUT_SECONDS,
         )
         update_job(job, status="completed", result=payload)
