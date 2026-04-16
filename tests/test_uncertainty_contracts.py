@@ -602,3 +602,138 @@ class UncertaintyContractTests(unittest.TestCase):
 
         self.assertEqual(len(filtered.entities), 1)
         self.assertFalse(filtered.relationships)
+
+    def test_fast_chart_partial_keeps_target_ambiguous_for_noisy_single_edge_graph(self):
+        result = FinalUBOResult(
+            entities=[
+                sample_entity(entity_id="company-1", name="IMFARR Beteiligungs GmbH"),
+                sample_entity(entity_id="company-2", name="MONTIBUS Projektentwicklungs GmbH"),
+            ],
+            relationships=[
+                sample_relationship(
+                    relationship_id="rel-1",
+                    from_name="IMFARR Beteiligungs GmbH",
+                    to_name="MONTIBUS Projektentwicklungs GmbH",
+                    relationship_type="owns",
+                    ownership_percent=74.5,
+                )
+            ],
+            ubo_analysis=UBOAnalysis(
+                target_entity=None,
+                ubo_list=[],
+                ownership_ubos=[],
+                foundation_ubos=[],
+                control_ubos=[],
+                fallback_ubos=[],
+                chains=[],
+                notes=[],
+                unresolved_ambiguities=[],
+            ),
+        )
+
+        filtered = build_fast_chart_partial_output(
+            result,
+            [
+                "chart_builder:local_partial_timeout_avoidance",
+                "chart_weak_evidence:MONTIBUS Projektentwicklungs GmbH Rathausstr. 20/1 Wien FN 450364a 74,5% IMFARR 25,5% ALARA",
+                "chart_unresolved_direction:MONTIBUS Projektentwicklungs GmbH Rathausstr. 20/1 Wien FN 450364a 74,5% IMFARR 25,5% ALARA",
+                "chart_unresolved_percentage:74,5% IMFARR / 25,5% ALARA Consulting GmbH SRB Projektentwicklung GmbH",
+            ],
+        )
+        payload = build_response_payload(filtered)
+
+        self.assertIsNone(filtered.ubo_analysis.target_entity)
+        self.assertIsNone(payload["graph"]["target_entity_id"])
+        self.assertEqual(payload["graph"]["target_resolution_status"], "ambiguous")
+
+    def test_fast_chart_partial_filters_role_prefixed_and_truncated_labels(self):
+        result = FinalUBOResult(
+            entities=[
+                sample_entity(entity_id="company-1", name="MONTIBUS Projektentwicklungs GmbH"),
+                sample_entity(entity_id="company-2", name="Komplementär: RSTR Immobilien GmbH (selbst)"),
+                sample_entity(entity_id="company-3", name="TRAIRESIDENZ Projektentwicklung GmbH Komple"),
+                sample_entity(entity_id="company-4", name="Zweitstifterin & Vermögensverwaltung KG"),
+            ],
+            relationships=[],
+            ubo_analysis=UBOAnalysis(
+                target_entity=None,
+                ubo_list=[],
+                ownership_ubos=[],
+                foundation_ubos=[],
+                control_ubos=[],
+                fallback_ubos=[],
+                chains=[],
+                notes=[],
+                unresolved_ambiguities=[],
+            ),
+        )
+
+        filtered = build_fast_chart_partial_output(result, [])
+
+        self.assertEqual([entity.name for entity in filtered.entities], ["MONTIBUS Projektentwicklungs GmbH"])
+
+    def test_build_response_payload_caps_oversized_ambiguity_payloads(self):
+        long_snippets = [
+            f"chart_weak_evidence:Corrupted OCR strip {index} " + ("A" * 400)
+            for index in range(14)
+        ]
+        result = FinalUBOResult(
+            entities=[sample_entity(entity_id="company-1", name="Acme GmbH")],
+            relationships=[],
+            ubo_analysis=UBOAnalysis(
+                target_entity=None,
+                ubo_list=[],
+                ownership_ubos=[],
+                foundation_ubos=[],
+                control_ubos=[],
+                fallback_ubos=[],
+                chains=[],
+                notes=[],
+                unresolved_ambiguities=long_snippets,
+                weak_evidence_flags=[snippet.split(":", 1)[1] for snippet in long_snippets],
+            ),
+        )
+
+        payload = build_response_payload(result)
+        weak_evidence = payload["ubo_analysis"]["weak_evidence_flags"]
+        ambiguity_details = payload["ubo_analysis"]["ambiguity_details"]
+
+        self.assertLessEqual(len(weak_evidence), 13)
+        self.assertTrue(weak_evidence[-1].endswith("omitted from public output."))
+        self.assertTrue(all(len(item) <= 241 for item in weak_evidence[:-1]))
+        self.assertLessEqual(len(ambiguity_details), 13)
+        self.assertEqual(ambiguity_details[-1]["code"], "summary:omitted")
+        self.assertTrue(all(len(item["message"]) <= 241 for item in ambiguity_details[:-1]))
+
+    def test_build_response_payload_preserves_clean_single_edge_target_resolution(self):
+        result = FinalUBOResult(
+            entities=[
+                sample_entity(entity_id="company-1", name="IMFARR Beteiligungs GmbH"),
+                sample_entity(entity_id="company-2", name="MONTIBUS Projektentwicklungs GmbH"),
+            ],
+            relationships=[
+                sample_relationship(
+                    relationship_id="rel-1",
+                    from_name="IMFARR Beteiligungs GmbH",
+                    to_name="MONTIBUS Projektentwicklungs GmbH",
+                    relationship_type="owns",
+                    ownership_percent=74.5,
+                )
+            ],
+            ubo_analysis=UBOAnalysis(
+                target_entity="MONTIBUS Projektentwicklungs GmbH",
+                ubo_list=[],
+                ownership_ubos=[],
+                foundation_ubos=[],
+                control_ubos=[],
+                fallback_ubos=[],
+                chains=[],
+                notes=["Fast chart partial finalization used to avoid worker timeout."],
+                unresolved_ambiguities=[],
+            ),
+        )
+
+        payload = build_response_payload(result)
+
+        self.assertEqual(payload["graph"]["target_resolution_status"], "resolved")
+        self.assertEqual(payload["ubo_analysis"]["target_entity_id"], "company_montibus_projektentwicklungs_gmbh")

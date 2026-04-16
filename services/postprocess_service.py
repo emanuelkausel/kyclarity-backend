@@ -39,7 +39,7 @@ from domain.normalization import (
     normalize_whitespace,
 )
 from domain.reference_resolution import build_entity_alias_index, resolve_entity_reference, resolve_entity_reference_detailed
-from domain.target_resolution import resolve_target_entity, resolve_target_entity_detailed
+from domain.target_resolution import TargetResolutionResult, resolve_target_entity, resolve_target_entity_detailed
 from parsers import share_capital as share_capital_parser
 from schemas import Entity, FinalUBOResult, Relationship, UBOAnalysis
 from services.parser_service import (
@@ -220,15 +220,27 @@ def _normalize_ambiguity_message(message: str) -> str:
 def _build_ambiguity_details(messages: list[str]) -> list[dict[str, str]]:
     """Preserve operator-facing explanations without forcing clients to parse prose."""
 
+    max_items = 12
     details: list[dict[str, str]] = []
-    seen_pairs: set[tuple[str, str]] = set()
+    seen_pairs: list[tuple[str, str]] = []
+    seen_lookup: set[tuple[str, str]] = set()
     for message in messages:
         code = _normalize_ambiguity_message(message)
-        pair = (code, normalize_whitespace(message))
-        if not pair[1] or pair in seen_pairs:
+        pair = (code, _normalize_public_ambiguity_snippet(message))
+        if not pair[1] or pair in seen_lookup:
             continue
-        seen_pairs.add(pair)
-        details.append({"code": code, "message": pair[1]})
+        seen_lookup.add(pair)
+        seen_pairs.append(pair)
+    for code, message in seen_pairs[:max_items]:
+        details.append({"code": code, "message": message})
+    omitted_count = max(0, len(seen_pairs) - len(details))
+    if omitted_count:
+        details.append(
+            {
+                "code": "summary:omitted",
+                "message": f"{omitted_count} additional ambiguity snippets omitted from public output.",
+            }
+        )
     return details
 
 
@@ -262,15 +274,48 @@ def _extract_chart_uncertainty_fields(messages: list[str]) -> dict[str, list[str
         for prefix, bucket_name in prefix_map.items():
             if not normalized.startswith(prefix):
                 continue
-            snippet = normalize_whitespace(normalized.split(":", 1)[1])
+            snippet = _normalize_public_ambiguity_snippet(normalized.split(":", 1)[1])
             if snippet:
                 buckets[bucket_name].append(snippet)
             break
     return {
-        key: sorted(set(values))
+        key: _cap_public_ambiguity_items(values)
         for key, values in buckets.items()
         if values
     }
+
+
+def _normalize_public_ambiguity_snippet(value: str, *, max_length: int = 240) -> str:
+    """Trim oversized OCR fragments so public payloads stay usable and bounded.
+
+    Chart ambiguities often contain corrupted OCR strips that are informative in
+    small doses but quickly dominate the response when kept verbatim. We keep a
+    representative prefix only and normalize whitespace so clients still see the
+    class of failure without receiving page-scale garbage.
+    """
+
+    normalized = normalize_whitespace(value)
+    if len(normalized) <= max_length:
+        return normalized
+    return f"{normalized[: max_length - 1].rstrip()}…"
+
+
+def _cap_public_ambiguity_items(values: list[str], *, max_items: int = 12) -> list[str]:
+    """Expose a bounded sample of ambiguity snippets instead of full OCR noise."""
+
+    normalized_values: list[str] = []
+    seen: set[str] = set()
+    for value in values:
+        normalized = _normalize_public_ambiguity_snippet(value)
+        if not normalized or normalized in seen:
+            continue
+        seen.add(normalized)
+        normalized_values.append(normalized)
+    capped = normalized_values[:max_items]
+    omitted_count = max(0, len(normalized_values) - len(capped))
+    if omitted_count:
+        capped.append(f"{omitted_count} additional ambiguity snippets omitted from public output.")
+    return capped
 
 
 def build_fast_chart_partial_output(
@@ -285,6 +330,23 @@ def build_fast_chart_partial_output(
     stable, and skips expensive ownership/UBO reconstruction that is unlikely
     to add trustworthy signal under timeout pressure.
     """
+
+    def _has_plausible_legal_form_tail(value: str) -> bool:
+        """Keep only chart legal-entity labels that still end like a legal entity.
+
+        OCR-merged strips often start with a plausible company name and then run
+        on into locations, legends, or a second entity. Requiring a legal-form
+        tail is a conservative way to keep clean labels while rejecting merged
+        and truncated fragments that would otherwise survive deduplication.
+        """
+
+        return bool(
+            re.search(
+                r"\b(?:gmbh(?:\s*&\s*co\s*kg)?|ag|kg|og|ohg|s\.?\s*a\.?\s*r\.?\s*l\.?|sarl|scsp|privatstiftung|stiftung)\b(?:\s*\([^)]*\))?[,.]?$",
+                normalize_whitespace(value),
+                re.I,
+            )
+        )
 
     def _is_implausible_chart_blob(value: str) -> bool:
         normalized = normalize_whitespace(value)
@@ -302,6 +364,14 @@ def build_fast_chart_partial_output(
         if re.search(r"\b\d{1,2}\.\d{1,2}\.\d{4}\b", normalized):
             return True
         if re.search(r"\b(?:ubo|projekte?\s+in|weitere\s+deu|weitere\s+lux)\b", normalized, re.I):
+            return True
+        # Role-prefixed and formatting-derived labels belong in chart context,
+        # not in the final entity set exposed to clients.
+        if re.match(r"^(?:komplement[äa]r:|kommanditist\b|zweitstifterin\b|projekt:)", normalized, re.I):
+            return True
+        if re.search(r"\bselbst\.?\b", normalized, re.I):
+            return True
+        if re.search(r"\bkomple\b$", normalized, re.I):
             return True
         # Short generic legal-form stubs are section labels or OCR damage, not
         # resolvable legal entities with ownership meaning.
@@ -333,8 +403,38 @@ def build_fast_chart_partial_output(
         if entity.entity_type == "person":
             return not _is_implausible_chart_blob(entity.name)
         if entity.entity_type in {"company", "foundation", "trust"}:
-            return not _is_implausible_chart_blob(entity.name)
+            return not _is_implausible_chart_blob(entity.name) and _has_plausible_legal_form_tail(entity.name)
         return True
+
+    def _is_materially_noisy_chart_partial(
+        unresolved_messages: list[str],
+        chart_uncertainty: dict[str, list[str]],
+        entities: list[Entity],
+        relationships: list[Relationship],
+    ) -> bool:
+        """Block false certainty when a partial chart is still visibly noisy.
+
+        A heavily pruned chart can collapse to one surviving structural edge
+        even though the original graph was unresolved. In that scenario, sparse
+        graph shape is not independent evidence and must not upgrade the target
+        to resolved.
+        """
+
+        weak_evidence_count = len(chart_uncertainty.get("weak_evidence_flags", []))
+        unresolved_percentage_count = len(chart_uncertainty.get("unresolved_percentages", []))
+        ambiguous_edge_count = len(chart_uncertainty.get("ambiguous_edges", []))
+        unresolved_direction_count = len(chart_uncertainty.get("unresolved_directions", []))
+        unresolved_code_count = len({_normalize_ambiguity_message(message) for message in unresolved_messages if message})
+        graph_sparse = len(relationships) <= 1 or len(entities) <= 2
+        timeout_avoidance = "chart_builder:local_partial_timeout_avoidance" in unresolved_messages
+        return bool(
+            (timeout_avoidance and graph_sparse and unresolved_code_count >= 2)
+            or (graph_sparse and unresolved_code_count >= 3)
+            or weak_evidence_count >= 3
+            or unresolved_percentage_count >= 3
+            or ambiguous_edge_count >= 2
+            or unresolved_direction_count >= 2
+        )
 
     normalized_entities = [
         normalize_person_entity(normalize_entity(entity))
@@ -365,16 +465,22 @@ def build_fast_chart_partial_output(
         for relationship in merged_relationships
         if relationship.relationship_type in STRUCTURAL_RELATIONSHIP_TYPES
     ]
+    unresolved_ambiguities = sorted(set(ambiguities))
+    chart_uncertainty_fields = _extract_chart_uncertainty_fields(unresolved_ambiguities)
+    materially_noisy_partial = _is_materially_noisy_chart_partial(
+        unresolved_ambiguities,
+        chart_uncertainty_fields,
+        merged_entities,
+        merged_relationships,
+    )
     unique_structural_targets = {target for target in structural_targets if target}
-    if len(unique_structural_targets) == 1:
+    if len(unique_structural_targets) == 1 and not materially_noisy_partial and len(merged_relationships) > 1:
         target_resolution = next(
             (entity for entity in merged_entities if canonicalize_name(entity.name) in unique_structural_targets),
             None,
         )
-    if target_resolution is None:
+    if target_resolution is None and not materially_noisy_partial:
         target_resolution = resolve_target_entity(merged_entities, merged_relationships)
-    unresolved_ambiguities = sorted(set(ambiguities))
-    chart_uncertainty_fields = _extract_chart_uncertainty_fields(unresolved_ambiguities)
     ubo_analysis = {
         "target_entity": target_resolution.name if target_resolution is not None else None,
         "methodology_version": "python-ubo-engine-v2",
@@ -1064,13 +1170,43 @@ def build_response_payload(result: FinalUBOResult) -> dict[str, Any]:
     alias_index = build_entity_alias_index(result.entities)
     target_resolution = resolve_target_entity_detailed(result.entities, result.relationships)
     target_entity = target_resolution.entity
+    normalized_unresolved_ambiguities = sorted(
+        set(_normalize_ambiguity_message(message) for message in result.ubo_analysis.unresolved_ambiguities if message)
+    )
+    public_chart_target_blocked = (
+        "Fast chart partial finalization used to avoid worker timeout." in result.ubo_analysis.notes
+        and (
+            (
+                "chart_builder:local_partial_timeout_avoidance" in result.ubo_analysis.unresolved_ambiguities
+                and (len(result.relationships) <= 1 or len(result.entities) <= 2)
+                and len(normalized_unresolved_ambiguities) >= 2
+            )
+            or (
+                (len(result.relationships) <= 1 or len(result.entities) <= 2)
+                and len(normalized_unresolved_ambiguities) >= 3
+            )
+            or len(result.ubo_analysis.weak_evidence_flags) >= 2
+            or len(result.ubo_analysis.unresolved_percentages) >= 2
+            or len(result.ubo_analysis.ambiguous_edges) >= 1
+            or len(result.ubo_analysis.unresolved_directions) >= 1
+        )
+    )
+    if public_chart_target_blocked:
+        target_resolution = TargetResolutionResult(
+            entity=None,
+            status="ambiguous",
+            candidates=[],
+            reason="noisy_chart_partial",
+        )
+        target_entity = None
     if result.ubo_analysis.target_entity:
         explicit_target = resolve_entity_reference_detailed(
             result.ubo_analysis.target_entity,
             alias_index=alias_index,
             preferred_types=("company", "foundation", "trust"),
         )
-        target_entity = explicit_target.entity or target_entity
+        if not public_chart_target_blocked:
+            target_entity = explicit_target.entity or target_entity
     ambiguity_flags: list[str] = []
     if target_resolution.status != "resolved":
         ambiguity_flags.append(f"target_entity:{target_resolution.status}")
@@ -1165,6 +1301,15 @@ def build_response_payload(result: FinalUBOResult) -> dict[str, Any]:
         )
 
     ubo_analysis_payload = result.ubo_analysis.model_dump(mode="json")
+    for list_key in (
+        "ambiguous_entities",
+        "ambiguous_edges",
+        "unresolved_percentages",
+        "unresolved_directions",
+        "unsupported_regions",
+        "weak_evidence_flags",
+    ):
+        ubo_analysis_payload[list_key] = _cap_public_ambiguity_items(ubo_analysis_payload.get(list_key, []))
     resolved_target_entity_id = stable_entity_ids.get(id(target_entity)) if target_entity is not None else None
     ubo_analysis_payload["target_entity_id"] = resolved_target_entity_id
 
@@ -1217,9 +1362,6 @@ def build_response_payload(result: FinalUBOResult) -> dict[str, Any]:
         confidence = "medium"
         evidence_strength = "moderate"
 
-    normalized_unresolved_ambiguities = sorted(
-        set(_normalize_ambiguity_message(message) for message in result.ubo_analysis.unresolved_ambiguities if message)
-    )
     ambiguity_details = _build_ambiguity_details(result.ubo_analysis.unresolved_ambiguities)
     quality_payload = {
         "confidence": confidence,
