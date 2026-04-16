@@ -3675,6 +3675,33 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertTrue(all(page.page == 1 for page in selected))
         self.assertTrue(all(page.data_url.startswith("data:image/") for page in selected))
 
+    def test_prepare_visual_pages_for_llm_limits_multi_page_organigram_to_best_source_page(self):
+        original_value = main.PRIVACY_STRICT_MINIMIZATION
+        main.PRIVACY_STRICT_MINIMIZATION = True
+        try:
+            segments = [
+                main.DocumentSegment(source_file="chart.pdf", page=1, text="Overview"),
+                main.DocumentSegment(source_file="chart.pdf", page=2, text="IMFARR 75% NFL Capital Partners S.à r.l.\nSN 25%"),
+                main.DocumentSegment(source_file="chart.pdf", page=3, text="Legend"),
+            ]
+            visual_pages = [
+                sample_visual_page(source_file="chart.pdf", page=1),
+                sample_visual_page(source_file="chart.pdf", page=2),
+                sample_visual_page(source_file="chart.pdf", page=3),
+            ]
+            selected = main.prepare_visual_pages_for_llm(
+                visual_pages=visual_pages,
+                segments=segments,
+                llm_segments=segments,
+                document_class="organigram_or_structure_chart",
+            )
+        finally:
+            main.PRIVACY_STRICT_MINIMIZATION = original_value
+
+        self.assertGreaterEqual(len(selected), 1)
+        self.assertLessEqual(len(selected), 6)
+        self.assertTrue(all(page.page == 2 for page in selected))
+
     def test_build_upstream_task_profile_uses_chart_specific_timeout_profile(self):
         profile = extraction_service_module._build_upstream_task_profile(
             pipeline="vision",

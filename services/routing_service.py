@@ -646,19 +646,41 @@ def prepare_visual_pages_for_llm(
         for segment in segments
     )
     if chart_like:
+        page_scores: dict[int | None, tuple[int, int, int]] = {}
+        for visual_page in selected_pages:
+            matching_segment = next((segment for segment in segments if segment.page == visual_page.page), None)
+            segment_text = matching_segment.text if matching_segment is not None else ""
+            ownership_hint_count = len(extract_ownership_row_hints(segment_text))
+            percent_count = len(re.findall(r"\d{1,3}(?:[.,]\d+)?\s*%", segment_text))
+            signals = classify_line_signals(segment_text)
+            page_scores[visual_page.page] = (
+                ownership_hint_count * 4 + percent_count * 2 + int("ownership" in signals) * 3,
+                percent_count,
+                0 if visual_page.page is None else -visual_page.page,
+            )
+        ranked_source_pages = sorted(
+            selected_pages,
+            key=lambda visual_page: page_scores.get(visual_page.page, (0, 0, 0)),
+            reverse=True,
+        )
+        # For dense multi-page charts we keep all pages in OCR/text aggregation,
+        # but only forward the strongest visual page upstream. This preserves
+        # coverage while preventing the async worker from solving the whole
+        # organigram multimodally page by page.
+        source_pages_for_tiling = ranked_source_pages[:1] if len(ranked_source_pages) > 1 else ranked_source_pages
         tiled_pages: list = []
-        for visual_page in selected_pages[:2]:
+        for visual_page in source_pages_for_tiling:
             # Dense charts time out most often when each tile still contains too
             # much of the original page. A 3x2 split keeps labels legible while
             # reducing the amount of structure each multimodal call must solve.
             tiled_pages.extend(build_visual_page_tiles(visual_page, rows=3, cols=2, overlap_ratio=0.06))
         if tiled_pages:
-            selected_pages = tiled_pages[:max(len(selected_pages) * 6, 6)]
+            selected_pages = tiled_pages[:max(len(source_pages_for_tiling) * 6, 6)]
             log_event(
                 logging.INFO,
                 (
                     f"Tiled organigram visual payload into narrower regions "
-                    f"(pages_in={len(allowed or visual_pages[:1])}, tiles_out={len(selected_pages)})"
+                    f"(pages_in={len(allowed or visual_pages[:1])}, source_pages_used={len(source_pages_for_tiling)}, tiles_out={len(selected_pages)})"
                 ),
                 step="privacy_minimization_visual",
                 status="fallback",
