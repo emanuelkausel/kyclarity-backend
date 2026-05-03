@@ -10,6 +10,8 @@ from services.registry.schemas import RegistryCompanyData
 class MockAustrianRegistryProvider(RegistryProvider):
     """In-memory provider that mimics the real provider contract."""
 
+    provider_name = "mock"
+
     def __init__(self, companies: list[RegistryCompanyData] | None = None):
         self._companies = companies or []
 
@@ -29,4 +31,3 @@ class MockAustrianRegistryProvider(RegistryProvider):
             if normalize_registration_number(company.registration_number) == normalized_reg_no:
                 return company
         return None
-

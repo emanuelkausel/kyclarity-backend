@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import logging
+import time
 from typing import Any, Callable
 
 from config.jurisdictions import detect_legal_form
-from config.runtime import ENABLE_AT_REGISTRY_CHECK
+from config.runtime import AT_REGISTRY_PROVIDER, ENABLE_AT_REGISTRY_CHECK
 from domain.logging_utils import log_event
 from services.registry.austrian_provider import build_austrian_registry_provider
 from services.registry.matching import (
@@ -23,6 +24,25 @@ from services.registry.provider_interface import (
     RegistryProviderError,
 )
 from services.registry.schemas import ExtractedCompanyData, FieldComparison, RegistryCheckResult, RegistryCompanyData
+
+
+def _registry_result(note: str, *, registry_check_available: bool) -> RegistryCheckResult:
+    return RegistryCheckResult(
+        overall_status="insufficient_data",
+        confidence_score=0.0,
+        registry_check_available=registry_check_available,
+        notes=[note],
+    )
+
+
+def _build_search_query(extracted: ExtractedCompanyData) -> str:
+    """Send only the minimum company-identifying search data to the provider."""
+
+    parts = [extracted.company_name or ""]
+    location = extracted.seat or extracted.address or ""
+    if location:
+        parts.append(location)
+    return " | ".join(part.strip() for part in parts if part and part.strip())
 
 
 def _string_status(
@@ -123,6 +143,7 @@ def reconcile_company_data(
     return RegistryCheckResult(
         overall_status=overall_status,
         confidence_score=confidence_score,
+        registry_check_available=True,
         matched_record=registry_company,
         field_comparisons=comparisons,
         suggested_enrichments=suggested_enrichments,
@@ -136,53 +157,107 @@ async def run_austrian_registry_check(
 ) -> RegistryCheckResult:
     """Resolve the best registry record and reconcile field-by-field."""
 
+    started = time.perf_counter()
     try:
         provider = provider or build_austrian_registry_provider()
+        provider_details = provider.telemetry_details()
         if extracted.registration_number:
             by_reg_no = await provider.get_company_by_registration_number(extracted.registration_number)
             if by_reg_no is not None:
-                return reconcile_company_data(extracted, by_reg_no, confidence_score=1.0)
+                result = reconcile_company_data(extracted, by_reg_no, confidence_score=1.0)
+                log_event(
+                    logging.INFO,
+                    "Austrian registry check completed.",
+                    step="registry_check",
+                    status="ok",
+                    upstream_service="austrian_registry",
+                    duration_ms=(time.perf_counter() - started) * 1000,
+                    details={
+                        **provider_details,
+                        "request_success": True,
+                        "registry_check_available": result.registry_check_available,
+                        "match_confidence": result.confidence_score,
+                    },
+                )
+                return result
 
         if not extracted.company_name:
-            return RegistryCheckResult(
-                overall_status="insufficient_data",
-                confidence_score=0.0,
-                notes=["No company name or registration number available for registry lookup."],
-            )
+            return _registry_result("No company name or registration number available for registry lookup.", registry_check_available=False)
 
-        candidates = await provider.search_company(extracted.company_name)
+        candidates = await provider.search_company(_build_search_query(extracted))
         best_match = choose_best_match(extracted, candidates)
         if best_match is None:
-            return RegistryCheckResult(
-                overall_status="insufficient_data",
-                confidence_score=0.0,
-                notes=["No sufficiently confident registry match was found."],
+            result = _registry_result("No sufficiently confident registry match was found.", registry_check_available=True)
+            log_event(
+                logging.INFO,
+                "Austrian registry check completed without a confident match.",
+                step="registry_check",
+                status="ok",
+                upstream_service="austrian_registry",
+                duration_ms=(time.perf_counter() - started) * 1000,
+                details={
+                    **provider_details,
+                    "request_success": True,
+                    "registry_check_available": result.registry_check_available,
+                    "match_confidence": result.confidence_score,
+                },
             )
-        return reconcile_company_data(
+            return result
+        result = reconcile_company_data(
             extracted,
             best_match.registry_company,
             confidence_score=best_match.confidence_score,
         )
-    except RegistryProviderConfigurationError:
-        return RegistryCheckResult(
-            overall_status="insufficient_data",
-            confidence_score=0.0,
-            notes=["Austrian registry provider is not configured."],
+        log_event(
+            logging.INFO,
+            "Austrian registry check completed.",
+            step="registry_check",
+            status="ok",
+            upstream_service="austrian_registry",
+            duration_ms=(time.perf_counter() - started) * 1000,
+            details={
+                **provider_details,
+                "request_success": True,
+                "registry_check_available": result.registry_check_available,
+                "match_confidence": result.confidence_score,
+            },
         )
+        return result
+    except RegistryProviderConfigurationError:
+        log_event(
+            logging.WARNING,
+            "Austrian registry provider is not configured.",
+            step="registry_check",
+            status="degraded",
+            upstream_service="austrian_registry",
+            duration_ms=(time.perf_counter() - started) * 1000,
+            error_type="RegistryProviderConfigurationError",
+            details={
+                "provider_name": (AT_REGISTRY_PROVIDER or "unknown"),
+                "request_success": False,
+                "registry_check_available": False,
+                "match_confidence": 0.0,
+            },
+        )
+        return _registry_result("Austrian registry provider is not configured.", registry_check_available=False)
     except RegistryProviderError as exc:
+        provider_name = getattr(provider, "provider_name", "unknown")
         log_event(
             logging.WARNING,
             "Austrian registry provider failed during reconciliation.",
             step="registry_check",
             status="degraded",
             upstream_service="austrian_registry",
+            duration_ms=(time.perf_counter() - started) * 1000,
             error_type=exc.__class__.__name__,
+            details={
+                "provider_name": provider_name,
+                "request_success": False,
+                "registry_check_available": False,
+                "match_confidence": 0.0,
+            },
         )
-        return RegistryCheckResult(
-            overall_status="insufficient_data",
-            confidence_score=0.0,
-            notes=["Registry provider failed; returning insufficient_data fallback."],
-        )
+        return _registry_result("Registry provider failed; returning insufficient_data fallback.", registry_check_available=False)
 
 
 def extracted_company_from_corporate_payload(payload: dict[str, Any]) -> ExtractedCompanyData | None:
@@ -231,6 +306,7 @@ async def maybe_attach_registry_check(payload: dict[str, Any], provider: Registr
         payload["registry_check"] = RegistryCheckResult(
             overall_status="insufficient_data",
             confidence_score=0.0,
+            registry_check_available=False,
             notes=["No company entity available for Austrian registry verification."],
         ).model_dump(mode="json")
         return payload
@@ -244,11 +320,13 @@ async def maybe_attach_registry_check(payload: dict[str, Any], provider: Registr
             status="degraded",
             upstream_service="austrian_registry",
             error_type=exc.__class__.__name__,
+            details={
+                "provider_name": getattr(provider, "provider_name", "unknown"),
+                "request_success": False,
+                "registry_check_available": False,
+                "match_confidence": 0.0,
+            },
         )
-        result = RegistryCheckResult(
-            overall_status="insufficient_data",
-            confidence_score=0.0,
-            notes=["Unexpected registry-check failure was downgraded to insufficient_data."],
-        )
+        result = _registry_result("Unexpected registry-check failure was downgraded to insufficient_data.", registry_check_available=False)
     payload["registry_check"] = result.model_dump(mode="json")
     return payload

@@ -33,6 +33,7 @@ class RegistryCompanyData(BaseModel):
     seat: str | None = Field(default=None, max_length=120)
     status: str | None = Field(default=None, max_length=80)
     managing_directors: list[str] = Field(default_factory=list)
+    shareholders: list[dict[str, str | float | None]] = Field(default_factory=list, exclude=True)
     raw_source: dict[str, str | list[str] | None] | None = Field(default=None, exclude=True)
 
 
@@ -54,6 +55,7 @@ class RegistryCheckResult(BaseModel):
 
     overall_status: Literal["verified", "partially_verified", "mismatch_found", "insufficient_data"]
     confidence_score: float = Field(ge=0.0, le=1.0)
+    registry_check_available: bool = True
     matched_record: RegistryCompanyData | None = None
     field_comparisons: list[FieldComparison] = Field(default_factory=list)
     suggested_enrichments: dict[str, str | list[str]] = Field(default_factory=dict)
