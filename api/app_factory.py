@@ -14,6 +14,7 @@ from api.runtime import RequestContextMiddleware, startup_event
 from api.routes_extract import router as extract_router
 from api.routes_health import router as health_router
 from api.routes_jobs import router as jobs_router
+from api.routes_registry import router as registry_router
 from config.runtime import ALLOWED_CORS_ORIGINS, CORS_ALLOW_ALL, JOB_WORKER_ENABLED, JOB_WORKER_MODE
 from domain.logging_utils import log_event
 from services.job_worker import start_job_worker, stop_job_worker
@@ -61,4 +62,5 @@ def create_app() -> FastAPI:
     app.include_router(extract_router)
     app.include_router(jobs_router)
     app.include_router(health_router)
+    app.include_router(registry_router)
     return app

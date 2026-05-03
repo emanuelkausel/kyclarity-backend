@@ -1,0 +1,32 @@
+"""Provider abstraction for Austrian registry data sources."""
+
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+
+from services.registry.schemas import RegistryCompanyData
+
+
+class RegistryProviderError(Exception):
+    """Base provider failure that callers can downgrade without crashing."""
+
+
+class RegistryProviderConfigurationError(RegistryProviderError):
+    """Provider is enabled but missing required runtime configuration."""
+
+
+class RegistryProviderTransportError(RegistryProviderError):
+    """Provider request failed due to timeout, connectivity, or invalid payload."""
+
+
+class RegistryProvider(ABC):
+    """Minimal provider contract so later APIs can be swapped cleanly."""
+
+    @abstractmethod
+    async def search_company(self, query: str) -> list[RegistryCompanyData]:
+        """Return candidate companies for a minimal search query."""
+
+    @abstractmethod
+    async def get_company_by_registration_number(self, reg_no: str) -> RegistryCompanyData | None:
+        """Return one company by official registration number when available."""
+

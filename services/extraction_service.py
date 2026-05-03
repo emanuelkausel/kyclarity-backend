@@ -88,6 +88,7 @@ from services.openai_service import (
 )
 from services.postprocess_service import build_fast_chart_partial_output, build_response_payload, post_process_final_output
 from services.postprocess_service import build_identity_response_payload
+from services.registry.reconciliation import maybe_attach_registry_check
 from services.routing_service import (
     adaptive_chunk_segments,
     build_deterministic_document_facts,
@@ -1632,6 +1633,7 @@ async def extract_payload_from_uploads(file_payloads: list) -> dict[str, Any]:
     clear_document_segments(identity_segments)
 
     if corporate_payload and not identity_payload and not other_payload:
+        corporate_payload = await maybe_attach_registry_check(corporate_payload)
         payload = {
             **corporate_payload,
             "document_result_type": "corporate",
@@ -1649,6 +1651,8 @@ async def extract_payload_from_uploads(file_payloads: list) -> dict[str, Any]:
             "identity_result": identity_payload,
         }
     else:
+        if corporate_payload:
+            corporate_payload = await maybe_attach_registry_check(corporate_payload)
         payload = {
             "document_result_type": "mixed",
             "corporate_result": corporate_payload,

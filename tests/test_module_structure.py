@@ -16,7 +16,9 @@ class ModuleStructureTests(unittest.TestCase):
     def test_app_factory_registers_expected_routes(self):
         app = create_app()
         route_paths = {route.path for route in app.routes}
-        self.assertTrue({"/", "/extract", "/jobs", "/jobs/{job_id}", "/health", "/health/upstreams", "/debug/pipeline"}.issubset(route_paths))
+        self.assertTrue(
+            {"/", "/extract", "/jobs", "/jobs/{job_id}", "/health", "/health/upstreams", "/debug/pipeline", "/registry/at/check"}.issubset(route_paths)
+        )
         root_methods = next(route.methods for route in app.routes if route.path == "/")
         self.assertTrue({"GET", "HEAD"}.issubset(root_methods))
 
