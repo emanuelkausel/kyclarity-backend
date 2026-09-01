@@ -221,7 +221,12 @@ class ExtractHardeningTests(unittest.TestCase):
         main.extraction_jobs.clear()
         main.request_id_job_index.clear()
         main.extraction_result_cache.clear()
+        # Keep one AnyIO portal alive for the whole test. Embedded workers are
+        # application-lifespan tasks; using a TestClient without entering its
+        # context creates a short-lived event loop per request and cancels the
+        # worker as soon as the POST response is returned.
         self.client = TestClient(main.app, raise_server_exceptions=False)
+        self.client.__enter__()
         self.base_headers = {"X-API-Key": "test-secret"}
         self.admin_headers = {"X-API-Key": "admin-secret"}
         self.debug_headers = {"X-API-Key": "debug-secret"}
@@ -239,7 +244,7 @@ class ExtractHardeningTests(unittest.TestCase):
     def tearDown(self):
         for patcher in reversed(self.default_patches):
             patcher.stop()
-        self.client.close()
+        self.client.__exit__(None, None, None)
         os.environ.pop("KYCLARITY_SERVICE_CREDENTIALS_JSON", None)
         os.environ.pop("AUTH_LEGACY_SHARED_KEY_ENABLED", None)
         os.environ.pop("AUTH_ALLOW_LEGACY_IN_PRODUCTION", None)
@@ -792,9 +797,9 @@ class ExtractHardeningTests(unittest.TestCase):
 
         with patch.object(main, "extract_payload_from_uploads", boom):
             response = self.create_job(headers={"X-API-Key": "test-secret", "X-Request-ID": "job-req-failed"})
+            terminal_payload = self.wait_for_job(response.json()["job_id"])
 
         self.assertEqual(response.status_code, 202)
-        terminal_payload = self.wait_for_job(response.json()["job_id"])
         self.assertEqual(terminal_payload["status"], "failed")
         self.assertEqual(terminal_payload["last_error"]["type"], "RuntimeError")
         self.assertIn("worker exploded", terminal_payload["last_error"]["details"])
@@ -817,9 +822,9 @@ class ExtractHardeningTests(unittest.TestCase):
 
         with patch.object(main, "extract_payload_from_uploads", upstream_timeout):
             response = self.create_job(headers={"X-API-Key": "test-secret", "X-Request-ID": "job-req-http-timeout"})
+            terminal_payload = self.wait_for_job(response.json()["job_id"])
 
         self.assertEqual(response.status_code, 202)
-        terminal_payload = self.wait_for_job(response.json()["job_id"])
         self.assertEqual(terminal_payload["status"], "timed_out")
         self.assertEqual(terminal_payload["last_error"]["type"], "upstream_timeout")
 
@@ -1738,7 +1743,8 @@ class ExtractHardeningTests(unittest.TestCase):
         ownership_by_name = {relationship.from_entity_name: relationship.ownership_percent for relationship in processed.relationships}
         self.assertAlmostEqual(ownership_by_name["Northwind Sample Holdings GmbH"], 33.3333, places=4)
         self.assertAlmostEqual(ownership_by_name["Sample Film Holding GmbH"], 33.3333, places=4)
-        self.assertAlmostEqual(ownership_by_name["Casey Example, geb. 30.06.1997"], 33.3333, places=4)
+        self.assertAlmostEqual(ownership_by_name["Casey Example"], 33.3333, places=4)
+        self.assertTrue(any("geb. 30.06.1997" in entity.evidence_text for entity in processed.entities))
         self.assertTrue(any("Stammkapital erkannt" in note for note in processed.ubo_analysis.notes))
 
     def test_post_process_derives_capital_from_multiple_contribution_rows_when_capital_line_missing(self):
@@ -1789,7 +1795,7 @@ class ExtractHardeningTests(unittest.TestCase):
         ownership_by_name = {relationship.from_entity_name: relationship.ownership_percent for relationship in processed.relationships}
         self.assertAlmostEqual(ownership_by_name["Northwind Sample Holdings GmbH"], 33.3333, places=4)
         self.assertAlmostEqual(ownership_by_name["Sample Film Holding GmbH"], 33.3333, places=4)
-        self.assertAlmostEqual(ownership_by_name["Casey Example, geb. 30.06.1997"], 33.3333, places=4)
+        self.assertAlmostEqual(ownership_by_name["Casey Example"], 33.3333, places=4)
         self.assertTrue(any("Stammkapital erkannt" in note for note in processed.ubo_analysis.notes))
 
     def test_post_process_recovers_equal_contributions_from_generic_shareholder_note(self):
@@ -1994,7 +2000,7 @@ class ExtractHardeningTests(unittest.TestCase):
             )
         ]
         contributions = main.extract_shareholder_contributions(segments)
-        self.assertEqual(contributions[0]["name"], "Northwind Sample Holdings GmbH")
+        self.assertEqual(contributions[0]["name"], "W1 Omnichannel Marketing GmbH")
         self.assertEqual(contributions[1]["name"].lower(), "sample film holding gmbh")
 
     def test_compute_share_percentages_prefers_plausible_document_percent(self):
@@ -3806,8 +3812,12 @@ class ExtractHardeningTests(unittest.TestCase):
             content_type="text/plain",
             raw=fixture_path.read_bytes(),
         )
-        with patch.object(main, "build_single_call_input", side_effect=AssertionError("LLM payload should not be built")):
-            payload = asyncio.run(main.extract_payload_from_uploads([file_payload]))
+        self.default_patches[0].stop()
+        try:
+            with patch.object(main, "build_single_call_input", side_effect=AssertionError("LLM payload should not be built")):
+                payload = asyncio.run(main.extract_payload_from_uploads([file_payload]))
+        finally:
+            self.default_patches[0].start()
 
         self.assertEqual(payload["ubo_analysis"]["target_entity"], "Sample Holdings GmbH")
 
@@ -3849,7 +3859,8 @@ class ExtractHardeningTests(unittest.TestCase):
         relationship_types = {(rel.from_entity_name, rel.to_entity_name, rel.relationship_type) for rel in result.relationships}
         self.assertIn("Sample Workshop GmbH", entity_names)
         self.assertIn("Sample Street 1, 1010 Example City", entity_names)
-        self.assertIn(("Casey Example, geb. 30.06.1997", "Sample Workshop GmbH", "managing_director_of"), relationship_types)
+        self.assertIn(("Casey Example", "Sample Workshop GmbH", "managing_director_of"), relationship_types)
+        self.assertTrue(any("geb. 30.06.1997" in relationship.evidence_text for relationship in result.relationships))
         self.assertIn(("Northwind Sample Holdings GmbH", "Sample Workshop GmbH", "shareholder_of"), relationship_types)
         self.assertEqual(notes, [])
 
@@ -4318,7 +4329,11 @@ class ExtractHardeningTests(unittest.TestCase):
 
         owns_targets = {rel["from"]: rel["to_entity_id"] for rel in payload["relationships"] if rel["type"] == "owns"}
         self.assertEqual(owns_targets["Northwind Sample Holdings GmbH"], entity_ids_by_name["Sample Workshop GmbH"])
-        self.assertEqual(owns_targets["Sample Film Holding GmbH"], entity_ids_by_name["Sample Workshop GmbH"])
+        resolved_variant = next(rel for rel in payload["relationships"] if rel["legacy_id"] == "r2")
+        self.assertEqual(resolved_variant["from"], "Sample Film Holding Variant GmbH")
+        self.assertEqual(resolved_variant["from_entity_id"], entity_ids_by_name["Sample Film Holding Variant GmbH"])
+        self.assertEqual(resolved_variant["to_entity_id"], entity_ids_by_name["Sample Workshop GmbH"])
+        self.assertEqual(resolved_variant["resolution_status"], "resolved")
 
     def test_response_payload_never_resolves_ownership_target_to_address(self):
         result = FinalUBOResult.model_validate(

@@ -90,6 +90,21 @@ def build_ubo_analysis(
             outgoing_role_edges[normalized.from_entity_name].append(normalized)
 
     target_entity = resolve_target_entity(entities, relationships)
+    # A wholly owned corporate general partner can otherwise look like the
+    # ownership target. The partnership role destination is stronger structural
+    # evidence about the entity whose control is being analysed.
+    partnership_targets = [
+        resolve_entity_reference(
+            normalize_relationship(relationship).to_entity_name,
+            alias_index=alias_index,
+            preferred_types=("company",),
+        )
+        for relationship in relationships
+        if normalize_relationship(relationship).relationship_type == "general_partner_of"
+    ]
+    resolved_partnership_targets = [candidate for candidate in partnership_targets if candidate is not None]
+    if len({candidate.name for candidate in resolved_partnership_targets}) == 1:
+        target_entity = resolved_partnership_targets[0]
     chains: list[dict[str, Any]] = []
     ownership_totals: defaultdict[str, float] = defaultdict(float)
     ownership_chain_strings: defaultdict[str, list[str]] = defaultdict(list)

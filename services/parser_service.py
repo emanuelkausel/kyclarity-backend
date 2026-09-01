@@ -693,6 +693,26 @@ def parse_register_subject_entity(segments: list[DocumentSegment]) -> Entity | N
                         )
         compact_text = normalize_whitespace(segment.text)
         if compact_text:
+            # Flattened register tables commonly delimit the subject row with
+            # pipes. Prefer that bounded cell so the broad FIRMA fallback cannot
+            # absorb the document header into the company display name.
+            pipe_delimited_company = re.search(
+                rf"\|\s*(?P<name>[A-ZÄÖÜ][^|]{{1,100}}?{COMPANY_NAME_SUFFIX_PATTERN})\s+\d+\s*\|",
+                compact_text,
+                re.I,
+            )
+            if pipe_delimited_company:
+                company_name = strip_registry_enumerator(pipe_delimited_company.group("name"))
+                if _looks_like_company_name_candidate(company_name):
+                    return build_parser_entity(
+                        name=company_name,
+                        evidence_text=pipe_delimited_company.group(0),
+                        source_file=segment.source_file,
+                        page=segment.page,
+                        entity_type="company",
+                        registration_number=extract_registration_number(segment.text),
+                        jurisdiction=infer_jurisdiction(segment.text, company_name, pipe_delimited_company.group(0)),
+                    )
             inline_labeled_firma_match = re.search(
                 rf"\bfirma\s+\d+\s+(?P<name>(?:[A-ZÄÖÜ][\w().,&/-]*\s+){{0,6}}{COMPANY_NAME_SUFFIX_PATTERN})\b",
                 compact_text,

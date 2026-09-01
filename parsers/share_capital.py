@@ -173,6 +173,7 @@ def normalize_shareholder_name_candidate(text: str) -> str:
     cleaned = re.sub(r"\bgmb(?:it|1t|lt|rt)\b", "GmbH", cleaned, flags=re.I)
     cleaned = re.sub(r"gesmb(?:r|n|m)\b", "GesmbH", cleaned, flags=re.I)
     cleaned = re.sub(r"\bwi(?=\s+omnichannel\b)", "W1", cleaned, flags=re.I)
+    cleaned = re.sub(r"\bholdng(?=\s+gmbh\b)", "Holding", cleaned, flags=re.I)
     cleaned = strip_person_titles(cleaned)
     cleaned = strip_person_birth_details(cleaned)
     return normalize_whitespace(cleaned.strip(" .,-:;|"))

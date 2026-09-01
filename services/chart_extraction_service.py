@@ -53,11 +53,16 @@ def assess_chart_routing(plan: FileIngestionPlan) -> ChartRoutingDecision:
     if plan.document_class != "generic_unstructured_document":
         return ChartRoutingDecision(is_chart_heavy_document=False, reasons=("structured_non_chart_document",), signals={})
     relevant = plan.relevant_segments or plan.segments
+    relevant_char_count = sum(len(segment.text) for segment in relevant)
     layout_pages = decompose_chart_visual_pages(plan.visual_pages) if plan.visual_pages else []
     layout_chart_signals = sum(page.chart_signal_count for page in layout_pages)
     layout_text_signals = sum(page.text_signal_count for page in layout_pages)
     quadrants_used = sum(page.quadrants_used for page in layout_pages)
-    if len(relevant) < 2 and not layout_pages:
+    # A flattened OCR page can contain several chart nodes and percentage
+    # connectors in one segment. Evaluate its additive text signals rather than
+    # requiring multiple segments, which are a pagination artifact rather than
+    # evidence about whether the document is a chart.
+    if not relevant and not layout_pages:
         return ChartRoutingDecision(is_chart_heavy_document=False, reasons=("insufficient_signal",), signals={})
     chart_hits = sum(
         1
@@ -65,9 +70,13 @@ def assess_chart_routing(plan: FileIngestionPlan) -> ChartRoutingDecision:
         if "%" in segment.text and any(token in segment.text.lower() for token in ("gmbh", "ag", "holding", "scsp"))
     )
     repeated_legal_forms = sum(segment.text.lower().count("gmbh") + segment.text.lower().count(" ag") for segment in relevant)
+    # Text-only chart heuristics are intended for compact OCR/layout summaries.
+    # Long prose/list documents stay on the normal chunking path even when they
+    # repeat percentages and legal forms many times.
+    text_chart_signal_allowed = relevant_char_count <= 12_000
     is_chart_heavy = bool(
-        chart_hits >= 2
-        or (chart_hits >= 1 and repeated_legal_forms >= 2)
+        (text_chart_signal_allowed and chart_hits >= 2)
+        or (text_chart_signal_allowed and chart_hits >= 1 and repeated_legal_forms >= 2)
         or layout_chart_signals >= 8
         or (layout_chart_signals >= 5 and quadrants_used >= 3 and layout_chart_signals > layout_text_signals)
     )
@@ -91,6 +100,7 @@ def assess_chart_routing(plan: FileIngestionPlan) -> ChartRoutingDecision:
             "layout_text_signals": layout_text_signals,
             "quadrants_used": quadrants_used,
             "repeated_legal_forms": repeated_legal_forms,
+            "relevant_char_count": relevant_char_count,
         },
     )
 

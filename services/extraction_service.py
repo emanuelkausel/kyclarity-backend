@@ -267,10 +267,10 @@ def call_openai_structured(
     schema_model: type[BaseModel],
     schema_name: str,
     step: str,
-    timeout_seconds: float,
-    max_transport_retries: int,
-    timeout_profile: str,
-    execution_mode: str,
+    timeout_seconds: float = OPENAI_TIMEOUT_SECONDS,
+    max_transport_retries: int = OPENAI_MAX_RETRIES,
+    timeout_profile: str = "compatibility_default",
+    execution_mode: str = "direct",
 ) -> str:
     """Perform one structured Responses API call with retry/backoff and rich diagnostics."""
 
@@ -571,11 +571,11 @@ async def retry_openai_call(
     schema_name: str,
     step: str,
     cache_scope: str,
-    timeout_seconds: float,
-    max_transport_retries: int,
-    max_validation_retries: int,
-    timeout_profile: str,
-    execution_mode: str,
+    timeout_seconds: float = OPENAI_TIMEOUT_SECONDS,
+    max_transport_retries: int = OPENAI_MAX_RETRIES,
+    max_validation_retries: int = 1,
+    timeout_profile: str = "compatibility_default",
+    execution_mode: str = "direct",
 ) -> BaseModel:
     if cache_scope.startswith("identity"):
         raw = await run_in_threadpool(

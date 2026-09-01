@@ -146,6 +146,7 @@ _COMPATIBILITY_PROXY_TARGETS = {
     "OPENAI_MODEL": [_extraction_service_module],
     "OPENAI_SERVICE_TIER": [_extraction_service_module],
     "OPENAI_ENABLE_PROMPT_CACHING": [_extraction_service_module],
+    "OPENAI_MAX_BASE64_BYTES": [_ingestion_service_module],
     "MAX_UPLOAD_SIZE_BYTES": [_upload_service_module],
     "JOB_RETENTION_COMPLETED_SECONDS": [_job_service_module],
     "PUBLIC_ERROR_INCLUDE_DETAILS": [_logging_utils_module],
