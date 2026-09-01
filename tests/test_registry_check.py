@@ -318,7 +318,9 @@ class RegistryEndpointTests(unittest.TestCase):
         provider = MockAustrianRegistryProvider(
             [sample_registry_company(shareholders=[{"name": "Parent AG", "ownership_percent": 100.0, "role": None}])]
         )
-        with patch("services.registry.reconciliation.build_austrian_registry_provider", return_value=provider):
+        with patch("api.routes_registry.ENABLE_AT_REGISTRY_CHECK", True), patch(
+            "services.registry.reconciliation.build_austrian_registry_provider", return_value=provider
+        ):
             response = self.client.post(
                 "/registry/at/check",
                 headers={"X-API-Key": "test-secret"},
@@ -365,7 +367,7 @@ class RegistryExtractionIntegrationTests(unittest.TestCase):
             "relationships": [],
             "graph": {"target_entity_id": "company-1"},
         }
-        with patch("services.registry.reconciliation.ENABLE_AT_REGISTRY_CHECK", True):
+        with patch("services.registry.reconciliation.ENABLE_AT_REGISTRY_AUTO_ENRICHMENT", True):
             payload = asyncio.run(maybe_attach_registry_check(dict(corporate_payload), provider=FailingProvider()))
         self.assertEqual(payload["entities"][0]["name"], "Acme GmbH")
         self.assertEqual(payload["registry_check"]["overall_status"], "insufficient_data")

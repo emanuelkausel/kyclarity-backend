@@ -30,6 +30,16 @@ def env_flag(name: str, default: bool) -> bool:
     return raw.strip().lower() in {"1", "true", "yes", "on"}
 
 
+def env_positive_int(name: str, default: int) -> int:
+    """Read an optional positive integer without making startup fragile."""
+
+    try:
+        value = int(os.getenv(name, str(default)))
+    except (TypeError, ValueError):
+        return default
+    return value if value > 0 else default
+
+
 PARALLEL_LLM_CALLS = 6
 CHUNK_CHAR_LIMIT = 8000
 CHUNK_TARGET_CHARS = int(os.getenv("CHUNK_TARGET_CHARS", "3200"))
@@ -113,6 +123,9 @@ HEALTH_DETAILS_ENABLED = env_flag("HEALTH_DETAILS_ENABLED", False)
 DEBUG_ENDPOINTS_ENABLED = env_flag("DEBUG_ENDPOINTS_ENABLED", False)
 DEBUG_ENDPOINTS_TOKEN = os.getenv("KYCLARITY_DEBUG_TOKEN", "").strip()
 ENABLE_AT_REGISTRY_CHECK = env_flag("ENABLE_AT_REGISTRY_CHECK", False)
+ENABLE_AT_REGISTRY_AUTO_ENRICHMENT = env_flag("ENABLE_AT_REGISTRY_AUTO_ENRICHMENT", False)
+ENABLE_FIRMENAKTE_PROVIDER = env_flag("ENABLE_FIRMENAKTE_PROVIDER", False)
+AT_REGISTRY_MAX_SOURCE_AGE_SECONDS = env_positive_int("AT_REGISTRY_MAX_SOURCE_AGE_SECONDS", 2592000)
 AT_REGISTRY_PROVIDER = os.getenv("AT_REGISTRY_PROVIDER", "generic").strip().lower() or "generic"
 AT_REGISTRY_API_URL = os.getenv("AT_REGISTRY_API_URL", "").strip()
 AT_REGISTRY_API_KEY = os.getenv("AT_REGISTRY_API_KEY", "").strip()

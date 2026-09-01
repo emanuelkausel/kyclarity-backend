@@ -15,13 +15,22 @@ from api.routes_extract import router as extract_router
 from api.routes_health import router as health_router
 from api.routes_jobs import router as jobs_router
 from api.routes_registry import router as registry_router
-from config.runtime import ALLOWED_CORS_ORIGINS, CORS_ALLOW_ALL, JOB_WORKER_ENABLED, JOB_WORKER_MODE
+from config.runtime import (
+    ALLOWED_CORS_ORIGINS,
+    AT_REGISTRY_PROVIDER,
+    CORS_ALLOW_ALL,
+    ENABLE_AT_REGISTRY_CHECK,
+    ENABLE_FIRMENAKTE_PROVIDER,
+    JOB_WORKER_ENABLED,
+    JOB_WORKER_MODE,
+)
 from domain.logging_utils import log_event
 from services.job_worker import start_job_worker, stop_job_worker
+from services.registry.firmenakte_client import FirmenakteClient, FirmenakteConfigurationError
 
 
 @asynccontextmanager
-async def app_lifespan(_: FastAPI):
+async def app_lifespan(app: FastAPI):
     """Run startup hooks in a version-compatible way.
 
     Render may resolve a different FastAPI minor version than local development.
@@ -30,6 +39,14 @@ async def app_lifespan(_: FastAPI):
     """
 
     await startup_event()
+    app.state.firmenakte_client = None
+    if ENABLE_AT_REGISTRY_CHECK and ENABLE_FIRMENAKTE_PROVIDER and AT_REGISTRY_PROVIDER == "firmenakte":
+        try:
+            # Credential access happens only during lifespan startup and failure
+            # remains a controlled unavailable result when the route is invoked.
+            app.state.firmenakte_client = FirmenakteClient.from_environment()
+        except FirmenakteConfigurationError:
+            pass
     if JOB_WORKER_ENABLED and JOB_WORKER_MODE == "embedded":
         start_job_worker()
     elif JOB_WORKER_ENABLED and JOB_WORKER_MODE == "external":
@@ -41,6 +58,9 @@ async def app_lifespan(_: FastAPI):
             details={"job_worker_mode": "external"},
         )
     yield
+    firmenakte_client = getattr(app.state, "firmenakte_client", None)
+    if firmenakte_client is not None:
+        await firmenakte_client.aclose()
     if JOB_WORKER_ENABLED and JOB_WORKER_MODE == "embedded":
         await stop_job_worker()
 

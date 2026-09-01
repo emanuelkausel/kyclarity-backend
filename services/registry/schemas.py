@@ -60,6 +60,10 @@ class RegistryCheckResult(BaseModel):
     field_comparisons: list[FieldComparison] = Field(default_factory=list)
     suggested_enrichments: dict[str, str | list[str]] = Field(default_factory=dict)
     notes: list[str] = Field(default_factory=list)
+    # These additive fields expose provenance and unresolved comparisons while
+    # preserving the established registry-check response fields above.
+    source_snapshot: dict[str, object] | None = None
+    contradictions: tuple[dict[str, object], ...] = ()
 
 
 class RegistryCheckRequest(BaseModel):

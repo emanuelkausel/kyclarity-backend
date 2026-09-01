@@ -1,34 +1,51 @@
-# Austrian Registry Provider Notes
+# Austrian Registry Cross-Check
 
-Use `ENABLE_AT_REGISTRY_CHECK=true` to attach Austrian registry verification to the existing corporate extraction flow.
+`POST /registry/at/check` is an authenticated, explicit, read-only company
+cross-check. It does not modify submitted facts, extraction results, entities,
+relationships, ownership, or UBO calculations.
 
-Provider selection:
-- `AT_REGISTRY_PROVIDER=mock` uses the in-memory mock provider for tests and local wiring checks.
-- `AT_REGISTRY_PROVIDER=generic` uses the HTTP provider with configurable generic paths.
-- `AT_REGISTRY_PROVIDER=compass` also uses the HTTP provider, but is intended for the future Compass/Wirtschafts-Compass integration once real API documentation is available.
+## Firmenakte production configuration
 
-Required HTTP-provider environment variables:
-- `AT_REGISTRY_API_URL`
-- `AT_REGISTRY_API_KEY`
-- `AT_REGISTRY_SEARCH_PATH`
-- `AT_REGISTRY_COMPANY_DETAIL_PATH`
-- `AT_REGISTRY_TIMEOUT_SECONDS`
-- `AT_REGISTRY_MAX_RETRIES`
-- `AT_REGISTRY_RETRY_BACKOFF_SECONDS`
+The integration fails closed and is disabled by default. Set all of the
+following Render environment variables to enable it:
 
-Important:
-- The default path values are generic placeholders only. They are not Compass documentation and must be replaced with real routes once Compass API docs are available.
+- `ENABLE_AT_REGISTRY_CHECK=true` enables the explicit Austrian registry-check endpoint.
+- `ENABLE_FIRMENAKTE_PROVIDER=true` permits the Firmenakte provider.
+- `AT_REGISTRY_PROVIDER=firmenakte` selects the provider.
+- `FIRMENAKTE_API_KEY` contains the secret provider credential and must be set
+  through Render's secret environment-variable controls.
+- `ENABLE_AT_REGISTRY_AUTO_ENRICHMENT=false` keeps registry calls out of normal
+  document extraction. This must remain false for the controlled integration.
+- `AT_REGISTRY_MAX_SOURCE_AGE_SECONDS=2592000` marks provider crawl timestamps
+  older than 30 days for manual review; use a positive integer.
 
-Where to plug in real Compass details later:
-- Update path configuration or deployment env for the real Compass routes in `AT_REGISTRY_SEARCH_PATH` and `AT_REGISTRY_COMPANY_DETAIL_PATH`.
-- Adjust response mapping in `services/registry/austrian_provider.py`:
-  - `map_registry_company_payload()`
-  - `extract_registry_companies_from_search_payload()`
-  - `_extract_managing_directors()`
-  - `_extract_shareholders()`
+Missing or invalid configuration returns an unavailable result when the
+explicit workflow is invoked. It does not prevent application startup and does
+not fall back to mock or fabricated data.
 
-Privacy boundaries:
-- Only minimal lookup data should leave the service: registration number if available, otherwise company name plus seat/address context.
-- Do not add raw provider responses to API output.
-- Shareholder data may be mapped internally for future reconciliation, but is not serialized in normal endpoint responses.
-- Do not log provider payloads or API keys.
+The allowlisted Firmenakte fields are registration number, company name, legal
+form, active/inactive status, registered address, and source crawl timestamp.
+Assignments, directors, shareholders, ownership, UBOs, financials, employees,
+documents, GISA data, and insolvency conclusions are deliberately unsupported.
+
+The response retains source identity, commercial authority classification,
+availability, minimized evidence references, provenance, and deterministic
+contradictions. Contradictions remain unresolved; Firmenakte is never selected
+as the winning value and `suggested_enrichments` remains empty for this path.
+Provider failures return safe classifications without raw response bodies or
+authentication details.
+
+## Controlled post-deployment smoke test
+
+Use an authorized service credential with `extract:run` scope to submit one
+fictional or approved public-documentation Firmenbuchnummer to
+`POST /registry/at/check`. Confirm only the HTTP result, source availability,
+failure classification, observation field names/count, and provenance. Do not
+print request headers, provider payloads, company values, addresses, persons,
+or environment variables. Do not retry a failed smoke request automatically.
+
+## Legacy providers
+
+`AT_REGISTRY_PROVIDER=mock` remains available for tests. The legacy `generic`
+and `compass` adapters retain their existing configurable transport behavior,
+but are not used by the Firmenakte contract integration.

@@ -7,7 +7,7 @@ import time
 from typing import Any, Callable
 
 from config.jurisdictions import detect_legal_form
-from config.runtime import AT_REGISTRY_PROVIDER, ENABLE_AT_REGISTRY_CHECK
+from config.runtime import AT_REGISTRY_PROVIDER, ENABLE_AT_REGISTRY_AUTO_ENRICHMENT
 from domain.logging_utils import log_event
 from services.registry.austrian_provider import build_austrian_registry_provider
 from services.registry.matching import (
@@ -299,7 +299,7 @@ def extracted_company_from_corporate_payload(payload: dict[str, Any]) -> Extract
 async def maybe_attach_registry_check(payload: dict[str, Any], provider: RegistryProvider | None = None) -> dict[str, Any]:
     """Attach a best-effort registry check to existing corporate payloads behind a feature flag."""
 
-    if not ENABLE_AT_REGISTRY_CHECK:
+    if not ENABLE_AT_REGISTRY_AUTO_ENRICHMENT:
         return payload
     extracted_company = extracted_company_from_corporate_payload(payload)
     if extracted_company is None:
