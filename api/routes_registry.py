@@ -19,7 +19,11 @@ def get_firmenakte_client(request: Request) -> FirmenakteClient | None:
     return getattr(request.app.state, "firmenakte_client", None)
 
 
-@router.post("/registry/at/check", dependencies=[Depends(require_extract_access)])
+@router.post(
+    "/registry/at/check",
+    dependencies=[Depends(require_extract_access)],
+    response_model=RegistryCheckResult,
+)
 async def check_austrian_registry_route(
     request: RegistryCheckRequest,
     firmenakte_client: FirmenakteClient | None = Depends(get_firmenakte_client),

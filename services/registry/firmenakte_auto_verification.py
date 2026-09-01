@@ -33,6 +33,7 @@ def _facts(extracted: ExtractedCompanyData) -> dict[str, str | None]:
         "company_name": extracted.company_name,
         "registration_number": extracted.registration_number,
         "legal_form": extracted.legal_form,
+        "status": extracted.status,
         "address_or_seat": extracted.address or extracted.seat,
     }
 
@@ -93,6 +94,7 @@ def _decorate(
             "company_name": result.matched_record.company_name,
             "registration_number": result.matched_record.registration_number,
             "legal_form": result.matched_record.legal_form,
+            "status": result.matched_record.status,
             "address_or_seat": result.matched_record.address or result.matched_record.seat,
         }
     contradictions = result.contradictions
@@ -112,8 +114,9 @@ def _decorate(
     resolved_facts = dict(_facts(extracted))
     if resolved:
         resolved_facts.update({key: value for key, value in observations.items() if value is not None})
-    return result.model_copy(
-        update={
+    return RegistryCheckResult.model_validate(
+        {
+            **result.model_dump(mode="python"),
             "automatic_verification_attempted": request_count > 0,
             "unique_company_resolved": resolved,
             "extracted_facts": _facts(extracted),
