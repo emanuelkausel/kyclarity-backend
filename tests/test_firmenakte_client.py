@@ -13,6 +13,7 @@ import httpx
 from services.registry.firmenakte_client import (
     FIRMENAKTE_API_ORIGIN,
     FIRMENAKTE_MAX_RESPONSE_BYTES,
+    FIRMENAKTE_USER_AGENT,
     FirmenakteClient,
     FirmenakteConfigurationError,
     FirmenakteInputError,
@@ -111,6 +112,8 @@ class FirmenakteClientAsyncTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(request.url.query, b"")
             self.assertEqual(request.headers["x-api-key"], SYNTHETIC_KEY)
             self.assertEqual(request.headers["accept"], "application/json")
+            self.assertEqual(request.headers["user-agent"], "KYClarity/1.0")
+            self.assertEqual(request.headers["user-agent"], FIRMENAKTE_USER_AGENT)
             self.assertNotIn(SYNTHETIC_KEY, str(request.url))
             self.assertEqual(result.http_status, 200)
             self.assertEqual(result.snapshot.retrieved_at, RETRIEVED_AT)
@@ -190,6 +193,60 @@ class FirmenakteClientAsyncTests(unittest.IsolatedAsyncioTestCase):
                 finally:
                     await client.aclose()
                     await http_client.aclose()
+
+    async def test_user_agent_is_fixed_despite_injected_client_defaults(self):
+        captured: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            captured.append(request)
+            return httpx.Response(200, request=request, json=company_payload())
+
+        http_client = httpx.AsyncClient(
+            transport=httpx.MockTransport(handler),
+            headers={"User-Agent": "caller-controlled-value"},
+        )
+        client = FirmenakteClient(
+            api_key=SYNTHETIC_KEY,
+            http_client=http_client,
+            clock=lambda: RETRIEVED_AT,
+        )
+        try:
+            result = await client.lookup_company("987654z")
+            self.assertEqual(len(captured), 1)
+            self.assertEqual(captured[0].headers["user-agent"], FIRMENAKTE_USER_AGENT)
+            self.assertNotIn("caller-controlled-value", result.snapshot.model_dump_json())
+        finally:
+            await client.aclose()
+            await http_client.aclose()
+
+    async def test_cloudflare_403_is_access_denied_without_body_read_or_retry(self):
+        requests: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            return httpx.Response(
+                403,
+                request=request,
+                content=b"synthetic-cloudflare-body-that-must-not-escape",
+                headers={"content-type": "text/html", "cf-ray": "synthetic-ray"},
+            )
+
+        result, http_client, client = await self._lookup(handler)
+        try:
+            serialized = result.snapshot.model_dump_json()
+            self.assertEqual(len(requests), 1)
+            self.assertEqual(result.http_status, 403)
+            self.assertEqual(result.snapshot.failure_classification, "access_denied")
+            self.assertEqual(result.snapshot.observations, ())
+            self.assertNotIn("synthetic-cloudflare-body", serialized)
+            self.assertNotIn("synthetic-ray", serialized)
+            self.assertNotIn(SYNTHETIC_KEY, serialized)
+            self.assertNotIn(FIRMENAKTE_USER_AGENT, serialized)
+            self.assertNotIn("x-api-key", serialized.lower())
+            self.assertNotIn("user-agent", serialized.lower())
+        finally:
+            await client.aclose()
+            await http_client.aclose()
 
     async def test_timeout_and_transport_failures_map_to_unavailable(self):
         exceptions = (

@@ -250,6 +250,17 @@ class FirmenakteStrictnessAndFailureTests(unittest.TestCase):
                 self.assertEqual(snapshot.failure_classification, expected)
                 self.assertEqual(snapshot.observations, ())
 
+    def test_cloudflare_403_is_access_denied_without_body_validation(self):
+        snapshot = map_firmenakte_response(
+            {"untrusted_edge_body": "synthetic content"},
+            http_status=403,
+            retrieved_at=RETRIEVED_AT,
+            subject_entity_reference="synthetic-subject",
+        )
+        self.assertEqual(snapshot.failure_classification, "access_denied")
+        self.assertEqual(snapshot.observations, ())
+        self.assertNotIn("untrusted_edge_body", snapshot.model_dump_json())
+
     def test_wrong_error_body_and_undocumented_status_are_not_invented(self):
         malformed = map_firmenakte_response(
             {"title": "wrong body"},

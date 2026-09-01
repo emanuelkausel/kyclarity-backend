@@ -129,6 +129,7 @@ _EXPECTED_FIELDS: tuple[NormalizedField, ...] = (
 _ERROR_STATUS_CLASSIFICATIONS = {
     400: "invalid_response",
     401: "unauthorized",
+    403: "access_denied",
     404: "not_found",
     429: "rate_limited",
     500: "provider_unavailable",
@@ -344,7 +345,9 @@ def map_firmenakte_response(
         failure = _ERROR_STATUS_CLASSIFICATIONS.get(http_status)
         if failure is None:
             failure = "unexpected_provider_response"
-        elif not _validate_error_body(payload, http_status):
+        # HTTP 403 is produced by the provider's Cloudflare edge rather than
+        # the documented API DTOs, so its body is deliberately ignored.
+        elif http_status != 403 and not _validate_error_body(payload, http_status):
             failure = "invalid_response"
         return _failure_snapshot(
             retrieved_at=retrieved_at,

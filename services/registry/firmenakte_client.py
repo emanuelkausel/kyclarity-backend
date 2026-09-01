@@ -18,6 +18,7 @@ from services.registry.firmenakte_mapper import map_firmenakte_response, normali
 
 FIRMENAKTE_API_ORIGIN = "https://api.firmenakte.at"
 FIRMENAKTE_API_KEY_ENV = "FIRMENAKTE_API_KEY"
+FIRMENAKTE_USER_AGENT = "KYClarity/1.0"
 FIRMENAKTE_MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 FIRMENAKTE_TIMEOUT = httpx.Timeout(connect=5.0, read=10.0, write=10.0, pool=5.0)
 
@@ -141,7 +142,11 @@ class FirmenakteClient:
         request = httpx.Request(
             "GET",
             url,
-            headers={"x-api-key": self._api_key, "Accept": "application/json"},
+            headers={
+                "x-api-key": self._api_key,
+                "Accept": "application/json",
+                "User-Agent": FIRMENAKTE_USER_AGENT,
+            },
         )
 
         try:
@@ -164,9 +169,19 @@ class FirmenakteClient:
                     subject_entity_reference=subject_reference,
                 )
                 return FirmenakteLookupResult(snapshot=snapshot, http_status=response.status_code)
-            if response.status_code not in {200, 400, 401, 404, 429, 500}:
+            if response.status_code not in {200, 400, 401, 403, 404, 429, 500}:
                 snapshot = _safe_failure_snapshot(
                     response.status_code,
+                    retrieved_at=retrieved_at,
+                    subject_entity_reference=subject_reference,
+                )
+                return FirmenakteLookupResult(snapshot=snapshot, http_status=response.status_code)
+            if response.status_code == 403:
+                # Cloudflare can reject non-browser service signatures with an
+                # HTML body. Classify the status without reading or retaining
+                # that body, and never retry this owner-action condition.
+                snapshot = _safe_failure_snapshot(
+                    403,
                     retrieved_at=retrieved_at,
                     subject_entity_reference=subject_reference,
                 )
