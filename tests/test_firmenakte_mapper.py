@@ -264,7 +264,7 @@ class FirmenakteStrictnessAndFailureTests(unittest.TestCase):
             subject_entity_reference="synthetic-subject",
         )
         self.assertEqual(malformed.failure_classification, "invalid_response")
-        self.assertEqual(undocumented.failure_classification, "unsupported_schema")
+        self.assertEqual(undocumented.failure_classification, "unexpected_provider_response")
 
 
 if __name__ == "__main__":

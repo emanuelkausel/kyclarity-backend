@@ -246,6 +246,7 @@ class SourceSnapshot(BaseModel):
         "provider_unavailable",
         "provider_error",
         "invalid_response",
+        "unexpected_provider_response",
         "unsupported_schema",
         "incomplete_identity",
         "unknown",

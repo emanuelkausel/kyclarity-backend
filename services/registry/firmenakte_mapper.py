@@ -343,7 +343,7 @@ def map_firmenakte_response(
     if http_status != 200:
         failure = _ERROR_STATUS_CLASSIFICATIONS.get(http_status)
         if failure is None:
-            failure = "unsupported_schema"
+            failure = "unexpected_provider_response"
         elif not _validate_error_body(payload, http_status):
             failure = "invalid_response"
         return _failure_snapshot(
