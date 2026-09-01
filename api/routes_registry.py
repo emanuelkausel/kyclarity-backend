@@ -39,7 +39,11 @@ async def check_austrian_registry_route(
                 registry_check_available=False,
                 notes=["The configured Austrian registry provider is disabled."],
             ).model_dump(mode="json")
-        result = await run_firmenakte_registry_check(request.company, firmenakte_client)
+        result = await run_firmenakte_registry_check(
+            request.company,
+            firmenakte_client,
+            lookup_registration_number=request.lookup_registration_number,
+        )
     else:
         result = await run_austrian_registry_check(request.company)
     return result.model_dump(mode="json")

@@ -34,6 +34,7 @@ from services.registry.matching import (
     normalize_company_name,
     normalize_legal_form,
     normalize_location,
+    normalize_registration_number,
 )
 from services.registry.schemas import ExtractedCompanyData, FieldComparison, RegistryCheckResult, RegistryCompanyData
 
@@ -50,6 +51,18 @@ _FIELD_TO_ATTRIBUTE = {
 def _stable_id(*parts: str) -> str:
     digest = hashlib.sha256("\x1f".join(parts).encode("utf-8")).hexdigest()[:20]
     return f"registry-check:{digest}"
+
+
+def _normalize_submitted_registration_number(value: str) -> str:
+    """Canonicalize valid evidence while retaining comparable malformed OCR text."""
+
+    try:
+        return normalize_firmenakte_lookup_fnr(value)
+    except FirmenakteInputError:
+        # A non-empty malformed display value must remain an observation. The
+        # sentinel is impossible for a canonical provider FNR and therefore
+        # yields a deterministic mismatch without treating OCR noise as truth.
+        return normalize_registration_number(value) or "invalid_registration_number"
 
 
 def unavailable_firmenakte_snapshot(
@@ -82,7 +95,10 @@ def _submitted_snapshot(extracted: ExtractedCompanyData, *, retrieved_at: dateti
         environment=SourceEnvironment.PRODUCTION,
     )
     candidates = (
-        ("company.registration_number", extracted.registration_number, normalize_firmenakte_lookup_fnr),
+        # Document evidence can be OCR-malformed. Preserve its display value;
+        # the evidence normalizer falls back safely without weakening strict
+        # provider-path validation of the separate lookup input.
+        ("company.registration_number", extracted.registration_number, _normalize_submitted_registration_number),
         ("company.name", extracted.company_name, normalize_company_name),
         ("company.legal_form", extracted.legal_form, normalize_legal_form),
         ("company.status", extracted.status, lambda value: " ".join(value.lower().split())),
@@ -239,13 +255,20 @@ def reconcile_firmenakte_snapshot(
 async def run_firmenakte_registry_check(
     extracted: ExtractedCompanyData,
     client: FirmenakteClient | None,
+    *,
+    lookup_registration_number: str | None = None,
 ) -> RegistryCheckResult:
     """Run one exact-FNR lookup with controlled configuration and input failures."""
 
     if client is None:
         return reconcile_firmenakte_snapshot(extracted, unavailable_firmenakte_snapshot("not_configured"))
+    lookup_value = (
+        lookup_registration_number
+        if lookup_registration_number is not None
+        else extracted.registration_number
+    )
     try:
-        registration_number = normalize_firmenakte_lookup_fnr(extracted.registration_number or "")
+        registration_number = normalize_firmenakte_lookup_fnr(lookup_value or "")
     except FirmenakteInputError:
         return reconcile_firmenakte_snapshot(extracted, unavailable_firmenakte_snapshot("invalid_response"))
     try:

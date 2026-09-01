@@ -72,3 +72,4 @@ class RegistryCheckRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     company: ExtractedCompanyData
+    lookup_registration_number: str | None = Field(default=None, max_length=64)
