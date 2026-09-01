@@ -1,19 +1,30 @@
-"""Strict offline mapping from a sanitized Firmenakte contract to provenance.
+"""Offline Firmenakte contract validation and provenance mapping.
 
-There is intentionally no HTTP client or production integration here.  The
-outer envelope ignores unknown fields for provider-version forward compatibility;
-all mapped nested fields are strict and never retained after validation.
+Contract trace (accessed 2026-09-01):
+- https://docs.firmenakte.at/openapi.json — ``UnternehmensScreener API``,
+  OpenAPI 3.0.1, version ``v1``.
+- ``GET /api/v1/businesses/{fnr}`` with ``BusinessDetailResponse``.
+- Components used here: ``LegalForm``, ``Address``,
+  ``BusinessAssignmentDetailResponse``, ``PersonResponse``, ``ApiError`` and
+  ``ProblemDetails``.
+
+Mapped fields are fnr, name, legalForm, isActive, the first address, and
+lastCrawledAt. Assignments are validated but deliberately not mapped: the
+documented detail array contains current and historic functions and supplies no
+safe current-role discriminator. Financial, ownership, document, GISA, Edikt
+and other response fields are ignored and never retained.
+
+This module performs no HTTP requests and has no production integration.
 """
 
 from __future__ import annotations
 
 from datetime import datetime
-from enum import Enum
 import hashlib
 import re
-from typing import Any, Literal, Mapping
+from typing import Any, Mapping
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from domain.source_provenance import (
     AvailabilityStatus,
@@ -26,102 +37,106 @@ from domain.source_provenance import (
     SourceObservation,
     SourceSnapshot,
 )
-from services.registry.matching import normalize_company_name, normalize_location, normalize_person_name
+from services.registry.matching import normalize_company_name, normalize_legal_form, normalize_location
 
 
 FIRMENAKTE_SOURCE_ID = "firmenakte_at"
-FIRMENAKTE_SCHEMA_VERSION = "1"
+FIRMENAKTE_OPENAPI_VERSION = "v1"
 
 
-class FirmenakteOutcome(str, Enum):
-    SUCCESS = "success"
-    NOT_FOUND = "not_found"
-    UNAVAILABLE = "unavailable"
-    RATE_LIMITED = "rate_limited"
-    UNAUTHORIZED = "unauthorized"
+class _FirmenakteDTO(BaseModel):
+    # BusinessDetailResponse contains many documented fields outside this
+    # mapper's scope. Extras are ignored so they are not retained, while every
+    # field that this mapper reads keeps a strict type.
+    model_config = ConfigDict(extra="ignore", frozen=True, populate_by_name=True)
 
 
-class FirmenakteManagingDirectorDTO(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
+class FirmenakteLegalFormDTO(_FirmenakteDTO):
+    code: str | None = Field(default=None, min_length=1, max_length=40)
+    text: str = Field(min_length=1, max_length=200)
 
+
+class FirmenakteAddressDTO(_FirmenakteDTO):
+    street: str | None = Field(default=None, min_length=1, max_length=200)
+    house_number: str | None = Field(default=None, alias="houseNumber", min_length=1, max_length=80)
+    zip_code: str | None = Field(default=None, alias="zipCode", min_length=1, max_length=32)
+    city: str | None = Field(default=None, min_length=1, max_length=160)
+    country: str | None = Field(default=None, min_length=1, max_length=120)
+
+
+class FirmenaktePersonDTO(_FirmenakteDTO):
+    id: str | None = Field(default=None, min_length=1, max_length=300)
+    first_name: str | None = Field(default=None, alias="firstName", min_length=1, max_length=160)
+    last_name: str | None = Field(default=None, alias="lastName", min_length=1, max_length=160)
+    birth_date: str | None = Field(default=None, alias="birthDate", min_length=1, max_length=32)
+    title_prefix: str | None = Field(default=None, alias="titlePrefix", min_length=1, max_length=80)
+    title_suffix: str | None = Field(default=None, alias="titleSuffix", min_length=1, max_length=80)
+
+
+class FirmenakteAssignmentDTO(_FirmenakteDTO):
+    fnr: str | None = Field(default=None, min_length=1, max_length=32)
+    vnr: str | None = Field(default=None, min_length=1, max_length=32)
+    pnr: str | None = Field(default=None, min_length=1, max_length=32)
+    person_id: str | None = Field(default=None, alias="personId", min_length=1, max_length=300)
+    function_code: str | None = Field(default=None, alias="functionCode", min_length=1, max_length=40)
+    person: FirmenaktePersonDTO | None = None
+
+
+class FirmenakteBusinessDetailDTO(_FirmenakteDTO):
+    """Allowlisted projection of the official ``BusinessDetailResponse``."""
+
+    fnr: str = Field(min_length=1, max_length=32)
     name: str = Field(min_length=1, max_length=300)
-    role: Literal["managing_director"]
+    legal_form: FirmenakteLegalFormDTO | None = Field(default=None, alias="legalForm")
+    last_crawled_at: datetime | None = Field(default=None, alias="lastCrawledAt")
+    is_active: bool | None = Field(default=None, alias="isActive", strict=True)
+    addresses: tuple[FirmenakteAddressDTO, ...] = ()
+    assignments: tuple[FirmenakteAssignmentDTO, ...] = ()
 
-    @field_validator("name")
+    @field_validator("last_crawled_at")
     @classmethod
-    def reject_blank_name(cls, value: str) -> str:
-        if not value.strip():
-            raise ValueError("director name cannot be blank")
-        return value
-
-
-class FirmenakteCompanyDTO(BaseModel):
-    """Allowlisted subset of a future Firmenakte company response."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    record_id: str | None = Field(default=None, min_length=1, max_length=120)
-    registration_number: str = Field(min_length=1, max_length=32)
-    company_name: str = Field(min_length=1, max_length=300)
-    legal_form: Literal["GMBH", "AG", "OG", "KG"] | None = None
-    status: Literal["ACTIVE", "INACTIVE"] | None = None
-    registered_address: str | None = Field(default=None, min_length=1, max_length=400)
-    managing_directors: tuple[FirmenakteManagingDirectorDTO, ...] | None = None
-    updated_at: datetime | None = None
-
-    @field_validator("record_id", "company_name", "registered_address")
-    @classmethod
-    def reject_blank_text(cls, value: str | None) -> str | None:
-        if value is not None and not value.strip():
-            raise ValueError("missing text must be null, not blank")
-        return value
-
-    @field_validator("updated_at")
-    @classmethod
-    def require_aware_update_time(cls, value: datetime | None) -> datetime | None:
+    def require_aware_crawl_time(cls, value: datetime | None) -> datetime | None:
         if value is not None and (value.tzinfo is None or value.utcoffset() is None):
-            raise ValueError("updated_at must be timezone-aware")
+            raise ValueError("lastCrawledAt must be timezone-aware")
         return value
 
 
-class FirmenakteEnvelopeDTO(BaseModel):
-    """Provider boundary; unknown envelope fields are ignored and never copied."""
+class FirmenakteApiErrorDTO(_FirmenakteDTO):
+    """Official JSON body for HTTP 401 and 429."""
 
-    model_config = ConfigDict(extra="ignore", frozen=True)
-
-    schema_version: str
-    outcome: FirmenakteOutcome
-    company: FirmenakteCompanyDTO | None = None
-
-    @model_validator(mode="after")
-    def validate_outcome_payload(self) -> "FirmenakteEnvelopeDTO":
-        if self.outcome == FirmenakteOutcome.SUCCESS and self.company is None:
-            raise ValueError("successful response requires company data")
-        if self.outcome != FirmenakteOutcome.SUCCESS and self.company is not None:
-            raise ValueError("failure response cannot contain company data")
-        return self
+    error: str = Field(min_length=1, max_length=500)
 
 
-_LEGAL_FORMS = {"GMBH": "GmbH", "AG": "AG", "OG": "OG", "KG": "KG"}
-_STATUSES = {"ACTIVE": "active", "INACTIVE": "inactive"}
+class FirmenakteProblemDetailsDTO(_FirmenakteDTO):
+    """Official RFC 7807 body for HTTP 400, 404 and 500."""
+
+    title: str | None = Field(default=None, max_length=300)
+    status: int | None = None
+    detail: str | None = Field(default=None, max_length=1000)
+    instance: str | None = Field(default=None, max_length=500)
+    trace_id: str | None = Field(default=None, alias="traceId", max_length=200)
+    correlation_id: str | None = Field(default=None, alias="correlationId", max_length=200)
+    errors: dict[str, list[str]] | None = Field(default=None, exclude=True)
+
+
 _EXPECTED_FIELDS: tuple[NormalizedField, ...] = (
     "company.registration_number",
     "company.name",
     "company.legal_form",
     "company.status",
     "company.registered_address",
-    "company.managing_director",
 )
-_OUTCOME_FAILURES = {
-    FirmenakteOutcome.NOT_FOUND: "not_found",
-    FirmenakteOutcome.UNAVAILABLE: "provider_unavailable",
-    FirmenakteOutcome.RATE_LIMITED: "rate_limited",
-    FirmenakteOutcome.UNAUTHORIZED: "unauthorized",
+_ERROR_STATUS_CLASSIFICATIONS = {
+    400: "invalid_response",
+    401: "unauthorized",
+    404: "not_found",
+    429: "rate_limited",
+    500: "provider_unavailable",
 }
 
 
 def firmenakte_source_identity(*, record_reference: str | None = None) -> SourceIdentity:
-    """Return the fixed non-official Firmenakte source classification."""
+    """Return the fixed commercial, non-official Firmenakte classification."""
 
     return SourceIdentity(
         source_id=FIRMENAKTE_SOURCE_ID,
@@ -135,12 +150,11 @@ def firmenakte_source_identity(*, record_reference: str | None = None) -> Source
 
 
 def normalize_austrian_registration_number(value: str) -> str:
-    """Normalize only the explicit Austrian FN syntax accepted at this boundary."""
+    """Validate the canonical FNR format documented for detail responses."""
 
-    match = re.fullmatch(r"(?i)\s*FN\s*([1-9]\d{0,8})\s*([a-z])\s*", value)
-    if match is None:
-        raise ValueError("registration_number must use Austrian FN number and check-letter syntax")
-    return f"FN {match.group(1)}{match.group(2).lower()}"
+    if re.fullmatch(r"[1-9]\d{0,8}[a-z]", value) is None:
+        raise ValueError("fnr must be lower-case with no FN prefix, spaces or leading zeros")
+    return value
 
 
 def _stable_id(*parts: str) -> str:
@@ -161,11 +175,6 @@ def _failure_snapshot(
     )
 
 
-def _record_reference(company: FirmenakteCompanyDTO, registration_number: str) -> str:
-    # The reference contains only safe record identifiers, never URLs or request data.
-    return f"record:{company.record_id}" if company.record_id else f"registration:{registration_number}"
-
-
 def _observation(
     *,
     field: NormalizedField,
@@ -174,33 +183,43 @@ def _observation(
     source: SourceIdentity,
     record_reference: str,
     retrieved_at: datetime,
-    effective_at: datetime | None,
-    discriminator: str = "",
+    as_of: datetime | None,
 ) -> SourceObservation:
     return SourceObservation(
-        observation_id=_stable_id(record_reference, field, normalized_value, discriminator),
+        observation_id=_stable_id(record_reference, field, normalized_value),
         normalized_field=field,
         normalized_value=normalized_value,
         display_value=display_value,
         value_type="string",
         source=source,
         retrieved_at=retrieved_at,
-        effective_at=effective_at,
+        # lastCrawledAt is a provider fetch/as-of timestamp, not a legal
+        # effective date. This limitation is explicitly retained here.
+        effective_at=as_of,
         extraction_method="deterministic_api_mapping",
         evidence_locator=EvidenceLocator(record_identifier=record_reference),
     )
 
 
-def _map_company(company: FirmenakteCompanyDTO, *, retrieved_at: datetime, subject_entity_reference: str) -> SourceSnapshot:
+def _format_address(address: FirmenakteAddressDTO) -> str | None:
+    street_line = " ".join(part for part in (address.street, address.house_number) if part)
+    locality = " ".join(part for part in (address.zip_code, address.city) if part)
+    parts = [part for part in (street_line, locality, address.country) if part]
+    return ", ".join(parts) or None
+
+
+def _map_company(
+    company: FirmenakteBusinessDetailDTO, *, retrieved_at: datetime, subject_entity_reference: str
+) -> SourceSnapshot:
     try:
-        registration_number = normalize_austrian_registration_number(company.registration_number)
+        registration_number = normalize_austrian_registration_number(company.fnr)
     except ValueError:
         return _failure_snapshot(
             retrieved_at=retrieved_at,
             subject_entity_reference=subject_entity_reference,
             failure_classification="invalid_response",
         )
-    company_name = company.company_name.strip()
+    company_name = company.name.strip()
     if not normalize_company_name(company_name):
         return _failure_snapshot(
             retrieved_at=retrieved_at,
@@ -208,9 +227,9 @@ def _map_company(company: FirmenakteCompanyDTO, *, retrieved_at: datetime, subje
             failure_classification="incomplete_identity",
         )
 
-    record_reference = _record_reference(company, registration_number)
+    record_reference = f"business:{registration_number}"
     source = firmenakte_source_identity(record_reference=record_reference)
-    effective_at = company.updated_at
+    as_of = company.last_crawled_at
     observations = [
         _observation(
             field="company.registration_number",
@@ -219,7 +238,7 @@ def _map_company(company: FirmenakteCompanyDTO, *, retrieved_at: datetime, subje
             source=source,
             record_reference=record_reference,
             retrieved_at=retrieved_at,
-            effective_at=effective_at,
+            as_of=as_of,
         ),
         _observation(
             field="company.name",
@@ -228,73 +247,92 @@ def _map_company(company: FirmenakteCompanyDTO, *, retrieved_at: datetime, subje
             source=source,
             record_reference=record_reference,
             retrieved_at=retrieved_at,
-            effective_at=effective_at,
+            as_of=as_of,
         ),
     ]
     present_fields: set[NormalizedField] = {"company.registration_number", "company.name"}
 
-    optional_values = (
-        ("company.legal_form", _LEGAL_FORMS.get(company.legal_form), _LEGAL_FORMS.get(company.legal_form)),
-        ("company.status", _STATUSES.get(company.status), _STATUSES.get(company.status)),
-        (
-            "company.registered_address",
-            normalize_location(company.registered_address) if company.registered_address else None,
-            company.registered_address,
-        ),
-    )
-    for field, normalized_value, display_value in optional_values:
-        if normalized_value is None or display_value is None:
-            continue
-        present_fields.add(field)
+    if company.legal_form is not None and company.legal_form.code is not None:
         observations.append(
             _observation(
-                field=field,
-                normalized_value=normalized_value,
-                display_value=display_value,
+                field="company.legal_form",
+                normalized_value=normalize_legal_form(company.legal_form.code),
+                display_value=company.legal_form.text,
                 source=source,
                 record_reference=record_reference,
                 retrieved_at=retrieved_at,
-                effective_at=effective_at,
+                as_of=as_of,
             )
         )
+        present_fields.add("company.legal_form")
 
-    directors = sorted(company.managing_directors or (), key=lambda item: normalize_person_name(item.name))
-    for director in directors:
-        normalized_name = normalize_person_name(director.name)
+    if company.is_active is not None:
+        status = "active" if company.is_active else "inactive"
         observations.append(
             _observation(
-                field="company.managing_director",
-                normalized_value=normalized_name,
-                display_value=director.name.strip(),
+                field="company.status",
+                normalized_value=status,
+                display_value=status,
                 source=source,
                 record_reference=record_reference,
                 retrieved_at=retrieved_at,
-                effective_at=effective_at,
-                discriminator=normalized_name,
+                as_of=as_of,
             )
         )
-    if directors:
-        present_fields.add("company.managing_director")
+        present_fields.add("company.status")
+
+    if company.addresses:
+        address = _format_address(company.addresses[0])
+        if address:
+            observations.append(
+                _observation(
+                    field="company.registered_address",
+                    normalized_value=normalize_location(address),
+                    display_value=address,
+                    source=source,
+                    record_reference=record_reference,
+                    retrieved_at=retrieved_at,
+                    as_of=as_of,
+                )
+            )
+            present_fields.add("company.registered_address")
 
     missing_fields = tuple(field for field in _EXPECTED_FIELDS if field not in present_fields)
     availability = AvailabilityStatus.PARTIAL if missing_fields else AvailabilityStatus.AVAILABLE
-    snapshot_id = _stable_id(record_reference, registration_number, retrieved_at.isoformat(), effective_at.isoformat() if effective_at else "")
+    snapshot_id = _stable_id(
+        record_reference,
+        retrieved_at.isoformat(),
+        as_of.isoformat() if as_of else "",
+    )
     return SourceSnapshot(
         snapshot_id=snapshot_id,
         source=source,
         subject_entity_reference=subject_entity_reference,
         retrieved_at=retrieved_at,
-        effective_at=effective_at,
+        effective_at=as_of,
         observations=tuple(observations),
         availability=availability,
         missing_fields=missing_fields,
     )
 
 
+def _validate_error_body(payload: Mapping[str, Any], http_status: int) -> bool:
+    model = FirmenakteApiErrorDTO if http_status in {401, 429} else FirmenakteProblemDetailsDTO
+    try:
+        model.model_validate(payload)
+    except ValidationError:
+        return False
+    return True
+
+
 def map_firmenakte_response(
-    payload: Mapping[str, Any], *, retrieved_at: datetime, subject_entity_reference: str
+    payload: Mapping[str, Any],
+    *,
+    http_status: int = 200,
+    retrieved_at: datetime,
+    subject_entity_reference: str,
 ) -> SourceSnapshot:
-    """Validate and map one in-memory response without retaining or mutating it."""
+    """Validate one documented HTTP body and map it without retaining input."""
 
     if not isinstance(payload, Mapping):
         return _failure_snapshot(
@@ -302,37 +340,30 @@ def map_firmenakte_response(
             subject_entity_reference=subject_entity_reference,
             failure_classification="invalid_response",
         )
-    if payload.get("schema_version") != FIRMENAKTE_SCHEMA_VERSION:
+    if http_status != 200:
+        failure = _ERROR_STATUS_CLASSIFICATIONS.get(http_status)
+        if failure is None:
+            failure = "unsupported_schema"
+        elif not _validate_error_body(payload, http_status):
+            failure = "invalid_response"
         return _failure_snapshot(
             retrieved_at=retrieved_at,
             subject_entity_reference=subject_entity_reference,
-            failure_classification="unsupported_schema",
+            failure_classification=failure,
         )
-    # Missing essential identity is a distinct provider result; malformed types
-    # still flow through strict DTO validation as invalid responses.
-    if payload.get("outcome") == FirmenakteOutcome.SUCCESS.value:
-        company_payload = payload.get("company")
-        if isinstance(company_payload, Mapping) and any(
-            company_payload.get(field) is None or company_payload.get(field) == ""
-            for field in ("registration_number", "company_name")
-        ):
-            return _failure_snapshot(
-                retrieved_at=retrieved_at,
-                subject_entity_reference=subject_entity_reference,
-                failure_classification="incomplete_identity",
-            )
+
+    if any(payload.get(field) is None or payload.get(field) == "" for field in ("fnr", "name")):
+        return _failure_snapshot(
+            retrieved_at=retrieved_at,
+            subject_entity_reference=subject_entity_reference,
+            failure_classification="incomplete_identity",
+        )
     try:
-        envelope = FirmenakteEnvelopeDTO.model_validate(payload)
+        company = FirmenakteBusinessDetailDTO.model_validate(payload)
     except ValidationError:
         return _failure_snapshot(
             retrieved_at=retrieved_at,
             subject_entity_reference=subject_entity_reference,
             failure_classification="invalid_response",
         )
-    if envelope.outcome != FirmenakteOutcome.SUCCESS:
-        return _failure_snapshot(
-            retrieved_at=retrieved_at,
-            subject_entity_reference=subject_entity_reference,
-            failure_classification=_OUTCOME_FAILURES[envelope.outcome],
-        )
-    return _map_company(envelope.company, retrieved_at=retrieved_at, subject_entity_reference=subject_entity_reference)
+    return _map_company(company, retrieved_at=retrieved_at, subject_entity_reference=subject_entity_reference)

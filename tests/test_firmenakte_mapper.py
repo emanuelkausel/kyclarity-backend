@@ -5,29 +5,32 @@ import unittest
 from datetime import datetime, timezone
 
 from domain.source_provenance import AvailabilityStatus, SourceAuthority, SourceCategory, SourceEnvironment
-from services.registry.firmenakte_mapper import map_firmenakte_response
+from services.registry.firmenakte_mapper import FirmenakteBusinessDetailDTO, map_firmenakte_response
 
 
-RETRIEVED_AT = datetime(2026, 2, 10, 9, 30, tzinfo=timezone.utc)
-UPDATED_AT = "2026-02-09T18:00:00+01:00"
+RETRIEVED_AT = datetime(2026, 8, 20, 9, 30, tzinfo=timezone.utc)
+CRAWLED_AT = "2026-08-19T18:00:00Z"
 
 
-def complete_payload(*, status: str = "ACTIVE", directors: list[dict[str, str]] | None = None) -> dict[str, object]:
+def complete_payload(*, is_active: bool = True, assignments: list[dict[str, object]] | None = None) -> dict[str, object]:
+    """Minimal fictional payload shaped like official BusinessDetailResponse."""
+
     return {
-        "schema_version": "1",
-        "outcome": "success",
-        "company": {
-            "record_id": "synthetic-record-100",
-            "registration_number": " fn 123456 A ",
-            "company_name": "Synthetic Mapping GmbH",
-            "legal_form": "GMBH",
-            "status": status,
-            "registered_address": "Teststraße 10, 1010 Wien",
-            "managing_directors": directors
-            if directors is not None
-            else [{"name": "Erika Beispiel", "role": "managing_director"}],
-            "updated_at": UPDATED_AT,
-        },
+        "fnr": "987654z",
+        "name": "Fiktivtal Technik GmbH",
+        "legalForm": {"code": "GMBH", "text": "Gesellschaft mit beschränkter Haftung"},
+        "lastCrawledAt": CRAWLED_AT,
+        "isActive": is_active,
+        "addresses": [
+            {
+                "street": "Musterweg",
+                "houseNumber": "7",
+                "zipCode": "9999",
+                "city": "Fiktivtal",
+                "country": "Österreich",
+            }
+        ],
+        "assignments": assignments or [],
     }
 
 
@@ -38,25 +41,34 @@ def observations_by_field(snapshot: object) -> dict[str, list[object]]:
     return result
 
 
-class FirmenakteValidMappingTests(unittest.TestCase):
-    def test_complete_company_maps_explicit_fields_and_fixed_source(self):
+class FirmenakteOfficialContractTests(unittest.TestCase):
+    def test_direct_business_detail_response_maps_verified_fields(self):
         snapshot = map_firmenakte_response(
-            complete_payload(), retrieved_at=RETRIEVED_AT, subject_entity_reference="subject-100"
+            complete_payload(), retrieved_at=RETRIEVED_AT, subject_entity_reference="synthetic-subject"
         )
         fields = observations_by_field(snapshot)
 
         self.assertEqual(snapshot.availability, AvailabilityStatus.AVAILABLE)
-        self.assertEqual(snapshot.missing_fields, ())
-        self.assertEqual(fields["company.registration_number"][0].normalized_value, "FN 123456a")
-        self.assertEqual(fields["company.name"][0].display_value, "Synthetic Mapping GmbH")
-        self.assertEqual(fields["company.name"][0].normalized_value, "synthetic mapping gmbh")
-        self.assertEqual(fields["company.legal_form"][0].normalized_value, "GmbH")
+        self.assertEqual(fields["company.registration_number"][0].normalized_value, "987654z")
+        self.assertEqual(fields["company.name"][0].display_value, "Fiktivtal Technik GmbH")
+        self.assertEqual(fields["company.legal_form"][0].normalized_value, "gmbh")
+        self.assertEqual(
+            fields["company.legal_form"][0].display_value,
+            "Gesellschaft mit beschränkter Haftung",
+        )
         self.assertEqual(fields["company.status"][0].normalized_value, "active")
-        self.assertEqual(fields["company.registered_address"][0].display_value, "Teststraße 10, 1010 Wien")
-        self.assertEqual(len(fields["company.managing_director"]), 1)
+        self.assertEqual(
+            fields["company.registered_address"][0].display_value,
+            "Musterweg 7, 9999 Fiktivtal, Österreich",
+        )
         self.assertEqual(snapshot.retrieved_at, RETRIEVED_AT)
-        self.assertEqual(snapshot.effective_at.isoformat(), "2026-02-09T18:00:00+01:00")
+        self.assertEqual(snapshot.effective_at.isoformat(), "2026-08-19T18:00:00+00:00")
+        self.assertEqual(snapshot.source.source_record_reference, "business:987654z")
 
+    def test_source_classification_remains_commercial_and_non_official(self):
+        snapshot = map_firmenakte_response(
+            complete_payload(), retrieved_at=RETRIEVED_AT, subject_entity_reference="synthetic-subject"
+        )
         source = snapshot.source
         self.assertEqual(source.source_id, "firmenakte_at")
         self.assertEqual(source.provider_name, "Firmenakte")
@@ -65,171 +77,194 @@ class FirmenakteValidMappingTests(unittest.TestCase):
         self.assertNotEqual(source.authority, SourceAuthority.OFFICIAL)
         self.assertEqual(source.environment, SourceEnvironment.PRODUCTION)
         self.assertEqual(source.retrieval_method, "api")
-        self.assertTrue(all(item.source == source for item in snapshot.observations))
 
-    def test_inactive_status_is_mapped_explicitly(self):
+    def test_inactive_boolean_maps_without_inference(self):
         snapshot = map_firmenakte_response(
-            complete_payload(status="INACTIVE"), retrieved_at=RETRIEVED_AT, subject_entity_reference="subject-100"
+            complete_payload(is_active=False),
+            retrieved_at=RETRIEVED_AT,
+            subject_entity_reference="synthetic-subject",
         )
         self.assertEqual(observations_by_field(snapshot)["company.status"][0].normalized_value, "inactive")
 
-    def test_multiple_directors_are_separate_stably_ordered_observations(self):
+    def test_first_documented_address_is_used_as_geschaeftsanschrift(self):
+        payload = complete_payload()
+        payload["addresses"].append(
+            {"street": "Nebenweg", "houseNumber": "2", "zipCode": "9998", "city": "Nebenort"}
+        )
+        snapshot = map_firmenakte_response(
+            payload, retrieved_at=RETRIEVED_AT, subject_entity_reference="synthetic-subject"
+        )
+        address = observations_by_field(snapshot)["company.registered_address"][0]
+        self.assertIn("Musterweg", address.display_value)
+        self.assertNotIn("Nebenweg", address.display_value)
+
+    def test_assignments_are_validated_but_not_mapped_without_current_role_semantics(self):
         payload = complete_payload(
-            directors=[
-                {"name": "Zora Beispiel", "role": "managing_director"},
-                {"name": "Anna Beispiel", "role": "managing_director"},
+            assignments=[
+                {
+                    "fnr": "987654z",
+                    "vnr": "4",
+                    "pnr": "1",
+                    "personId": "alex-fiktiv-x",
+                    "functionCode": "GF",
+                    "person": {"id": "alex-fiktiv-x", "firstName": "Alex", "lastName": "Fiktiv"},
+                },
+                {
+                    "fnr": "987654z",
+                    "vnr": "2",
+                    "pnr": "2",
+                    "personId": "bea-muster-x",
+                    "functionCode": "GF",
+                    "person": {"id": "bea-muster-x", "firstName": "Bea", "lastName": "Muster"},
+                },
             ]
         )
-        snapshot = map_firmenakte_response(payload, retrieved_at=RETRIEVED_AT, subject_entity_reference="subject-100")
-        directors = observations_by_field(snapshot)["company.managing_director"]
-        self.assertEqual([item.display_value for item in directors], ["Anna Beispiel", "Zora Beispiel"])
-        self.assertEqual(len({item.observation_id for item in directors}), 2)
-
-    def test_serialization_and_ids_are_deterministic(self):
-        first = map_firmenakte_response(
-            complete_payload(), retrieved_at=RETRIEVED_AT, subject_entity_reference="subject-100"
-        )
-        second = map_firmenakte_response(
-            complete_payload(), retrieved_at=RETRIEVED_AT, subject_entity_reference="subject-100"
-        )
-        self.assertEqual(first.snapshot_id, second.snapshot_id)
-        self.assertEqual(first.model_dump_json(), second.model_dump_json())
-        self.assertEqual(
-            [item.observation_id for item in first.observations],
-            [item.observation_id for item in second.observations],
-        )
-
-    def test_no_artificial_confidence_is_assigned(self):
         snapshot = map_firmenakte_response(
-            complete_payload(), retrieved_at=RETRIEVED_AT, subject_entity_reference="subject-100"
+            payload, retrieved_at=RETRIEVED_AT, subject_entity_reference="synthetic-subject"
         )
-        self.assertTrue(all(item.extraction_confidence is None for item in snapshot.observations))
-        self.assertTrue(all(item.entity_match_confidence is None for item in snapshot.observations))
+        self.assertNotIn("company.managing_director", observations_by_field(snapshot))
+        self.assertNotIn("company.managing_director", snapshot.missing_fields)
 
-
-class FirmenaktePartialAndStrictnessTests(unittest.TestCase):
-    def test_optional_fields_can_be_absent_without_empty_observations(self):
-        payload = complete_payload(directors=[])
-        company = payload["company"]
-        company.pop("registered_address")
-        company.pop("updated_at")
-        snapshot = map_firmenakte_response(payload, retrieved_at=RETRIEVED_AT, subject_entity_reference="subject-100")
-
+    def test_nullable_documented_fields_produce_partial_snapshot(self):
+        payload = complete_payload()
+        payload["legalForm"] = None
+        payload["lastCrawledAt"] = None
+        payload["addresses"] = []
+        snapshot = map_firmenakte_response(
+            payload, retrieved_at=RETRIEVED_AT, subject_entity_reference="synthetic-subject"
+        )
         self.assertEqual(snapshot.availability, AvailabilityStatus.PARTIAL)
+        self.assertIn("company.legal_form", snapshot.missing_fields)
         self.assertIn("company.registered_address", snapshot.missing_fields)
-        self.assertIn("company.managing_director", snapshot.missing_fields)
         self.assertIsNone(snapshot.effective_at)
         self.assertTrue(all(item.normalized_value != "" for item in snapshot.observations))
-        self.assertNotIn("company.registered_address", observations_by_field(snapshot))
-        self.assertNotIn("company.managing_director", observations_by_field(snapshot))
 
-    def test_missing_essential_identity_is_explicit_failure(self):
-        for field in ("registration_number", "company_name"):
-            with self.subTest(field=field):
-                payload = complete_payload()
-                payload["company"].pop(field)
-                snapshot = map_firmenakte_response(
-                    payload, retrieved_at=RETRIEVED_AT, subject_entity_reference="subject-100"
-                )
-                self.assertEqual(snapshot.availability, AvailabilityStatus.UNAVAILABLE)
-                self.assertEqual(snapshot.failure_classification, "incomplete_identity")
-                self.assertEqual(snapshot.observations, ())
-
-    def test_malformed_registration_number_is_not_silently_mapped(self):
+    def test_legal_form_uses_documented_code_and_text_without_closed_enum(self):
         payload = complete_payload()
-        payload["company"]["registration_number"] = "123456"
-        snapshot = map_firmenakte_response(payload, retrieved_at=RETRIEVED_AT, subject_entity_reference="subject-100")
-        self.assertEqual(snapshot.failure_classification, "invalid_response")
-        self.assertEqual(snapshot.observations, ())
-
-    def test_wrong_types_unknown_codes_and_ambiguous_roles_are_invalid(self):
-        mutations = (
-            ("wrong_type", lambda company: company.update({"company_name": ["Synthetic Mapping GmbH"]})),
-            ("legal_form", lambda company: company.update({"legal_form": "SE"})),
-            ("status", lambda company: company.update({"status": "UNKNOWN"})),
-            (
-                "person_role",
-                lambda company: company.update(
-                    {"managing_directors": [{"name": "Erika Beispiel", "role": "shareholder"}]}
-                ),
-            ),
+        payload["legalForm"] = {"code": "FIK", "text": "Fiktive Rechtsform"}
+        snapshot = map_firmenakte_response(
+            payload, retrieved_at=RETRIEVED_AT, subject_entity_reference="synthetic-subject"
         )
-        for label, mutate in mutations:
-            with self.subTest(case=label):
+        legal_form = observations_by_field(snapshot)["company.legal_form"][0]
+        self.assertEqual(legal_form.normalized_value, "fik")
+        self.assertEqual(legal_form.display_value, "Fiktive Rechtsform")
+
+    def test_deterministic_ids_serialization_and_no_confidence(self):
+        first = map_firmenakte_response(
+            complete_payload(), retrieved_at=RETRIEVED_AT, subject_entity_reference="synthetic-subject"
+        )
+        second = map_firmenakte_response(
+            complete_payload(), retrieved_at=RETRIEVED_AT, subject_entity_reference="synthetic-subject"
+        )
+        self.assertEqual(first.model_dump_json(), second.model_dump_json())
+        self.assertEqual(first.snapshot_id, second.snapshot_id)
+        self.assertTrue(all(item.extraction_confidence is None for item in first.observations))
+        self.assertTrue(all(item.entity_match_confidence is None for item in first.observations))
+
+    def test_generated_dto_schema_uses_official_field_aliases_and_types(self):
+        schema = FirmenakteBusinessDetailDTO.model_json_schema(by_alias=True)
+        properties = schema["properties"]
+        expected = {"fnr", "name", "legalForm", "lastCrawledAt", "isActive", "addresses", "assignments"}
+        self.assertTrue(expected.issubset(properties))
+        self.assertEqual(properties["isActive"]["anyOf"][0]["type"], "boolean")
+        self.assertEqual(properties["addresses"]["type"], "array")
+
+
+class FirmenakteStrictnessAndFailureTests(unittest.TestCase):
+    def test_missing_identity_and_noncanonical_fnr_are_distinct_failures(self):
+        payload = complete_payload()
+        payload.pop("name")
+        missing = map_firmenakte_response(
+            payload, retrieved_at=RETRIEVED_AT, subject_entity_reference="synthetic-subject"
+        )
+        malformed_payload = complete_payload()
+        malformed_payload["fnr"] = "FN 0987654 Z"
+        malformed = map_firmenakte_response(
+            malformed_payload, retrieved_at=RETRIEVED_AT, subject_entity_reference="synthetic-subject"
+        )
+        self.assertEqual(missing.failure_classification, "incomplete_identity")
+        self.assertEqual(malformed.failure_classification, "invalid_response")
+
+    def test_wrong_mapped_types_and_malformed_nested_fields_are_rejected(self):
+        mutations = (
+            lambda payload: payload.update({"isActive": "true"}),
+            lambda payload: payload.update({"addresses": "not-an-array"}),
+            lambda payload: payload.update({"legalForm": {"code": "GMBH"}}),
+            lambda payload: payload.update({"lastCrawledAt": "not-a-date"}),
+            lambda payload: payload.update({"assignments": [{"person": "not-an-object"}]}),
+        )
+        for mutate in mutations:
+            with self.subTest(mutation=mutate):
                 payload = complete_payload()
-                mutate(payload["company"])
+                mutate(payload)
                 snapshot = map_firmenakte_response(
-                    payload, retrieved_at=RETRIEVED_AT, subject_entity_reference="subject-100"
+                    payload, retrieved_at=RETRIEVED_AT, subject_entity_reference="synthetic-subject"
                 )
                 self.assertEqual(snapshot.failure_classification, "invalid_response")
                 self.assertEqual(snapshot.observations, ())
 
-    def test_unknown_outer_fields_are_ignored_but_never_retained(self):
+    def test_unmapped_official_and_unknown_fields_are_ignored_not_retained(self):
         payload = complete_payload()
-        payload["authorization"] = "synthetic-secret-value"
-        payload["raw_response"] = {"arbitrary": "provider content"}
-        snapshot = map_firmenakte_response(payload, retrieved_at=RETRIEVED_AT, subject_entity_reference="subject-100")
+        payload.update(
+            {
+                "latestKeyFigures": {"employees": 12},
+                "documents": [{"documentKey": "synthetic-document"}],
+                "ownership": {"ubo": "Synthetic Person"},
+                "authorization": "synthetic-placeholder",
+            }
+        )
+        snapshot = map_firmenakte_response(
+            payload, retrieved_at=RETRIEVED_AT, subject_entity_reference="synthetic-subject"
+        )
         serialized = snapshot.model_dump_json()
         self.assertEqual(snapshot.availability, AvailabilityStatus.AVAILABLE)
-        self.assertNotIn("synthetic-secret-value", serialized)
-        self.assertNotIn("raw_response", serialized)
-        self.assertNotIn("authorization", serialized)
+        for forbidden in ("employees", "documentKey", "ownership", "authorization", "synthetic-placeholder"):
+            self.assertNotIn(forbidden, serialized)
 
-    def test_mapped_nested_unknown_fields_are_rejected(self):
-        payload = complete_payload()
-        payload["company"]["shareholders"] = [{"name": "Synthetic Owner"}]
-        snapshot = map_firmenakte_response(payload, retrieved_at=RETRIEVED_AT, subject_entity_reference="subject-100")
-        self.assertEqual(snapshot.failure_classification, "invalid_response")
-        self.assertEqual(snapshot.observations, ())
-
-    def test_mapper_does_not_mutate_or_retain_input(self):
+    def test_input_is_not_mutated_or_retained(self):
         payload = complete_payload()
         before = copy.deepcopy(payload)
-        snapshot = map_firmenakte_response(payload, retrieved_at=RETRIEVED_AT, subject_entity_reference="subject-100")
+        snapshot = map_firmenakte_response(
+            payload, retrieved_at=RETRIEVED_AT, subject_entity_reference="synthetic-subject"
+        )
         self.assertEqual(payload, before)
         self.assertFalse(hasattr(snapshot, "raw_response"))
         self.assertFalse(hasattr(snapshot, "provider_payload"))
 
-    def test_mapper_creates_no_ownership_or_ubo_observations(self):
-        payload = complete_payload()
-        payload["ownership"] = {"ubo": "Synthetic Person", "percentage": 100}
-        snapshot = map_firmenakte_response(payload, retrieved_at=RETRIEVED_AT, subject_entity_reference="subject-100")
-        fields = {item.normalized_field for item in snapshot.observations}
-        self.assertFalse(any("ownership" in field or "ubo" in field for field in fields))
-
-
-class FirmenakteFailureMappingTests(unittest.TestCase):
-    def test_typed_provider_failures_create_empty_unavailable_snapshots(self):
-        expected = {
-            "not_found": "not_found",
-            "unavailable": "provider_unavailable",
-            "rate_limited": "rate_limited",
-            "unauthorized": "unauthorized",
-        }
-        for outcome, failure_classification in expected.items():
-            with self.subTest(outcome=outcome):
+    def test_documented_error_statuses_use_documented_body_shapes(self):
+        cases = (
+            (400, {"title": "Invalid request", "status": 400}, "invalid_response"),
+            (401, {"error": "Unauthorized"}, "unauthorized"),
+            (404, {"title": "Not found", "status": 404}, "not_found"),
+            (429, {"error": "Rate limit exceeded"}, "rate_limited"),
+            (500, {"title": "Server error", "status": 500}, "provider_unavailable"),
+        )
+        for status, body, expected in cases:
+            with self.subTest(status=status):
                 snapshot = map_firmenakte_response(
-                    {"schema_version": "1", "outcome": outcome},
+                    body,
+                    http_status=status,
                     retrieved_at=RETRIEVED_AT,
-                    subject_entity_reference="subject-100",
+                    subject_entity_reference="synthetic-subject",
                 )
-                self.assertEqual(snapshot.availability, AvailabilityStatus.UNAVAILABLE)
-                self.assertEqual(snapshot.failure_classification, failure_classification)
+                self.assertEqual(snapshot.failure_classification, expected)
                 self.assertEqual(snapshot.observations, ())
 
-    def test_malformed_response_and_unsupported_version_are_distinct(self):
+    def test_wrong_error_body_and_undocumented_status_are_not_invented(self):
         malformed = map_firmenakte_response(
-            {"schema_version": "1", "outcome": "success", "company": "wrong-type"},
+            {"title": "wrong body"},
+            http_status=401,
             retrieved_at=RETRIEVED_AT,
-            subject_entity_reference="subject-100",
+            subject_entity_reference="synthetic-subject",
         )
-        unsupported = map_firmenakte_response(
-            {"schema_version": "2", "outcome": "success"},
+        undocumented = map_firmenakte_response(
+            {},
+            http_status=503,
             retrieved_at=RETRIEVED_AT,
-            subject_entity_reference="subject-100",
+            subject_entity_reference="synthetic-subject",
         )
         self.assertEqual(malformed.failure_classification, "invalid_response")
-        self.assertEqual(unsupported.failure_classification, "unsupported_schema")
+        self.assertEqual(undocumented.failure_classification, "unsupported_schema")
 
 
 if __name__ == "__main__":
