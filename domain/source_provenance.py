@@ -98,6 +98,12 @@ NormalizedField = Literal[
     "registered_address_or_seat",
     "company_status",
     "managing_director_name",
+    "company.registration_number",
+    "company.name",
+    "company.legal_form",
+    "company.status",
+    "company.registered_address",
+    "company.managing_director",
 ]
 ValueType = Literal["string", "integer", "number", "boolean"]
 NormalizedValue = str | int | float | bool | None
@@ -229,8 +235,20 @@ class SourceSnapshot(BaseModel):
     effective_at: datetime | None = None
     observations: tuple[SourceObservation, ...] = ()
     availability: AvailabilityStatus = AvailabilityStatus.AVAILABLE
+    missing_fields: tuple[NormalizedField, ...] = ()
     failure_classification: Literal[
-        "not_configured", "timeout", "access_denied", "provider_error", "invalid_response", "unknown"
+        "not_configured",
+        "not_found",
+        "timeout",
+        "access_denied",
+        "unauthorized",
+        "rate_limited",
+        "provider_unavailable",
+        "provider_error",
+        "invalid_response",
+        "unsupported_schema",
+        "incomplete_identity",
+        "unknown",
     ] | None = None
 
     _non_empty = field_validator("snapshot_id", "subject_entity_reference")(_require_non_empty)
@@ -240,10 +258,16 @@ class SourceSnapshot(BaseModel):
     def validate_coherence(self) -> "SourceSnapshot":
         if self.availability == AvailabilityStatus.UNAVAILABLE and self.observations:
             raise ValueError("an unavailable snapshot cannot contain observations")
+        if self.availability == AvailabilityStatus.UNAVAILABLE and self.missing_fields:
+            raise ValueError("an unavailable snapshot cannot represent lookup failure as missing fields")
         if self.availability == AvailabilityStatus.UNAVAILABLE and self.failure_classification is None:
             raise ValueError("an unavailable snapshot requires a non-sensitive failure classification")
         if self.availability != AvailabilityStatus.UNAVAILABLE and self.failure_classification is not None:
             raise ValueError("failure classification is reserved for unavailable snapshots")
+        if self.availability == AvailabilityStatus.PARTIAL and not self.missing_fields:
+            raise ValueError("a partial snapshot must identify absent expected fields")
+        if self.availability == AvailabilityStatus.AVAILABLE and self.missing_fields:
+            raise ValueError("a complete snapshot cannot identify missing fields")
         if any(observation.source != self.source for observation in self.observations):
             raise ValueError("all snapshot observations must have the snapshot source identity")
         return self
@@ -290,6 +314,12 @@ _NORMALIZERS = {
     "registered_address_or_seat": normalize_location,
     "company_status": lambda value: " ".join(value.lower().split()),
     "managing_director_name": normalize_person_name,
+    "company.registration_number": normalize_registration_number,
+    "company.name": normalize_company_name,
+    "company.legal_form": normalize_legal_form,
+    "company.status": lambda value: " ".join(value.lower().split()),
+    "company.registered_address": normalize_location,
+    "company.managing_director": normalize_person_name,
 }
 
 
