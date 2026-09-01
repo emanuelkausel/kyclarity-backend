@@ -13,13 +13,18 @@ from typing import Any
 import httpx
 
 from domain.source_provenance import SourceSnapshot
-from services.registry.firmenakte_mapper import map_firmenakte_response, normalize_austrian_registration_number
+from services.registry.firmenakte_mapper import (
+    map_firmenakte_response,
+    normalize_austrian_registration_number,
+    project_firmenakte_search_response,
+)
 
 
 FIRMENAKTE_API_ORIGIN = "https://api.firmenakte.at"
 FIRMENAKTE_API_KEY_ENV = "FIRMENAKTE_API_KEY"
 FIRMENAKTE_USER_AGENT = "KYClarity/1.0"
 FIRMENAKTE_MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+FIRMENAKTE_SEARCH_PAGE_SIZE = 100
 FIRMENAKTE_TIMEOUT = httpx.Timeout(connect=5.0, read=10.0, write=10.0, pool=5.0)
 
 
@@ -37,6 +42,44 @@ class FirmenakteLookupResult:
 
     snapshot: SourceSnapshot
     http_status: int | None
+
+
+@dataclass(frozen=True)
+class FirmenakteSearchResult:
+    """Minimized search candidates or one safe failure snapshot."""
+
+    candidates: tuple[dict[str, Any], ...] = ()
+    failure_snapshot: SourceSnapshot | None = None
+    http_status: int | None = None
+    retrieved_at: datetime | None = None
+    page_number: int | None = None
+    page_size: int | None = None
+    total_records: int | None = None
+    total_pages: int | None = None
+    result_set_complete: bool = False
+    completeness_reason: str = "pagination_unavailable"
+
+
+def _search_page_is_complete(
+    *, page_number: int, page_size: int, total_records: int, total_pages: int | None, returned: int
+) -> tuple[bool, str]:
+    """Prove completeness from validated metadata; uncertainty fails closed."""
+
+    expected_pages = 0 if total_records == 0 else (total_records + page_size - 1) // page_size
+    inconsistent = (
+        page_number != 1
+        or page_size != FIRMENAKTE_SEARCH_PAGE_SIZE
+        or returned > page_size
+        or total_records < returned
+        or (total_pages is not None and total_pages != expected_pages)
+    )
+    if inconsistent:
+        return False, "pagination_inconsistent"
+    if total_records > returned or (total_pages is not None and total_pages > 1):
+        return False, "pagination_incomplete"
+    if total_records != returned:
+        return False, "pagination_completeness_unproven"
+    return True, "pagination_complete"
 
 
 def normalize_firmenakte_lookup_fnr(value: str) -> str:
@@ -241,5 +284,122 @@ class FirmenakteClient:
                 subject_entity_reference=subject_reference,
             )
             return FirmenakteLookupResult(snapshot=snapshot, http_status=None)
+        finally:
+            await response.aclose()
+
+    async def search_companies(self, company_name: str) -> FirmenakteSearchResult:
+        """Search one first page by name and retain only identity fields."""
+
+        if self._closed:
+            raise RuntimeError("Firmenakte client is closed.")
+        if not isinstance(company_name, str) or not company_name.strip() or len(company_name.strip()) > 300:
+            raise FirmenakteInputError("A valid company name is required.")
+        if any(ord(character) < 32 or ord(character) == 127 for character in company_name):
+            raise FirmenakteInputError("A valid company name is required.")
+        subject_reference = "firmenakte-search"
+        request = httpx.Request(
+            "GET",
+            f"{FIRMENAKTE_API_ORIGIN}/api/v1/businesses",
+            params={
+                "search": company_name.strip(),
+                "page": "1",
+                "pageSize": str(FIRMENAKTE_SEARCH_PAGE_SIZE),
+            },
+            headers={
+                "x-api-key": self._api_key,
+                "Accept": "application/json",
+                "User-Agent": FIRMENAKTE_USER_AGENT,
+            },
+        )
+        try:
+            response = await self._client.send(request, stream=True, follow_redirects=False)
+        except (httpx.TimeoutException, httpx.TransportError):
+            return FirmenakteSearchResult(
+                failure_snapshot=_safe_failure_snapshot(
+                    500, retrieved_at=self._clock(), subject_entity_reference=subject_reference
+                )
+            )
+        retrieved_at = self._clock()
+        try:
+            status = response.status_code
+            if status == 403 or 300 <= status < 400 or status not in {200, 400, 401, 403, 429, 500}:
+                return FirmenakteSearchResult(
+                    failure_snapshot=_safe_failure_snapshot(
+                        status, retrieved_at=retrieved_at, subject_entity_reference=subject_reference
+                    ),
+                    http_status=status,
+                )
+            content_length = response.headers.get("content-length")
+            if content_length is not None:
+                try:
+                    declared_size = int(content_length)
+                except ValueError:
+                    declared_size = FIRMENAKTE_MAX_RESPONSE_BYTES + 1
+                if declared_size < 0 or declared_size > FIRMENAKTE_MAX_RESPONSE_BYTES:
+                    return FirmenakteSearchResult(
+                        failure_snapshot=_safe_failure_snapshot(
+                            400, retrieved_at=retrieved_at, subject_entity_reference=subject_reference
+                        ),
+                        http_status=status,
+                    )
+            if not _json_content_type(response):
+                return FirmenakteSearchResult(
+                    failure_snapshot=_safe_failure_snapshot(
+                        400, retrieved_at=retrieved_at, subject_entity_reference=subject_reference
+                    ),
+                    http_status=status,
+                )
+            body = bytearray()
+            async for chunk in response.aiter_bytes():
+                if len(body) + len(chunk) > FIRMENAKTE_MAX_RESPONSE_BYTES:
+                    return FirmenakteSearchResult(
+                        failure_snapshot=_safe_failure_snapshot(
+                            400, retrieved_at=retrieved_at, subject_entity_reference=subject_reference
+                        ),
+                        http_status=status,
+                    )
+                body.extend(chunk)
+            try:
+                payload: Any = json.loads(body)
+                page = project_firmenakte_search_response(payload) if status == 200 else None
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+                return FirmenakteSearchResult(
+                    failure_snapshot=_safe_failure_snapshot(
+                        400, retrieved_at=retrieved_at, subject_entity_reference=subject_reference
+                    ),
+                    http_status=status,
+                )
+            if status != 200:
+                return FirmenakteSearchResult(
+                    failure_snapshot=_safe_failure_snapshot(
+                        status, retrieved_at=retrieved_at, subject_entity_reference=subject_reference
+                    ),
+                    http_status=status,
+                )
+            assert page is not None
+            complete, completeness_reason = _search_page_is_complete(
+                page_number=page.page_number,
+                page_size=page.page_size,
+                total_records=page.total_records,
+                total_pages=page.total_pages,
+                returned=len(page.candidates),
+            )
+            return FirmenakteSearchResult(
+                candidates=page.candidates if complete else (),
+                http_status=status,
+                retrieved_at=retrieved_at,
+                page_number=page.page_number,
+                page_size=page.page_size,
+                total_records=page.total_records,
+                total_pages=page.total_pages,
+                result_set_complete=complete,
+                completeness_reason=completeness_reason,
+            )
+        except (httpx.TimeoutException, httpx.TransportError):
+            return FirmenakteSearchResult(
+                failure_snapshot=_safe_failure_snapshot(
+                    500, retrieved_at=retrieved_at, subject_entity_reference=subject_reference
+                )
+            )
         finally:
             await response.aclose()

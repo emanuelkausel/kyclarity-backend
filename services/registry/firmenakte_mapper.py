@@ -13,12 +13,15 @@ the documented detail array contains current and historic functions and
 supplies no safe current-role discriminator. Financial, ownership, document,
 GISA, Edikt and other response fields are also ignored and never retained.
 
+The company-search endpoint uses the same allowlisted identity projection.
+Search-only fields outside that projection are discarded before validation.
 This module performs no HTTP requests; transport remains isolated in the
 Firmenakte client.
 """
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime
 import hashlib
 import re
@@ -82,6 +85,27 @@ class FirmenakteBusinessDetailDTO(_FirmenakteDTO):
         return value
 
 
+class FirmenakteSearchPageDTO(_FirmenakteDTO):
+    """Strict envelope for ``GET /api/v1/businesses``."""
+
+    data: tuple[FirmenakteBusinessDetailDTO, ...]
+    page_number: int = Field(alias="pageNumber", ge=1, strict=True)
+    page_size: int = Field(alias="pageSize", ge=1, strict=True)
+    total_records: int = Field(alias="totalRecords", ge=0, strict=True)
+    total_pages: int | None = Field(default=None, alias="totalPages", ge=0, strict=True)
+
+
+@dataclass(frozen=True)
+class FirmenakteSearchPageProjection:
+    """Minimized search rows plus pagination needed for completeness checks."""
+
+    candidates: tuple[dict[str, Any], ...]
+    page_number: int
+    page_size: int
+    total_records: int
+    total_pages: int | None
+
+
 def _project_business_detail(payload: Mapping[str, Any]) -> dict[str, Any]:
     """Copy only mapped fields so unrelated provider sections cannot be retained."""
 
@@ -121,6 +145,45 @@ def _project_business_detail(payload: Mapping[str, Any]) -> dict[str, Any]:
     elif "addresses" in payload:
         projected["addresses"] = addresses
     return projected
+
+
+def project_firmenakte_search_response(payload: Any) -> FirmenakteSearchPageProjection:
+    """Validate a search page and return only minimized company identities."""
+
+    if not isinstance(payload, Mapping):
+        raise ValueError("Firmenakte search response must be an object")
+    data = payload.get("data")
+    projected_data = (
+        [_project_business_detail(item) if isinstance(item, Mapping) else item for item in data]
+        if isinstance(data, (list, tuple))
+        else data
+    )
+    projected = {
+        key: payload[key]
+        for key in ("pageNumber", "pageSize", "totalRecords", "totalPages")
+        if key in payload
+    }
+    projected["data"] = projected_data
+    try:
+        page = FirmenakteSearchPageDTO.model_validate(projected)
+    except ValidationError as exc:
+        raise ValueError("Firmenakte search response failed validation") from exc
+    return FirmenakteSearchPageProjection(
+        candidates=tuple(
+            {
+                "fnr": item.fnr,
+                "name": item.name,
+                "legalForm": item.legal_form.model_dump(by_alias=True, exclude_none=True) if item.legal_form else None,
+                "isActive": item.is_active,
+                "addresses": [address.model_dump(by_alias=True, exclude_none=True) for address in item.addresses],
+            }
+            for item in page.data
+        ),
+        page_number=page.page_number,
+        page_size=page.page_size,
+        total_records=page.total_records,
+        total_pages=page.total_pages,
+    )
 
 
 class FirmenakteApiErrorDTO(_FirmenakteDTO):

@@ -64,6 +64,15 @@ class RegistryCheckResult(BaseModel):
     # preserving the established registry-check response fields above.
     source_snapshot: dict[str, object] | None = None
     contradictions: tuple[dict[str, object], ...] = ()
+    automatic_verification_attempted: bool = False
+    unique_company_resolved: bool = False
+    extracted_facts: dict[str, str | None] = Field(default_factory=dict)
+    registry_observations: dict[str, str | None] = Field(default_factory=dict)
+    resolved_verified_facts: dict[str, str | None] = Field(default_factory=dict)
+    resolution_policy_id: str | None = Field(default=None, max_length=120)
+    resolution_reason: str | None = Field(default=None, max_length=300)
+    manual_review_required: bool = False
+    provider_request_count: int = Field(default=0, ge=0, le=2)
 
 
 class RegistryCheckRequest(BaseModel):

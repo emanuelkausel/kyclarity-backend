@@ -1633,7 +1633,10 @@ async def extract_payload_from_uploads(file_payloads: list) -> dict[str, Any]:
     clear_document_segments(identity_segments)
 
     if corporate_payload and not identity_payload and not other_payload:
-        corporate_payload = await maybe_attach_registry_check(corporate_payload)
+        # Partial extractions must not spend registry quota or resolve identity
+        # from an incomplete document result.
+        if not processing_errors:
+            corporate_payload = await maybe_attach_registry_check(corporate_payload)
         payload = {
             **corporate_payload,
             "document_result_type": "corporate",
@@ -1651,7 +1654,7 @@ async def extract_payload_from_uploads(file_payloads: list) -> dict[str, Any]:
             "identity_result": identity_payload,
         }
     else:
-        if corporate_payload:
+        if corporate_payload and not processing_errors:
             corporate_payload = await maybe_attach_registry_check(corporate_payload)
         payload = {
             "document_result_type": "mixed",

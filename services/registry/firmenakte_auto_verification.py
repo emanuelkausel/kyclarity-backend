@@ -1,0 +1,197 @@
+"""Deterministic, non-destructive Firmenakte verification for one target company."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from typing import Any, Mapping
+
+from domain.source_provenance import (
+    ComparisonType,
+    EscalationCategory,
+    ResolutionStatus,
+)
+from services.registry.firmenakte_client import (
+    FirmenakteClient,
+    FirmenakteInputError,
+    normalize_firmenakte_lookup_fnr,
+)
+from services.registry.firmenakte_integration import (
+    reconcile_firmenakte_snapshot,
+    unavailable_firmenakte_snapshot,
+)
+from services.registry.firmenakte_mapper import map_firmenakte_response
+from services.registry.matching import normalize_company_name, normalize_legal_form, normalize_location
+from services.registry.schemas import ExtractedCompanyData, RegistryCheckResult
+
+
+AUTOMATIC_RESOLUTION_POLICY_ID = "firmenakte_unique_exact_identity_v1"
+MAX_REQUESTS_PER_TARGET = 2
+
+
+def _facts(extracted: ExtractedCompanyData) -> dict[str, str | None]:
+    return {
+        "company_name": extracted.company_name,
+        "registration_number": extracted.registration_number,
+        "legal_form": extracted.legal_form,
+        "address_or_seat": extracted.address or extracted.seat,
+    }
+
+
+def _candidate_address(candidate: Mapping[str, Any]) -> str | None:
+    addresses = candidate.get("addresses")
+    if not isinstance(addresses, list) or not addresses or not isinstance(addresses[0], Mapping):
+        return None
+    address = addresses[0]
+    parts = [address.get(key) for key in ("street", "houseNumber", "zipCode", "city", "country")]
+    rendered = " ".join(str(value).strip() for value in parts if isinstance(value, str) and value.strip())
+    return rendered or None
+
+
+def _candidate_conflicts(extracted: ExtractedCompanyData, candidate: Mapping[str, Any]) -> bool:
+    legal_form = candidate.get("legalForm")
+    candidate_legal_form = None
+    if isinstance(legal_form, Mapping):
+        candidate_legal_form = legal_form.get("code") or legal_form.get("text")
+    if extracted.legal_form and candidate_legal_form:
+        if normalize_legal_form(extracted.legal_form) != normalize_legal_form(str(candidate_legal_form)):
+            return True
+    extracted_location = extracted.seat or extracted.address
+    candidate_location = _candidate_address(candidate)
+    if extracted_location and candidate_location:
+        left = normalize_location(extracted_location)
+        right = normalize_location(candidate_location)
+        # A seat/city can legitimately be a strict subset of the full address.
+        if left != right and left not in right and right not in left:
+            return True
+    return False
+
+
+def _unique_exact_candidate(
+    extracted: ExtractedCompanyData, candidates: tuple[dict[str, Any], ...]
+) -> dict[str, Any] | None:
+    expected_name = normalize_company_name(extracted.company_name or "")
+    exact = [
+        candidate
+        for candidate in candidates
+        if normalize_company_name(str(candidate.get("name") or "")) == expected_name
+        and not _candidate_conflicts(extracted, candidate)
+    ]
+    return exact[0] if len(exact) == 1 else None
+
+
+def _decorate(
+    result: RegistryCheckResult,
+    extracted: ExtractedCompanyData,
+    *,
+    request_count: int,
+    resolved: bool,
+    reason: str,
+) -> RegistryCheckResult:
+    observations: dict[str, str | None] = {}
+    if result.matched_record is not None:
+        observations = {
+            "company_name": result.matched_record.company_name,
+            "registration_number": result.matched_record.registration_number,
+            "legal_form": result.matched_record.legal_form,
+            "address_or_seat": result.matched_record.address or result.matched_record.seat,
+        }
+    contradictions = result.contradictions
+    if resolved:
+        updated = []
+        for item in contradictions:
+            item = dict(item)
+            if (
+                item.get("normalized_field") == "company.registration_number"
+                and item.get("comparison_type") == ComparisonType.VALUE_MISMATCH.value
+            ):
+                item["resolution_status"] = ResolutionStatus.RESOLVED_BY_POLICY.value
+                item["reason_code"] = AUTOMATIC_RESOLUTION_POLICY_ID
+                item["recommended_escalation"] = EscalationCategory.NONE.value
+            updated.append(item)
+        contradictions = tuple(updated)
+    resolved_facts = dict(_facts(extracted))
+    if resolved:
+        resolved_facts.update({key: value for key, value in observations.items() if value is not None})
+    return result.model_copy(
+        update={
+            "automatic_verification_attempted": request_count > 0,
+            "unique_company_resolved": resolved,
+            "extracted_facts": _facts(extracted),
+            "registry_observations": observations,
+            "resolved_verified_facts": resolved_facts,
+            "resolution_policy_id": AUTOMATIC_RESOLUTION_POLICY_ID if resolved else None,
+            "resolution_reason": reason,
+            "manual_review_required": not resolved,
+            "provider_request_count": request_count,
+            "contradictions": contradictions,
+            "suggested_enrichments": {},
+        }
+    )
+
+
+async def run_automatic_firmenakte_verification(
+    extracted: ExtractedCompanyData, client: FirmenakteClient | None
+) -> RegistryCheckResult:
+    """Use at most two calls and resolve only a unique exact company identity."""
+
+    if client is None:
+        result = reconcile_firmenakte_snapshot(extracted, unavailable_firmenakte_snapshot("not_configured"))
+        return _decorate(result, extracted, request_count=0, resolved=False, reason="provider_not_configured")
+
+    requests = 0
+    try:
+        fnr = normalize_firmenakte_lookup_fnr(extracted.registration_number or "")
+    except FirmenakteInputError:
+        fnr = None
+
+    if fnr is not None:
+        lookup = await client.lookup_company(fnr)
+        requests += 1
+        detail = reconcile_firmenakte_snapshot(extracted, lookup.snapshot)
+        identity_conflict = any(
+            item.status == "mismatch"
+            for item in detail.field_comparisons
+            if item.field_name in {"company_name", "legal_form", "address_or_seat"}
+        )
+        if lookup.snapshot.availability.value != "unavailable" and not identity_conflict:
+            return _decorate(detail, extracted, request_count=requests, resolved=True, reason="valid_fnr_identity_consistent")
+        if (
+            lookup.snapshot.availability.value == "unavailable"
+            and lookup.snapshot.failure_classification != "not_found"
+        ):
+            return _decorate(detail, extracted, request_count=requests, resolved=False, reason="direct_lookup_unavailable")
+        if not extracted.company_name or requests >= MAX_REQUESTS_PER_TARGET:
+            return _decorate(detail, extracted, request_count=requests, resolved=False, reason="direct_lookup_identity_conflict")
+
+    if not extracted.company_name:
+        result = reconcile_firmenakte_snapshot(extracted, unavailable_firmenakte_snapshot("incomplete_identity"))
+        return _decorate(result, extracted, request_count=requests, resolved=False, reason="company_name_missing")
+
+    search = await client.search_companies(extracted.company_name)
+    requests += 1
+    if search.failure_snapshot is not None:
+        result = reconcile_firmenakte_snapshot(extracted, search.failure_snapshot)
+        return _decorate(result, extracted, request_count=requests, resolved=False, reason="search_unavailable")
+    if not search.result_set_complete:
+        result = reconcile_firmenakte_snapshot(
+            extracted, unavailable_firmenakte_snapshot("incomplete_identity")
+        )
+        return _decorate(
+            result,
+            extracted,
+            request_count=requests,
+            resolved=False,
+            reason=f"search_{search.completeness_reason}",
+        )
+    candidate = _unique_exact_candidate(extracted, search.candidates)
+    if candidate is None:
+        result = reconcile_firmenakte_snapshot(extracted, unavailable_firmenakte_snapshot("incomplete_identity"))
+        return _decorate(result, extracted, request_count=requests, resolved=False, reason="identity_ambiguous_or_conflicting")
+    snapshot = map_firmenakte_response(
+        candidate,
+        http_status=200,
+        retrieved_at=search.retrieved_at or datetime.now(timezone.utc),
+        subject_entity_reference=f"firmenakte-search-match:{candidate['fnr']}",
+    )
+    result = reconcile_firmenakte_snapshot(extracted, snapshot)
+    return _decorate(result, extracted, request_count=requests, resolved=True, reason="unique_exact_name_no_identity_conflict")

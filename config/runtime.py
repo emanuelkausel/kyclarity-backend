@@ -246,6 +246,7 @@ request_id_ctx: ContextVar[str] = ContextVar("request_id", default="-")
 request_method_ctx: ContextVar[str] = ContextVar("request_method", default="-")
 request_path_ctx: ContextVar[str] = ContextVar("request_path", default="-")
 auth_client_ctx: ContextVar[str] = ContextVar("auth_client", default="-")
+registry_job_id_ctx: ContextVar[str] = ContextVar("registry_job_id", default="-")
 
 SENSITIVE_LOG_FIELD_NAMES = {
     "evidence_text",

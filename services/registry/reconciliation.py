@@ -4,10 +4,18 @@ from __future__ import annotations
 
 import logging
 import time
+import hashlib
 from typing import Any, Callable
 
 from config.jurisdictions import detect_legal_form
-from config.runtime import AT_REGISTRY_PROVIDER, ENABLE_AT_REGISTRY_AUTO_ENRICHMENT
+from config.runtime import (
+    AT_REGISTRY_PROVIDER,
+    ENABLE_AT_REGISTRY_AUTO_ENRICHMENT,
+    ENABLE_AT_REGISTRY_CHECK,
+    ENABLE_FIRMENAKTE_PROVIDER,
+    JOB_RETENTION_COMPLETED_SECONDS,
+    registry_job_id_ctx,
+)
 from domain.logging_utils import log_event
 from services.registry.austrian_provider import build_austrian_registry_provider
 from services.registry.matching import (
@@ -24,6 +32,9 @@ from services.registry.provider_interface import (
     RegistryProviderError,
 )
 from services.registry.schemas import ExtractedCompanyData, FieldComparison, RegistryCheckResult, RegistryCompanyData
+from services.registry.firmenakte_auto_verification import run_automatic_firmenakte_verification
+from services.registry.firmenakte_client import FirmenakteClient, FirmenakteConfigurationError
+from services.runtime_state_store import RuntimeStateUnavailableError, get_runtime_state_store
 
 
 def _registry_result(note: str, *, registry_check_available: bool) -> RegistryCheckResult:
@@ -260,14 +271,18 @@ async def run_austrian_registry_check(
         return _registry_result("Registry provider failed; returning insufficient_data fallback.", registry_check_available=False)
 
 
-def extracted_company_from_corporate_payload(payload: dict[str, Any]) -> ExtractedCompanyData | None:
+def extracted_company_from_corporate_payload(
+    payload: dict[str, Any], *, require_resolved_target: bool = False
+) -> ExtractedCompanyData | None:
     """Derive a minimal company lookup payload from the existing corporate response shape."""
 
     entities = payload.get("entities") or []
     graph = payload.get("graph") or {}
     target_entity_id = graph.get("target_entity_id")
     target_entity = next((entity for entity in entities if entity.get("id") == target_entity_id), None)
-    company_entity = target_entity or next((entity for entity in entities if entity.get("type") == "company"), None)
+    company_entity = target_entity
+    if company_entity is None and not require_resolved_target:
+        company_entity = next((entity for entity in entities if entity.get("type") == "company"), None)
     if not company_entity:
         return None
 
@@ -296,10 +311,159 @@ def extracted_company_from_corporate_payload(payload: dict[str, Any]) -> Extract
     )
 
 
-async def maybe_attach_registry_check(payload: dict[str, Any], provider: RegistryProvider | None = None) -> dict[str, Any]:
+def automatic_firmenakte_eligibility(
+    payload: dict[str, Any],
+) -> tuple[ExtractedCompanyData | None, str]:
+    """Fail closed before credentials, transport, budget state, or lookup input."""
+
+    graph = payload.get("graph")
+    quality = payload.get("quality")
+    if not isinstance(graph, dict) or graph.get("target_resolution_status") != "resolved":
+        return None, "target_not_resolved"
+    target_id = graph.get("target_entity_id")
+    if not isinstance(target_id, str) or not target_id.strip():
+        return None, "target_id_missing"
+    entities = payload.get("entities")
+    if not isinstance(entities, list):
+        return None, "entities_missing"
+    target_matches = [entity for entity in entities if isinstance(entity, dict) and entity.get("id") == target_id]
+    if len(target_matches) != 1:
+        return None, "target_identity_not_unique"
+    target = target_matches[0]
+    if target.get("type") != "company":
+        return None, "target_not_company"
+    if not isinstance(quality, dict) or quality.get("evidence_coverage") != "complete":
+        return None, "evidence_incomplete"
+    if payload.get("partial") is True or payload.get("processing_errors"):
+        return None, "extraction_incomplete"
+    if payload.get("degraded_mode") is True or quality.get("degraded_mode") is True:
+        return None, "extraction_degraded"
+
+    ambiguity_values: list[object] = []
+    ambiguity_values.extend(quality.get("ambiguity_flags") or [])
+    ubo_analysis = payload.get("ubo_analysis")
+    if isinstance(ubo_analysis, dict):
+        ambiguity_values.extend(ubo_analysis.get("unresolved_ambiguities") or [])
+    if any(
+        isinstance(value, str)
+        and "target" in value.casefold()
+        and ("ambigu" in value.casefold() or value.casefold().startswith("target_entity:"))
+        for value in ambiguity_values
+    ):
+        return None, "target_identity_ambiguous"
+
+    jurisdiction = str(target.get("jurisdiction") or "").strip().casefold()
+    has_austrian_fnr = False
+    registration_number = target.get("registration_number")
+    if isinstance(registration_number, str) and registration_number.strip():
+        try:
+            # This is syntax-only jurisdiction evidence. It creates no URL and
+            # runs before credential or transport construction.
+            from services.registry.firmenakte_client import normalize_firmenakte_lookup_fnr
+
+            normalize_firmenakte_lookup_fnr(registration_number)
+            has_austrian_fnr = True
+        except ValueError:
+            pass
+    if jurisdiction not in {"at", "aut", "austria", "österreich", "osterreich"} and not has_austrian_fnr:
+        return None, "target_not_austrian"
+
+    company_name = target.get("name")
+    if not (isinstance(company_name, str) and company_name.strip()) and not (
+        isinstance(registration_number, str) and registration_number.strip()
+    ):
+        return None, "company_identity_missing"
+    extracted = extracted_company_from_corporate_payload(payload, require_resolved_target=True)
+    if extracted is None:
+        return None, "company_identity_invalid"
+    return extracted, "eligible"
+
+
+async def maybe_attach_registry_check(
+    payload: dict[str, Any],
+    provider: RegistryProvider | None = None,
+    *,
+    firmenakte_client: FirmenakteClient | None = None,
+) -> dict[str, Any]:
     """Attach a best-effort registry check to existing corporate payloads behind a feature flag."""
 
     if not ENABLE_AT_REGISTRY_AUTO_ENRICHMENT:
+        return payload
+    if AT_REGISTRY_PROVIDER == "firmenakte":
+        if not (ENABLE_AT_REGISTRY_CHECK and ENABLE_FIRMENAKTE_PROVIDER):
+            return payload
+        extracted_company, _eligibility_reason = automatic_firmenakte_eligibility(payload)
+        if extracted_company is None:
+            return payload
+        target_id = (payload.get("graph") or {}).get("target_entity_id")
+        target = next(entity for entity in payload["entities"] if entity.get("id") == target_id)
+        job_id = registry_job_id_ctx.get()
+        marker_key = None
+        if job_id != "-":
+            identity = "\x1f".join(
+                [
+                    str(target.get("id") or ""),
+                    extracted_company.company_name or "",
+                    extracted_company.registration_number or "",
+                ]
+            )
+            identity_digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:24]
+            marker_key = f"firmenakte_auto:{job_id}:{identity_digest}"
+            try:
+                existing = get_runtime_state_store().get(marker_key)
+                if isinstance(existing, dict) and isinstance(existing.get("result"), dict):
+                    payload["registry_check"] = existing["result"]
+                    return payload
+                if isinstance(existing, dict) and existing.get("state") == "started":
+                    # A claimed worker may be restarted after spending quota.
+                    # Never repeat an uncertain call; the manual endpoint remains available.
+                    result = await run_automatic_firmenakte_verification(extracted_company, None)
+                    result = result.model_copy(update={"resolution_reason": "prior_attempt_outcome_unknown"})
+                    payload["registry_check"] = result.model_dump(mode="json")
+                    return payload
+                get_runtime_state_store().set_with_ttl(
+                    marker_key,
+                    {"state": "started"},
+                    max(JOB_RETENTION_COMPLETED_SECONDS, 1.0),
+                )
+            except RuntimeStateUnavailableError:
+                result = await run_automatic_firmenakte_verification(extracted_company, None)
+                result = result.model_copy(update={"resolution_reason": "idempotency_state_unavailable"})
+                payload["registry_check"] = result.model_dump(mode="json")
+                return payload
+        client = firmenakte_client
+        owns_client = False
+        if client is None:
+            try:
+                client = FirmenakteClient.from_environment()
+                owns_client = True
+            except FirmenakteConfigurationError:
+                pass
+        try:
+            result = await run_automatic_firmenakte_verification(extracted_company, client)
+        except Exception as exc:
+            log_event(
+                logging.WARNING,
+                "Unexpected automatic Firmenakte verification failure was downgraded.",
+                step="registry_check",
+                status="degraded",
+                upstream_service="firmenakte",
+                error_type=exc.__class__.__name__,
+            )
+            result = await run_automatic_firmenakte_verification(extracted_company, None)
+        finally:
+            if client is not None and owns_client:
+                await client.aclose()
+        payload["registry_check"] = result.model_dump(mode="json")
+        if marker_key is not None:
+            try:
+                get_runtime_state_store().set_with_ttl(
+                    marker_key,
+                    {"state": "completed", "result": payload["registry_check"]},
+                    max(JOB_RETENTION_COMPLETED_SECONDS, 1.0),
+                )
+            except RuntimeStateUnavailableError:
+                pass
         return payload
     extracted_company = extracted_company_from_corporate_payload(payload)
     if extracted_company is None:

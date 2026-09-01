@@ -24,6 +24,7 @@ from config.runtime import (
     request_id_ctx,
     request_method_ctx,
     request_path_ctx,
+    registry_job_id_ctx,
 )
 from domain.logging_utils import log_event
 from domain.privacy import clear_uploaded_file_payloads
@@ -80,6 +81,7 @@ async def _process_claimed_job(job_id: str, worker_id: str) -> None:
     request_token = request_id_ctx.set(job.request_id)
     method_token = request_method_ctx.set("JOB")
     path_token = request_path_ctx.set(f"/jobs/{job_id}")
+    registry_job_token = registry_job_id_ctx.set(job_id)
     client_token = auth_client_ctx.set(job.client_id)
     heartbeat_stop = asyncio.Event()
     heartbeat_task = asyncio.create_task(_claim_heartbeat(job_id, worker_id, heartbeat_stop))
@@ -124,6 +126,7 @@ async def _process_claimed_job(job_id: str, worker_id: str) -> None:
         request_id_ctx.reset(request_token)
         request_method_ctx.reset(method_token)
         request_path_ctx.reset(path_token)
+        registry_job_id_ctx.reset(registry_job_token)
 
 
 async def _job_worker_loop(worker_id: str, stop_event: asyncio.Event) -> None:

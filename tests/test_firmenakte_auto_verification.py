@@ -1,0 +1,414 @@
+from __future__ import annotations
+
+import asyncio
+from copy import deepcopy
+from datetime import datetime, timezone
+import json
+import unittest
+from unittest.mock import patch
+
+import httpx
+
+from services.registry.firmenakte_auto_verification import (
+    AUTOMATIC_RESOLUTION_POLICY_ID,
+    run_automatic_firmenakte_verification,
+)
+from services.registry.firmenakte_client import FirmenakteClient
+from services.registry.schemas import ExtractedCompanyData
+from services.registry.reconciliation import automatic_firmenakte_eligibility, maybe_attach_registry_check
+from config.runtime import registry_job_id_ctx
+
+
+NOW = datetime(2026, 1, 2, tzinfo=timezone.utc)
+
+
+def company(fnr: str = "123456a", name: str = "Fictional Alpine GmbH", city: str = "Wien") -> dict:
+    return {
+        "fnr": fnr,
+        "name": name,
+        "legalForm": {"code": "GMBH", "text": "Gesellschaft mit beschränkter Haftung"},
+        "isActive": True,
+        "addresses": [{"street": "Testweg", "houseNumber": "1", "zipCode": "1010", "city": city, "country": "Österreich"}],
+        # These documented but disallowed sections must never escape.
+        "assignments": [{"person": "discard"}],
+        "persons": [{"name": "discard"}],
+        "ownership": [{"owner": "discard"}],
+        "latestKeyFigures": {"employees": 99},
+        "documents": [{"key": "discard"}],
+        "latitude": 1.0,
+        "hash": "discard",
+    }
+
+
+def client_for(handler):
+    http_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    return FirmenakteClient(api_key="fake-key", http_client=http_client, clock=lambda: NOW), http_client
+
+
+class AutomaticFirmenakteVerificationTests(unittest.TestCase):
+    @staticmethod
+    def corporate_payload(*, jurisdiction: str = "AT", target_id: str | None = "company-1") -> dict:
+        return {
+            "entities": [
+                {
+                    "id": "company-1",
+                    "type": "company",
+                    "name": "Fictional Alpine GmbH",
+                    "registration_number": None,
+                    "jurisdiction": jurisdiction,
+                    "address": "Wien",
+                }
+            ],
+            "relationships": [],
+            "graph": {"target_entity_id": target_id, "target_resolution_status": "resolved"},
+            "quality": {
+                "evidence_coverage": "complete",
+                "degraded_mode": False,
+                "ambiguity_flags": [],
+            },
+            "degraded_mode": False,
+            "ubo_analysis": {"unresolved_ambiguities": []},
+        }
+
+    def test_invalid_fnr_unique_exact_search_resolves_without_mutating_evidence(self):
+        requests: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            body = {"data": [company(fnr="619122z")], "pageNumber": 1, "pageSize": 100, "totalRecords": 1, "totalPages": 1}
+            return httpx.Response(200, headers={"content-type": "application/json"}, content=json.dumps(body))
+
+        client, http_client = client_for(handler)
+        extracted = ExtractedCompanyData(
+            company_name="Fictional Alpine GmbH",
+            registration_number="FN 6191222",
+            legal_form="GmbH",
+            seat="Wien",
+        )
+        original = deepcopy(extracted)
+        result = asyncio.run(run_automatic_firmenakte_verification(extracted, client))
+        asyncio.run(http_client.aclose())
+
+        self.assertEqual(extracted, original)
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(requests[0].url.path, "/api/v1/businesses")
+        self.assertEqual(requests[0].url.params["search"], "Fictional Alpine GmbH")
+        self.assertEqual(requests[0].url.params["pageSize"], "100")
+        self.assertEqual(requests[0].headers["user-agent"], "KYClarity/1.0")
+        self.assertEqual(requests[0].headers["accept"], "application/json")
+        self.assertEqual(requests[0].headers["x-api-key"], "fake-key")
+        self.assertTrue(result.unique_company_resolved)
+        self.assertEqual(result.resolution_policy_id, AUTOMATIC_RESOLUTION_POLICY_ID)
+        self.assertEqual(result.extracted_facts["registration_number"], "FN 6191222")
+        self.assertEqual(result.registry_observations["registration_number"], "619122z")
+        self.assertEqual(result.resolved_verified_facts["registration_number"], "619122z")
+        serialized = result.model_dump_json()
+        for forbidden in ("fake-key", "assignments", "persons", "ownership", "latestKeyFigures", "documents", "latitude", "hash"):
+            self.assertNotIn(forbidden, serialized)
+        registration_conflicts = [item for item in result.contradictions if item["normalized_field"] == "company.registration_number"]
+        self.assertEqual(registration_conflicts[0]["resolution_status"], "resolved_by_explicit_policy")
+        self.assertEqual(registration_conflicts[0]["reason_code"], AUTOMATIC_RESOLUTION_POLICY_ID)
+
+    def test_multiple_exact_candidates_are_ambiguous_with_one_request(self):
+        calls = 0
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal calls
+            calls += 1
+            body = {"data": [company("111111a"), company("222222b")], "pageNumber": 1, "pageSize": 100, "totalRecords": 2}
+            return httpx.Response(200, headers={"content-type": "application/json"}, json=body)
+
+        client, http_client = client_for(handler)
+        result = asyncio.run(run_automatic_firmenakte_verification(ExtractedCompanyData(company_name="Fictional Alpine GmbH"), client))
+        asyncio.run(http_client.aclose())
+        self.assertEqual(calls, 1)
+        self.assertFalse(result.unique_company_resolved)
+        self.assertTrue(result.manual_review_required)
+        self.assertEqual(result.resolution_reason, "identity_ambiguous_or_conflicting")
+
+    def test_fuzzy_only_and_conflicting_location_do_not_resolve(self):
+        for candidate in (company(name="Fictional Alp GmbH"), company(city="Graz")):
+            def handler(request: httpx.Request, item=candidate) -> httpx.Response:
+                return httpx.Response(200, headers={"content-type": "application/json"}, json={"data": [item], "pageNumber": 1, "pageSize": 100, "totalRecords": 1})
+
+            client, http_client = client_for(handler)
+            extracted = ExtractedCompanyData(company_name="Fictional Alpine GmbH", legal_form="GmbH", seat="Wien")
+            result = asyncio.run(run_automatic_firmenakte_verification(extracted, client))
+            asyncio.run(http_client.aclose())
+            self.assertFalse(result.unique_company_resolved)
+
+    def test_valid_fnr_agreement_uses_detail_only(self):
+        requests: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            return httpx.Response(200, headers={"content-type": "application/json"}, json=company())
+
+        client, http_client = client_for(handler)
+        extracted = ExtractedCompanyData(company_name="Fictional Alpine GmbH", registration_number="FN 123456 a")
+        result = asyncio.run(run_automatic_firmenakte_verification(extracted, client))
+        asyncio.run(http_client.aclose())
+        self.assertEqual([request.url.path for request in requests], ["/api/v1/businesses/123456a"])
+        self.assertTrue(result.unique_company_resolved)
+        self.assertEqual(result.provider_request_count, 1)
+
+    def test_rate_limit_does_not_retry_or_search(self):
+        calls = 0
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal calls
+            calls += 1
+            return httpx.Response(429, headers={"content-type": "application/json"}, json={"error": "synthetic"})
+
+        client, http_client = client_for(handler)
+        extracted = ExtractedCompanyData(company_name="Fictional Alpine GmbH", registration_number="123456a")
+        result = asyncio.run(run_automatic_firmenakte_verification(extracted, client))
+        asyncio.run(http_client.aclose())
+        self.assertEqual(calls, 1)
+        self.assertEqual(result.source_snapshot["failure_classification"], "rate_limited")
+        self.assertFalse(result.unique_company_resolved)
+
+    def test_incomplete_search_pagination_never_selects_candidate(self):
+        scenarios = (
+            ({"totalRecords": 2, "totalPages": 1}, "search_pagination_incomplete"),
+            ({"totalRecords": 1, "totalPages": 2}, "search_pagination_inconsistent"),
+            ({"totalRecords": 0, "totalPages": 0}, "search_pagination_inconsistent"),
+        )
+        for pagination, expected_reason in scenarios:
+            calls: list[str] = []
+
+            def handler(request: httpx.Request, metadata=pagination) -> httpx.Response:
+                calls.append(request.url.path)
+                body = {
+                    "data": [company()],
+                    "pageNumber": 1,
+                    "pageSize": 100,
+                    **metadata,
+                }
+                return httpx.Response(200, headers={"content-type": "application/json"}, json=body)
+
+            client, http_client = client_for(handler)
+            result = asyncio.run(
+                run_automatic_firmenakte_verification(
+                    ExtractedCompanyData(company_name="Fictional Alpine GmbH"), client
+                )
+            )
+            asyncio.run(http_client.aclose())
+            self.assertEqual(calls, ["/api/v1/businesses"])
+            self.assertFalse(result.unique_company_resolved)
+            self.assertTrue(result.manual_review_required)
+            self.assertEqual(result.provider_request_count, 1)
+            self.assertEqual(result.resolution_reason, expected_reason)
+            self.assertEqual(result.registry_observations, {})
+
+    def test_missing_required_pagination_is_unresolved_without_second_call(self):
+        calls = 0
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal calls
+            calls += 1
+            return httpx.Response(
+                200,
+                headers={"content-type": "application/json"},
+                json={"data": [company()], "pageNumber": 1, "pageSize": 100},
+            )
+
+        client, http_client = client_for(handler)
+        result = asyncio.run(
+            run_automatic_firmenakte_verification(
+                ExtractedCompanyData(company_name="Fictional Alpine GmbH"), client
+            )
+        )
+        asyncio.run(http_client.aclose())
+        self.assertEqual(calls, 1)
+        self.assertFalse(result.unique_company_resolved)
+        self.assertTrue(result.manual_review_required)
+        self.assertEqual(result.resolution_reason, "search_unavailable")
+
+    def test_full_page_of_100_is_complete_but_101_total_is_not(self):
+        rows = [company(fnr=f"{100000 + index}a", name=f"Synthetic Company {index} GmbH") for index in range(100)]
+        for total_records, expected_complete in ((100, True), (101, False)):
+            def handler(request: httpx.Request, total=total_records) -> httpx.Response:
+                return httpx.Response(
+                    200,
+                    headers={"content-type": "application/json"},
+                    json={
+                        "data": rows,
+                        "pageNumber": 1,
+                        "pageSize": 100,
+                        "totalRecords": total,
+                        "totalPages": 1 if total == 100 else 2,
+                    },
+                )
+
+            client, http_client = client_for(handler)
+            search = asyncio.run(client.search_companies("Synthetic Company"))
+            asyncio.run(http_client.aclose())
+            self.assertEqual(search.result_set_complete, expected_complete)
+            self.assertEqual(len(search.candidates), 100 if expected_complete else 0)
+
+    def test_missing_client_is_nonfatal_and_makes_no_request(self):
+        result = asyncio.run(
+            run_automatic_firmenakte_verification(
+                ExtractedCompanyData(company_name="Fictional Alpine GmbH"), None
+            )
+        )
+        self.assertFalse(result.registry_check_available)
+        self.assertEqual(result.provider_request_count, 0)
+        self.assertEqual(result.source_snapshot["failure_classification"], "not_configured")
+
+    def test_feature_or_provider_disabled_makes_zero_requests(self):
+        for auto_enabled, provider_enabled in ((False, True), (True, False)):
+            calls = 0
+
+            def handler(request: httpx.Request) -> httpx.Response:
+                nonlocal calls
+                calls += 1
+                raise AssertionError("transport must not be called")
+
+            client, http_client = client_for(handler)
+            with patch("services.registry.reconciliation.ENABLE_AT_REGISTRY_AUTO_ENRICHMENT", auto_enabled), patch(
+                "services.registry.reconciliation.ENABLE_AT_REGISTRY_CHECK", True
+            ), patch("services.registry.reconciliation.ENABLE_FIRMENAKTE_PROVIDER", provider_enabled), patch(
+                "services.registry.reconciliation.AT_REGISTRY_PROVIDER", "firmenakte"
+            ):
+                payload = asyncio.run(maybe_attach_registry_check(self.corporate_payload(), firmenakte_client=client))
+            asyncio.run(http_client.aclose())
+            self.assertEqual(calls, 0)
+            self.assertNotIn("registry_check", payload)
+
+    def test_non_austrian_or_unresolved_target_makes_zero_requests(self):
+        for payload in (self.corporate_payload(jurisdiction="DE"), self.corporate_payload(target_id=None)):
+            calls = 0
+
+            def handler(request: httpx.Request) -> httpx.Response:
+                nonlocal calls
+                calls += 1
+                raise AssertionError("transport must not be called")
+
+            client, http_client = client_for(handler)
+            with patch("services.registry.reconciliation.ENABLE_AT_REGISTRY_AUTO_ENRICHMENT", True), patch(
+                "services.registry.reconciliation.ENABLE_AT_REGISTRY_CHECK", True
+            ), patch("services.registry.reconciliation.ENABLE_FIRMENAKTE_PROVIDER", True), patch(
+                "services.registry.reconciliation.AT_REGISTRY_PROVIDER", "firmenakte"
+            ):
+                result_payload = asyncio.run(maybe_attach_registry_check(payload, firmenakte_client=client))
+            asyncio.run(http_client.aclose())
+            self.assertEqual(calls, 0)
+            self.assertNotIn("registry_check", result_payload)
+
+    def test_ineligible_results_touch_neither_transport_credential_nor_marker(self):
+        cases = []
+
+        def add(name: str, mutate) -> None:
+            payload = self.corporate_payload()
+            mutate(payload)
+            cases.append((name, payload))
+
+        add("status_unresolved", lambda p: p["graph"].update(target_resolution_status="unresolved"))
+        add("status_ambiguous", lambda p: p["graph"].update(target_resolution_status="ambiguous"))
+        add("missing_target_id", lambda p: p["graph"].update(target_entity_id=None))
+        add("unknown_target_id", lambda p: p["graph"].update(target_entity_id="missing"))
+        add("duplicate_target_id", lambda p: p["entities"].append(dict(p["entities"][0])))
+        add("foundation", lambda p: p["entities"][0].update(type="foundation"))
+        add("person", lambda p: p["entities"][0].update(type="person"))
+        add("other_type", lambda p: p["entities"][0].update(type="association"))
+        add("partial", lambda p: p["quality"].update(evidence_coverage="partial"))
+        add("top_level_partial", lambda p: p.update(partial=True))
+        add("processing_errors", lambda p: p.update(processing_errors=[{"type": "synthetic"}]))
+        add("missing_coverage", lambda p: p["quality"].pop("evidence_coverage"))
+        add("top_degraded", lambda p: p.update(degraded_mode=True))
+        add("quality_degraded", lambda p: p["quality"].update(degraded_mode=True))
+        add("target_ambiguity", lambda p: p["quality"]["ambiguity_flags"].append("target_entity:ambiguous"))
+        add("unresolved_target_ambiguity", lambda p: p["ubo_analysis"]["unresolved_ambiguities"].append("target_entity:ambiguous"))
+        add("missing_identity", lambda p: p["entities"][0].update(name=None, registration_number=None))
+        add("non_austrian", lambda p: p["entities"][0].update(jurisdiction="DE"))
+
+        class MarkerStore:
+            def get(self, key: str):
+                raise AssertionError("ineligible result must not read an idempotency marker")
+
+            def set_with_ttl(self, key: str, value: object, ttl_seconds: float) -> None:
+                raise AssertionError("ineligible result must not write an idempotency marker")
+
+        for name, payload in cases:
+            calls = 0
+
+            def handler(request: httpx.Request) -> httpx.Response:
+                nonlocal calls
+                calls += 1
+                raise AssertionError("ineligible result must not call transport")
+
+            client, http_client = client_for(handler)
+            token = registry_job_id_ctx.set(f"job-{name}")
+            try:
+                with patch("services.registry.reconciliation.ENABLE_AT_REGISTRY_AUTO_ENRICHMENT", True), patch(
+                    "services.registry.reconciliation.ENABLE_AT_REGISTRY_CHECK", True
+                ), patch("services.registry.reconciliation.ENABLE_FIRMENAKTE_PROVIDER", True), patch(
+                    "services.registry.reconciliation.AT_REGISTRY_PROVIDER", "firmenakte"
+                ), patch(
+                    "services.registry.reconciliation.get_runtime_state_store", return_value=MarkerStore()
+                ), patch(
+                    "services.registry.reconciliation.FirmenakteClient.from_environment",
+                    side_effect=AssertionError("ineligible result must not access credentials"),
+                ):
+                    result_payload = asyncio.run(
+                        maybe_attach_registry_check(payload, firmenakte_client=client)
+                    )
+            finally:
+                registry_job_id_ctx.reset(token)
+                asyncio.run(http_client.aclose())
+            self.assertEqual(calls, 0, name)
+            self.assertNotIn("registry_check", result_payload, name)
+
+    def test_worker_and_synchronous_contexts_share_eligibility_function(self):
+        payload = self.corporate_payload()
+        decisions = []
+        for job_id in ("sync-job", "worker-job"):
+            token = registry_job_id_ctx.set(job_id)
+            try:
+                extracted, reason = automatic_firmenakte_eligibility(deepcopy(payload))
+                decisions.append((extracted.model_dump() if extracted else None, reason))
+            finally:
+                registry_job_id_ctx.reset(token)
+        self.assertEqual(decisions[0], decisions[1])
+        self.assertEqual(decisions[0][1], "eligible")
+
+    def test_same_job_and_target_reuses_minimized_result(self):
+        calls = 0
+        state: dict[str, object] = {}
+
+        class Store:
+            def get(self, key: str):
+                return state.get(key)
+
+            def set_with_ttl(self, key: str, value: object, ttl_seconds: float) -> None:
+                state[key] = value
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal calls
+            calls += 1
+            return httpx.Response(200, headers={"content-type": "application/json"}, json={"data": [company()], "pageNumber": 1, "pageSize": 100, "totalRecords": 1})
+
+        client, http_client = client_for(handler)
+        token = registry_job_id_ctx.set("synthetic-job")
+        try:
+            flags = (
+                patch("services.registry.reconciliation.ENABLE_AT_REGISTRY_AUTO_ENRICHMENT", True),
+                patch("services.registry.reconciliation.ENABLE_AT_REGISTRY_CHECK", True),
+                patch("services.registry.reconciliation.ENABLE_FIRMENAKTE_PROVIDER", True),
+                patch("services.registry.reconciliation.AT_REGISTRY_PROVIDER", "firmenakte"),
+                patch("services.registry.reconciliation.get_runtime_state_store", return_value=Store()),
+            )
+            with flags[0], flags[1], flags[2], flags[3], flags[4]:
+                first = asyncio.run(maybe_attach_registry_check(self.corporate_payload(), firmenakte_client=client))
+                second = asyncio.run(maybe_attach_registry_check(self.corporate_payload(), firmenakte_client=client))
+        finally:
+            registry_job_id_ctx.reset(token)
+            asyncio.run(http_client.aclose())
+        self.assertEqual(calls, 1)
+        self.assertEqual(first["registry_check"], second["registry_check"])
+
+
+if __name__ == "__main__":
+    unittest.main()

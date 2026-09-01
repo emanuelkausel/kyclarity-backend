@@ -26,6 +26,7 @@ from config.runtime import (
     request_id_ctx,
     request_method_ctx,
     request_path_ctx,
+    registry_job_id_ctx,
 )
 from domain.logging_utils import get_request_id_from_state, log_event, public_error_details
 from domain.privacy import clear_uploaded_file_payloads
@@ -116,6 +117,7 @@ async def process_extraction_job(job_id: str, file_payloads: list[UploadedFilePa
     request_token = request_id_ctx.set(request_id)
     method_token = request_method_ctx.set("JOB")
     path_token = request_path_ctx.set(f"/jobs/{job_id}")
+    registry_job_token = registry_job_id_ctx.set(job_id)
     job = load_job(job_id)
     if job is None:
         clear_uploaded_file_payloads(file_payloads)
@@ -166,6 +168,7 @@ async def process_extraction_job(job_id: str, file_payloads: list[UploadedFilePa
         request_id_ctx.reset(request_token)
         request_method_ctx.reset(method_token)
         request_path_ctx.reset(path_token)
+        registry_job_id_ctx.reset(registry_job_token)
 
 
 async def create_job(request: Request, files: list[UploadFile]):
