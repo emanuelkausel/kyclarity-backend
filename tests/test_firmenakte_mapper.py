@@ -34,6 +34,62 @@ def complete_payload(*, is_active: bool = True, assignments: list[dict[str, obje
     }
 
 
+def confirmed_production_shape_payload() -> dict[str, object]:
+    """Synthetic projection of the confirmed production response structure."""
+
+    payload = complete_payload(
+        assignments=[
+            {
+                "person": "synthetic-unmapped-person-shape",
+                "functionCode": {"value": "synthetic-unmapped-function"},
+            }
+        ]
+    )
+    payload["legalForm"] = {
+        "code": "GMBH",
+        "createdAt": "2031-01-01T00:00:00Z",
+        "updatedAt": "2031-01-02T00:00:00Z",
+        "text": "Gesellschaft mit beschränkter Haftung",
+    }
+    payload["addresses"] = [
+        {
+            "id": 7001,
+            "fnr": "987654z",
+            "createdAt": "2031-01-01T00:00:00Z",
+            "updatedAt": "2031-01-02T00:00:00Z",
+            "street": "Musterweg",
+            "houseNumber": "7",
+            "zipCode": "9999",
+            "city": "Fiktivtal",
+            "country": "Österreich",
+            "hash": "synthetic-address-hash",
+            "latitude": 0.0,
+            "longitude": 0.0,
+            "futureAdministrativeField": "synthetic-unmapped-address-value",
+        }
+    ]
+    payload.update(
+        {
+            "euid": "synthetic-euid",
+            "purpose": "Synthetic unmapped purpose",
+            "court": {"name": "Synthetic unmapped court"},
+            "createdAt": "2031-01-01T00:00:00Z",
+            "updatedAt": "2031-01-02T00:00:00Z",
+            "isScheinunternehmen": False,
+            "scheinunternehmenKundmachungen": [{"id": "synthetic-notice"}],
+            "gisaLicenses": [{"id": "synthetic-gisa"}],
+            "legalRecords": [{"id": "synthetic-record"}],
+            "documents": [{"id": "synthetic-document"}],
+            "parsedJahresabschluesse": [{"amount": "synthetic-financial"}],
+            "latestKeyFigures": {"employees": 7},
+            "oenaces": ["synthetic-oenace"],
+            "edikte": [{"id": "synthetic-edict"}],
+            "futureTopLevelSection": {"value": "synthetic-future-value"},
+        }
+    )
+    return payload
+
+
 def observations_by_field(snapshot: object) -> dict[str, list[object]]:
     result: dict[str, list[object]] = {}
     for item in snapshot.observations:
@@ -98,7 +154,7 @@ class FirmenakteOfficialContractTests(unittest.TestCase):
         self.assertIn("Musterweg", address.display_value)
         self.assertNotIn("Nebenweg", address.display_value)
 
-    def test_assignments_are_validated_but_not_mapped_without_current_role_semantics(self):
+    def test_assignments_are_discarded_without_current_role_semantics(self):
         payload = complete_payload(
             assignments=[
                 {
@@ -164,8 +220,9 @@ class FirmenakteOfficialContractTests(unittest.TestCase):
     def test_generated_dto_schema_uses_official_field_aliases_and_types(self):
         schema = FirmenakteBusinessDetailDTO.model_json_schema(by_alias=True)
         properties = schema["properties"]
-        expected = {"fnr", "name", "legalForm", "lastCrawledAt", "isActive", "addresses", "assignments"}
+        expected = {"fnr", "name", "legalForm", "lastCrawledAt", "isActive", "addresses"}
         self.assertTrue(expected.issubset(properties))
+        self.assertNotIn("assignments", properties)
         self.assertEqual(properties["isActive"]["anyOf"][0]["type"], "boolean")
         self.assertEqual(properties["addresses"]["type"], "array")
 
@@ -190,8 +247,11 @@ class FirmenakteStrictnessAndFailureTests(unittest.TestCase):
             lambda payload: payload.update({"isActive": "true"}),
             lambda payload: payload.update({"addresses": "not-an-array"}),
             lambda payload: payload.update({"legalForm": {"code": "GMBH"}}),
+            lambda payload: payload.update({"legalForm": {"code": {"bad": "type"}, "text": "Fiktiv"}}),
+            lambda payload: payload.update(
+                {"addresses": [{"street": "Musterweg", "houseNumber": {"bad": "type"}}]}
+            ),
             lambda payload: payload.update({"lastCrawledAt": "not-a-date"}),
-            lambda payload: payload.update({"assignments": [{"person": "not-an-object"}]}),
         )
         for mutate in mutations:
             with self.subTest(mutation=mutate):
@@ -202,6 +262,45 @@ class FirmenakteStrictnessAndFailureTests(unittest.TestCase):
                 )
                 self.assertEqual(snapshot.failure_classification, "invalid_response")
                 self.assertEqual(snapshot.observations, ())
+
+    def test_confirmed_production_shape_is_projected_without_retention(self):
+        payload = confirmed_production_shape_payload()
+        before = copy.deepcopy(payload)
+        snapshot = map_firmenakte_response(
+            payload,
+            retrieved_at=RETRIEVED_AT,
+            subject_entity_reference="synthetic-subject",
+        )
+        fields = observations_by_field(snapshot)
+        serialized = snapshot.model_dump_json()
+
+        self.assertEqual(snapshot.availability, AvailabilityStatus.AVAILABLE)
+        self.assertEqual(
+            fields["company.registered_address"][0].display_value,
+            "Musterweg 7, 9999 Fiktivtal, Österreich",
+        )
+        self.assertEqual(fields["company.legal_form"][0].normalized_value, "gmbh")
+        self.assertEqual(payload, before)
+        self.assertFalse(hasattr(snapshot, "raw_response"))
+        self.assertFalse(hasattr(snapshot, "provider_payload"))
+        for discarded in (
+            "createdAt",
+            "updatedAt",
+            "synthetic-address-hash",
+            "latitude",
+            "longitude",
+            "futureAdministrativeField",
+            "assignments",
+            "synthetic-unmapped-person-shape",
+            "synthetic-financial",
+            "synthetic-document",
+            "synthetic-gisa",
+            "synthetic-euid",
+            "Synthetic unmapped court",
+            "Synthetic unmapped purpose",
+            "synthetic-future-value",
+        ):
+            self.assertNotIn(discarded, serialized)
 
     def test_unmapped_official_and_unknown_fields_are_ignored_not_retained(self):
         payload = complete_payload()

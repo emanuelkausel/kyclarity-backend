@@ -4,17 +4,17 @@ Contract trace (accessed 2026-09-01):
 - https://docs.firmenakte.at/openapi.json — ``UnternehmensScreener API``,
   OpenAPI 3.0.1, version ``v1``.
 - ``GET /api/v1/businesses/{fnr}`` with ``BusinessDetailResponse``.
-- Components used here: ``LegalForm``, ``Address``,
-  ``BusinessAssignmentDetailResponse``, ``PersonResponse``, ``ApiError`` and
+- Components used here: ``LegalForm``, ``Address``, ``ApiError`` and
   ``ProblemDetails``.
 
 Mapped fields are fnr, name, legalForm, isActive, the first address, and
-lastCrawledAt. Assignments are validated but deliberately not mapped: the
-documented detail array contains current and historic functions and supplies no
-safe current-role discriminator. Financial, ownership, document, GISA, Edikt
-and other response fields are ignored and never retained.
+lastCrawledAt. An explicit projection discards assignments before validation:
+the documented detail array contains current and historic functions and
+supplies no safe current-role discriminator. Financial, ownership, document,
+GISA, Edikt and other response fields are also ignored and never retained.
 
-This module performs no HTTP requests and has no production integration.
+This module performs no HTTP requests; transport remains isolated in the
+Firmenakte client.
 """
 
 from __future__ import annotations
@@ -64,24 +64,6 @@ class FirmenakteAddressDTO(_FirmenakteDTO):
     country: str | None = Field(default=None, min_length=1, max_length=120)
 
 
-class FirmenaktePersonDTO(_FirmenakteDTO):
-    id: str | None = Field(default=None, min_length=1, max_length=300)
-    first_name: str | None = Field(default=None, alias="firstName", min_length=1, max_length=160)
-    last_name: str | None = Field(default=None, alias="lastName", min_length=1, max_length=160)
-    birth_date: str | None = Field(default=None, alias="birthDate", min_length=1, max_length=32)
-    title_prefix: str | None = Field(default=None, alias="titlePrefix", min_length=1, max_length=80)
-    title_suffix: str | None = Field(default=None, alias="titleSuffix", min_length=1, max_length=80)
-
-
-class FirmenakteAssignmentDTO(_FirmenakteDTO):
-    fnr: str | None = Field(default=None, min_length=1, max_length=32)
-    vnr: str | None = Field(default=None, min_length=1, max_length=32)
-    pnr: str | None = Field(default=None, min_length=1, max_length=32)
-    person_id: str | None = Field(default=None, alias="personId", min_length=1, max_length=300)
-    function_code: str | None = Field(default=None, alias="functionCode", min_length=1, max_length=40)
-    person: FirmenaktePersonDTO | None = None
-
-
 class FirmenakteBusinessDetailDTO(_FirmenakteDTO):
     """Allowlisted projection of the official ``BusinessDetailResponse``."""
 
@@ -91,7 +73,6 @@ class FirmenakteBusinessDetailDTO(_FirmenakteDTO):
     last_crawled_at: datetime | None = Field(default=None, alias="lastCrawledAt")
     is_active: bool | None = Field(default=None, alias="isActive", strict=True)
     addresses: tuple[FirmenakteAddressDTO, ...] = ()
-    assignments: tuple[FirmenakteAssignmentDTO, ...] = ()
 
     @field_validator("last_crawled_at")
     @classmethod
@@ -99,6 +80,47 @@ class FirmenakteBusinessDetailDTO(_FirmenakteDTO):
         if value is not None and (value.tzinfo is None or value.utcoffset() is None):
             raise ValueError("lastCrawledAt must be timezone-aware")
         return value
+
+
+def _project_business_detail(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Copy only mapped fields so unrelated provider sections cannot be retained."""
+
+    projected = {
+        key: payload[key]
+        for key in ("fnr", "name", "lastCrawledAt", "isActive")
+        if key in payload
+    }
+
+    legal_form = payload.get("legalForm")
+    if isinstance(legal_form, Mapping):
+        projected["legalForm"] = {
+            key: legal_form[key]
+            for key in ("code", "text")
+            if key in legal_form
+        }
+    elif "legalForm" in payload:
+        # Preserve invalid container types so strict DTO validation rejects
+        # them instead of silently treating malformed mapped data as absent.
+        projected["legalForm"] = legal_form
+
+    addresses = payload.get("addresses")
+    if isinstance(addresses, (list, tuple)):
+        projected_addresses: list[Any] = []
+        for address in addresses:
+            if isinstance(address, Mapping):
+                projected_addresses.append(
+                    {
+                        key: address[key]
+                        for key in ("street", "houseNumber", "zipCode", "city", "country")
+                        if key in address
+                    }
+                )
+            else:
+                projected_addresses.append(address)
+        projected["addresses"] = projected_addresses
+    elif "addresses" in payload:
+        projected["addresses"] = addresses
+    return projected
 
 
 class FirmenakteApiErrorDTO(_FirmenakteDTO):
@@ -362,7 +384,7 @@ def map_firmenakte_response(
             failure_classification="incomplete_identity",
         )
     try:
-        company = FirmenakteBusinessDetailDTO.model_validate(payload)
+        company = FirmenakteBusinessDetailDTO.model_validate(_project_business_detail(payload))
     except ValidationError:
         return _failure_snapshot(
             retrieved_at=retrieved_at,
