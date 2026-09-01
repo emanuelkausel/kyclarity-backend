@@ -65,10 +65,37 @@ class PublicRegistryContractTests(unittest.TestCase):
         serialized = job.model_dump(mode="json")
         self.assertEqual(serialized["result"]["registry_check"]["resolution_policy_id"], "firmenakte_unique_exact_identity_v1")
         self.assertEqual(serialized["result"]["corporate_result"]["registry_check"], serialized["result"]["registry_check"])
+        statuses = {
+            item["normalized_field"]: item["resolution_status"]
+            for item in serialized["result"]["registry_check"]["contradictions"]
+        }
+        self.assertEqual(statuses["company.registration_number"], "resolved_by_explicit_policy")
+        self.assertEqual(statuses["company.registered_address"], "no_action_required")
+        self.assertEqual(statuses["company.status"], "no_action_required")
+
+        mixed_payload = serialized
+        mixed_payload["result"]["document_result_type"] = "mixed"
+        mixed_payload["result"].pop("registry_check")
+        mixed = JobStatusResponse.model_validate(mixed_payload).model_dump(mode="json", exclude_none=True)
+        mixed_statuses = {
+            item["normalized_field"]: item["resolution_status"]
+            for item in mixed["result"]["corporate_result"]["registry_check"]["contradictions"]
+        }
+        self.assertEqual(mixed_statuses, statuses)
         legacy = completed_job_example(registry_check=None)
         legacy_serialized = legacy.model_dump(mode="json", exclude_none=True)
         self.assertNotIn("registry_check", legacy_serialized["result"])
         JobStatusResponse.model_validate(legacy_serialized)
+
+    def test_provider_only_contract_entries_are_closed_without_overwriting_extraction(self):
+        serialized = resolved_corrected_registry_example().model_dump(mode="json", exclude_none=True)
+        closed = {"resolved_by_explicit_policy", "no_action_required"}
+        self.assertFalse(serialized["manual_review_required"])
+        self.assertTrue(all(item["resolution_status"] in closed for item in serialized["contradictions"]))
+        self.assertNotIn("status", serialized["extracted_facts"])
+        self.assertNotIn("address_or_seat", serialized["extracted_facts"])
+        self.assertIn("status", serialized["registry_observations"])
+        self.assertIn("address_or_seat", serialized["registry_observations"])
 
     def test_all_synthetic_contract_examples_validate(self):
         for result in (

@@ -39,6 +39,15 @@ automatic checks, and non-corporate results may omit both locations.
   resolved facts retain the extracted view, and manual review is true. Policy
   id is null because the resolution policy was not applied.
 
+A `missing_from_one_source` comparison remains explicitly single-source. After
+unique identity resolution, an observation supplied only by Firmenakte is
+informational: it uses `resolution_status=no_action_required`,
+`recommended_escalation=no_action_required`, and
+`reason_code=provider_only_observation`. It is not an agreement, correction, or
+document-extracted fact. Document-only or directionally uncertain missing
+evidence remains unresolved. Other unresolved comparisons continue to require
+manual review independently of identity resolution.
+
 The fact layers contain only `company_name`, `registration_number`,
 `legal_form`, `status`, and `address_or_seat`. Every field is nullable and may
 also be absent in older stored jobs. Unknown future resolution reasons must be

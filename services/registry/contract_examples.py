@@ -83,7 +83,33 @@ def resolved_corrected_registry_example() -> RegistryCheckResult:
                     "resolution_status": "resolved_by_explicit_policy",
                     "reason_code": "firmenakte_unique_exact_identity_v1",
                     "recommended_escalation": "no_action_required",
-                }
+                },
+                {
+                    "normalized_field": "company.registered_address",
+                    "observation_references": ["synthetic-address-observation"],
+                    "source_authorities": [
+                        {"source_id": "firmenakte_at", "authority": "commercial"}
+                    ],
+                    "comparison_type": "missing_from_one_source",
+                    "materiality": "informational",
+                    "temporal_relationship": "unknown",
+                    "resolution_status": "no_action_required",
+                    "reason_code": "provider_only_observation",
+                    "recommended_escalation": "no_action_required",
+                },
+                {
+                    "normalized_field": "company.status",
+                    "observation_references": ["synthetic-status-observation"],
+                    "source_authorities": [
+                        {"source_id": "firmenakte_at", "authority": "commercial"}
+                    ],
+                    "comparison_type": "missing_from_one_source",
+                    "materiality": "informational",
+                    "temporal_relationship": "unknown",
+                    "resolution_status": "no_action_required",
+                    "reason_code": "provider_only_observation",
+                    "recommended_escalation": "no_action_required",
+                },
             ],
             "automatic_verification_attempted": True,
             "unique_company_resolved": True,
@@ -91,7 +117,6 @@ def resolved_corrected_registry_example() -> RegistryCheckResult:
                 "company_name": "Nordstern Beispieltechnik GmbH",
                 "registration_number": "FN 6543212",
                 "legal_form": "GmbH",
-                "address_or_seat": "Wien",
             },
             "registry_observations": {
                 "company_name": "Nordstern Beispieltechnik GmbH",

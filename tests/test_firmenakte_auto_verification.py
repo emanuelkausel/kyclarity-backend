@@ -11,10 +11,14 @@ import httpx
 
 from services.registry.firmenakte_auto_verification import (
     AUTOMATIC_RESOLUTION_POLICY_ID,
+    _apply_resolution_policies,
     _candidate_conflicts,
+    _decorate,
     run_automatic_firmenakte_verification,
 )
 from services.registry.firmenakte_client import FirmenakteClient
+from services.registry.firmenakte_integration import reconcile_firmenakte_snapshot
+from services.registry.firmenakte_mapper import map_firmenakte_response
 from services.registry.schemas import ExtractedCompanyData
 from services.registry.reconciliation import automatic_firmenakte_eligibility, maybe_attach_registry_check
 from config.runtime import registry_job_id_ctx
@@ -112,14 +116,15 @@ class AutomaticFirmenakteVerificationTests(unittest.TestCase):
 
     def test_provider_legal_form_text_can_match_when_code_does_not(self):
         requests: list[httpx.Request] = []
+        candidate = company(fnr="654321z")
+        candidate["legalForm"] = {
+            "code": "SYNTHETIC-OPAQUE-CODE",
+            "text": "Gesellschaft mit beschränkter Haftung",
+        }
+        original_candidate = deepcopy(candidate)
 
         def handler(request: httpx.Request) -> httpx.Response:
             requests.append(request)
-            candidate = company(fnr="654321z")
-            candidate["legalForm"] = {
-                "code": "SYNTHETIC-OPAQUE-CODE",
-                "text": "Gesellschaft mit beschränkter Haftung",
-            }
             return httpx.Response(
                 200,
                 headers={"content-type": "application/json"},
@@ -143,12 +148,114 @@ class AutomaticFirmenakteVerificationTests(unittest.TestCase):
         asyncio.run(http_client.aclose())
 
         self.assertEqual(extracted, original)
+        self.assertEqual(candidate, original_candidate)
         self.assertEqual([request.url.path for request in requests], ["/api/v1/businesses"])
         self.assertEqual(result.provider_request_count, 1)
         self.assertTrue(result.unique_company_resolved)
         self.assertEqual(result.resolution_reason, "unique_exact_name_no_identity_conflict")
         legal_comparisons = [item for item in result.field_comparisons if item.field_name == "legal_form"]
         self.assertEqual(legal_comparisons[0].status, "confirmed")
+        minimized = {
+            item["normalized_field"]: item
+            for item in result.contradictions
+        }
+        for field in ("company.registered_address", "company.status"):
+            self.assertEqual(minimized[field]["comparison_type"], "missing_from_one_source")
+            self.assertEqual(minimized[field]["materiality"], "informational")
+            self.assertEqual(minimized[field]["resolution_status"], "no_action_required")
+            self.assertEqual(minimized[field]["recommended_escalation"], "no_action_required")
+            self.assertEqual(minimized[field]["reason_code"], "provider_only_observation")
+        self.assertFalse(result.manual_review_required)
+        self.assertNotIn("status", result.extracted_facts.model_dump(exclude_none=True))
+        self.assertNotIn("address_or_seat", result.extracted_facts.model_dump(exclude_none=True))
+        self.assertEqual(result.registry_observations["status"], "active")
+        self.assertIsNotNone(result.registry_observations["address_or_seat"])
+
+    def test_document_only_and_genuine_mismatch_remain_open(self):
+        scenarios = (
+            (None, "active", "missing_from_one_source"),
+            (True, "inactive", "value_mismatch"),
+        )
+        for provider_active, extracted_status, comparison_type in scenarios:
+            with self.subTest(comparison_type=comparison_type):
+                calls = 0
+
+                def handler(request: httpx.Request) -> httpx.Response:
+                    nonlocal calls
+                    calls += 1
+                    candidate = company(fnr="654321z")
+                    candidate["isActive"] = provider_active
+                    return httpx.Response(
+                        200,
+                        headers={"content-type": "application/json"},
+                        json={
+                            "data": [candidate], "pageNumber": 1, "pageSize": 100,
+                            "totalRecords": 1, "totalPages": 1,
+                        },
+                    )
+
+                client, http_client = client_for(handler)
+                result = asyncio.run(
+                    run_automatic_firmenakte_verification(
+                        ExtractedCompanyData(
+                            company_name="Fictional Alpine GmbH",
+                            registration_number="FN 6543212",
+                            legal_form="GmbH",
+                            status=extracted_status,
+                        ),
+                        client,
+                    )
+                )
+                asyncio.run(http_client.aclose())
+
+                status_items = [
+                    item for item in result.contradictions
+                    if item["normalized_field"] == "company.status"
+                ]
+                self.assertEqual(calls, 1)
+                self.assertTrue(result.unique_company_resolved)
+                self.assertTrue(result.manual_review_required)
+                self.assertEqual(status_items[0]["comparison_type"], comparison_type)
+                self.assertEqual(status_items[0]["resolution_status"], "unresolved")
+
+    def test_unknown_missing_evidence_direction_remains_unresolved(self):
+        contradiction = {
+            "normalized_field": "company.status",
+            "observation_references": ("synthetic-observation",),
+            "source_authorities": ({"source_id": "unknown-source", "authority": "unknown"},),
+            "comparison_type": "missing_from_one_source",
+            "materiality": "review",
+            "temporal_relationship": "unknown",
+            "resolution_status": "unresolved",
+            "reason_code": "field_not_observed",
+            "recommended_escalation": "manual_review_recommended",
+        }
+        resolved = _apply_resolution_policies((contradiction,), identity_resolved=True)
+        self.assertEqual(resolved[0]["resolution_status"], "unresolved")
+        self.assertEqual(resolved[0]["reason_code"], "field_not_observed")
+
+    def test_resolution_decoration_does_not_mutate_provider_snapshot(self):
+        extracted = ExtractedCompanyData(
+            company_name="Fictional Alpine GmbH",
+            registration_number="FN 6543212",
+            legal_form="GmbH",
+        )
+        snapshot = map_firmenakte_response(
+            company(fnr="654321z"),
+            retrieved_at=NOW,
+            subject_entity_reference="synthetic-subject",
+        )
+        before = snapshot.model_dump(mode="json")
+        reconciled = reconcile_firmenakte_snapshot(extracted, snapshot)
+        decorated = _decorate(
+            reconciled,
+            extracted,
+            request_count=1,
+            resolved=True,
+            reason="unique_exact_name_no_identity_conflict",
+        )
+        self.assertEqual(snapshot.model_dump(mode="json"), before)
+        self.assertFalse(decorated.manual_review_required)
 
     def test_candidate_legal_form_alternatives_are_fail_closed(self):
         extracted = ExtractedCompanyData(company_name="Fictional Alpine GmbH", legal_form="GmbH")

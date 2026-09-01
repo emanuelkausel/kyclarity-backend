@@ -8,6 +8,7 @@ from typing import Any, Mapping
 from domain.source_provenance import (
     ComparisonType,
     EscalationCategory,
+    Materiality,
     ResolutionStatus,
 )
 from services.registry.firmenakte_client import (
@@ -19,7 +20,7 @@ from services.registry.firmenakte_integration import (
     reconcile_firmenakte_snapshot,
     unavailable_firmenakte_snapshot,
 )
-from services.registry.firmenakte_mapper import map_firmenakte_response
+from services.registry.firmenakte_mapper import FIRMENAKTE_SOURCE_ID, map_firmenakte_response
 from services.registry.matching import (
     firmenakte_legal_form_equivalent,
     normalize_company_name,
@@ -30,6 +31,10 @@ from services.registry.schemas import ExtractedCompanyData, RegistryCheckResult
 
 AUTOMATIC_RESOLUTION_POLICY_ID = "firmenakte_unique_exact_identity_v1"
 MAX_REQUESTS_PER_TARGET = 2
+_CLOSED_RESOLUTION_STATUSES = {
+    ResolutionStatus.NO_ACTION_REQUIRED.value,
+    ResolutionStatus.RESOLVED_BY_POLICY.value,
+}
 
 
 def _facts(extracted: ExtractedCompanyData) -> dict[str, str | None]:
@@ -87,6 +92,66 @@ def _unique_exact_candidate(
     return exact[0] if len(exact) == 1 else None
 
 
+def _source_ids(contradiction: Mapping[str, Any]) -> set[str]:
+    """Return only validated provenance source ids; malformed entries fail closed."""
+
+    authorities = contradiction.get("source_authorities")
+    if not isinstance(authorities, (list, tuple)) or not authorities:
+        return set()
+    source_ids: set[str] = set()
+    for authority in authorities:
+        source_id = (
+            authority.get("source_id")
+            if isinstance(authority, Mapping)
+            else getattr(authority, "source_id", None)
+        )
+        if not isinstance(source_id, str) or not source_id:
+            return set()
+        source_ids.add(source_id)
+    return source_ids
+
+
+def _apply_resolution_policies(
+    contradictions: tuple[Any, ...], *, identity_resolved: bool
+) -> tuple[dict[str, Any], ...]:
+    """Apply narrow field and provenance-direction policies to automatic results."""
+
+    updated: list[dict[str, Any]] = []
+    for original in contradictions:
+        item = (
+            original.model_dump(mode="python")
+            if hasattr(original, "model_dump")
+            else dict(original)
+        )
+        if identity_resolved and (
+            item.get("normalized_field") == "company.registration_number"
+            and item.get("comparison_type") == ComparisonType.VALUE_MISMATCH.value
+        ):
+            item["resolution_status"] = ResolutionStatus.RESOLVED_BY_POLICY.value
+            item["reason_code"] = AUTOMATIC_RESOLUTION_POLICY_ID
+            item["recommended_escalation"] = EscalationCategory.NONE.value
+        elif identity_resolved and (
+            item.get("comparison_type") == ComparisonType.MISSING_FROM_ONE_SOURCE.value
+            and _source_ids(item) == {FIRMENAKTE_SOURCE_ID}
+        ):
+            # The document makes no competing assertion. Retain the one-source
+            # comparison while marking the provider-only observation as
+            # informational rather than verified or automatically corrected.
+            item["resolution_status"] = ResolutionStatus.NO_ACTION_REQUIRED.value
+            item["materiality"] = Materiality.INFORMATIONAL.value
+            item["reason_code"] = "provider_only_observation"
+            item["recommended_escalation"] = EscalationCategory.NONE.value
+        updated.append(item)
+    return tuple(updated)
+
+
+def _has_open_contradiction(contradictions: tuple[dict[str, Any], ...]) -> bool:
+    return any(
+        item.get("resolution_status") not in _CLOSED_RESOLUTION_STATUSES
+        for item in contradictions
+    )
+
+
 def _decorate(
     result: RegistryCheckResult,
     extracted: ExtractedCompanyData,
@@ -104,20 +169,9 @@ def _decorate(
             "status": result.matched_record.status,
             "address_or_seat": result.matched_record.address or result.matched_record.seat,
         }
-    contradictions = result.contradictions
-    if resolved:
-        updated = []
-        for item in contradictions:
-            item = dict(item)
-            if (
-                item.get("normalized_field") == "company.registration_number"
-                and item.get("comparison_type") == ComparisonType.VALUE_MISMATCH.value
-            ):
-                item["resolution_status"] = ResolutionStatus.RESOLVED_BY_POLICY.value
-                item["reason_code"] = AUTOMATIC_RESOLUTION_POLICY_ID
-                item["recommended_escalation"] = EscalationCategory.NONE.value
-            updated.append(item)
-        contradictions = tuple(updated)
+    contradictions = _apply_resolution_policies(
+        result.contradictions, identity_resolved=resolved
+    )
     resolved_facts = dict(_facts(extracted))
     if resolved:
         resolved_facts.update({key: value for key, value in observations.items() if value is not None})
@@ -131,7 +185,7 @@ def _decorate(
             "resolved_verified_facts": resolved_facts,
             "resolution_policy_id": AUTOMATIC_RESOLUTION_POLICY_ID if resolved else None,
             "resolution_reason": reason,
-            "manual_review_required": not resolved,
+            "manual_review_required": not resolved or _has_open_contradiction(contradictions),
             "provider_request_count": request_count,
             "contradictions": contradictions,
             "suggested_enrichments": {},
