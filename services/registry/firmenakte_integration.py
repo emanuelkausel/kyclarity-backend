@@ -31,7 +31,9 @@ from services.registry.firmenakte_client import (
 )
 from services.registry.firmenakte_mapper import firmenakte_source_identity
 from services.registry.matching import (
+    firmenakte_legal_form_equivalent,
     normalize_company_name,
+    normalize_firmenakte_legal_form,
     normalize_legal_form,
     normalize_location,
     normalize_registration_number,
@@ -226,7 +228,24 @@ def reconcile_firmenakte_snapshot(
             source_snapshot=snapshot.model_dump(mode="json"),
         )
     submitted = _submitted_snapshot(extracted, retrieved_at=snapshot.retrieved_at)
-    comparison_contradictions = compare_snapshots((submitted, snapshot))
+    comparison_snapshot = snapshot
+    if extracted.legal_form:
+        # The provider's normalized code and display text are alternatives.
+        # Canonicalize only the comparison copy when either agrees, retaining
+        # the original immutable provider snapshot and public display value.
+        observations = tuple(
+            item.model_copy(
+                update={"normalized_value": normalize_firmenakte_legal_form(extracted.legal_form)}
+            )
+            if item.normalized_field == "company.legal_form"
+            and firmenakte_legal_form_equivalent(
+                extracted.legal_form, item.normalized_value, item.display_value
+            )
+            else item
+            for item in snapshot.observations
+        )
+        comparison_snapshot = snapshot.model_copy(update={"observations": observations})
+    comparison_contradictions = compare_snapshots((submitted, comparison_snapshot))
     contradictions = comparison_contradictions + _stale_contradictions(snapshot)
     comparisons = _legacy_comparisons(extracted, snapshot, comparison_contradictions)
     types = {item.comparison_type for item in contradictions}

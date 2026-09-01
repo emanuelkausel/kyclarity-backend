@@ -205,6 +205,17 @@ class FirmenakteOfficialContractTests(unittest.TestCase):
         self.assertEqual(legal_form.normalized_value, "fik")
         self.assertEqual(legal_form.display_value, "Fiktive Rechtsform")
 
+    def test_legal_form_text_is_preserved_when_optional_code_is_missing(self):
+        payload = complete_payload()
+        payload["legalForm"] = {"text": "Gesellschaft mit beschränkter Haftung"}
+        snapshot = map_firmenakte_response(
+            payload, retrieved_at=RETRIEVED_AT, subject_entity_reference="synthetic-subject"
+        )
+        legal_form = observations_by_field(snapshot)["company.legal_form"][0]
+        self.assertEqual(legal_form.normalized_value, "gesellschaftmitbeschrankterhaftung")
+        self.assertEqual(legal_form.display_value, "Gesellschaft mit beschränkter Haftung")
+        self.assertNotIn("company.legal_form", snapshot.missing_fields)
+
     def test_deterministic_ids_serialization_and_no_confidence(self):
         first = map_firmenakte_response(
             complete_payload(), retrieved_at=RETRIEVED_AT, subject_entity_reference="synthetic-subject"

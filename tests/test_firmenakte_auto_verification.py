@@ -11,6 +11,7 @@ import httpx
 
 from services.registry.firmenakte_auto_verification import (
     AUTOMATIC_RESOLUTION_POLICY_ID,
+    _candidate_conflicts,
     run_automatic_firmenakte_verification,
 )
 from services.registry.firmenakte_client import FirmenakteClient
@@ -75,13 +76,13 @@ class AutomaticFirmenakteVerificationTests(unittest.TestCase):
 
         def handler(request: httpx.Request) -> httpx.Response:
             requests.append(request)
-            body = {"data": [company(fnr="619122z")], "pageNumber": 1, "pageSize": 100, "totalRecords": 1, "totalPages": 1}
+            body = {"data": [company(fnr="654321z")], "pageNumber": 1, "pageSize": 100, "totalRecords": 1, "totalPages": 1}
             return httpx.Response(200, headers={"content-type": "application/json"}, content=json.dumps(body))
 
         client, http_client = client_for(handler)
         extracted = ExtractedCompanyData(
             company_name="Fictional Alpine GmbH",
-            registration_number="FN 6191222",
+            registration_number="FN 6543212",
             legal_form="GmbH",
             seat="Wien",
         )
@@ -99,15 +100,80 @@ class AutomaticFirmenakteVerificationTests(unittest.TestCase):
         self.assertEqual(requests[0].headers["x-api-key"], "fake-key")
         self.assertTrue(result.unique_company_resolved)
         self.assertEqual(result.resolution_policy_id, AUTOMATIC_RESOLUTION_POLICY_ID)
-        self.assertEqual(result.extracted_facts["registration_number"], "FN 6191222")
-        self.assertEqual(result.registry_observations["registration_number"], "619122z")
-        self.assertEqual(result.resolved_verified_facts["registration_number"], "619122z")
+        self.assertEqual(result.extracted_facts["registration_number"], "FN 6543212")
+        self.assertEqual(result.registry_observations["registration_number"], "654321z")
+        self.assertEqual(result.resolved_verified_facts["registration_number"], "654321z")
         serialized = result.model_dump_json()
         for forbidden in ("fake-key", "assignments", "persons", "ownership", "latestKeyFigures", "documents", "latitude", "hash"):
             self.assertNotIn(forbidden, serialized)
         registration_conflicts = [item for item in result.contradictions if item["normalized_field"] == "company.registration_number"]
         self.assertEqual(registration_conflicts[0]["resolution_status"], "resolved_by_explicit_policy")
         self.assertEqual(registration_conflicts[0]["reason_code"], AUTOMATIC_RESOLUTION_POLICY_ID)
+
+    def test_provider_legal_form_text_can_match_when_code_does_not(self):
+        requests: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            candidate = company(fnr="654321z")
+            candidate["legalForm"] = {
+                "code": "SYNTHETIC-OPAQUE-CODE",
+                "text": "Gesellschaft mit beschränkter Haftung",
+            }
+            return httpx.Response(
+                200,
+                headers={"content-type": "application/json"},
+                json={
+                    "data": [candidate],
+                    "pageNumber": 1,
+                    "pageSize": 100,
+                    "totalRecords": 1,
+                    "totalPages": 1,
+                },
+            )
+
+        client, http_client = client_for(handler)
+        extracted = ExtractedCompanyData(
+            company_name="Fictional Alpine GmbH",
+            registration_number="FN 6543212",
+            legal_form="GmbH",
+        )
+        original = deepcopy(extracted)
+        result = asyncio.run(run_automatic_firmenakte_verification(extracted, client))
+        asyncio.run(http_client.aclose())
+
+        self.assertEqual(extracted, original)
+        self.assertEqual([request.url.path for request in requests], ["/api/v1/businesses"])
+        self.assertEqual(result.provider_request_count, 1)
+        self.assertTrue(result.unique_company_resolved)
+        self.assertEqual(result.resolution_reason, "unique_exact_name_no_identity_conflict")
+        legal_comparisons = [item for item in result.field_comparisons if item.field_name == "legal_form"]
+        self.assertEqual(legal_comparisons[0].status, "confirmed")
+
+    def test_candidate_legal_form_alternatives_are_fail_closed(self):
+        extracted = ExtractedCompanyData(company_name="Fictional Alpine GmbH", legal_form="GmbH")
+
+        matching_code = company()
+        matching_code["legalForm"] = {"code": "GmbH", "text": "Synthetic label"}
+        self.assertFalse(_candidate_conflicts(extracted, matching_code))
+
+        matching_text = company()
+        matching_text["legalForm"] = {
+            "code": "SYNTHETIC-OPAQUE-CODE",
+            "text": "Gesellschaft mit beschränkter Haftung",
+        }
+        self.assertFalse(_candidate_conflicts(extracted, matching_text))
+
+        neither_matches = company()
+        neither_matches["legalForm"] = {"code": "AG", "text": "Aktiengesellschaft"}
+        self.assertTrue(_candidate_conflicts(extracted, neither_matches))
+
+        missing_provider_form = company()
+        missing_provider_form["legalForm"] = None
+        self.assertFalse(_candidate_conflicts(extracted, missing_provider_form))
+
+        missing_extracted_form = ExtractedCompanyData(company_name="Fictional Alpine GmbH")
+        self.assertFalse(_candidate_conflicts(missing_extracted_form, neither_matches))
 
     def test_multiple_exact_candidates_are_ambiguous_with_one_request(self):
         calls = 0

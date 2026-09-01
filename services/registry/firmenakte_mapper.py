@@ -338,11 +338,12 @@ def _map_company(
     ]
     present_fields: set[NormalizedField] = {"company.registration_number", "company.name"}
 
-    if company.legal_form is not None and company.legal_form.code is not None:
+    if company.legal_form is not None:
+        legal_form_value = company.legal_form.code or company.legal_form.text
         observations.append(
             _observation(
                 field="company.legal_form",
-                normalized_value=normalize_legal_form(company.legal_form.code),
+                normalized_value=normalize_legal_form(legal_form_value),
                 display_value=company.legal_form.text,
                 source=source,
                 record_reference=record_reference,

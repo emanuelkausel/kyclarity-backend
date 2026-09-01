@@ -25,6 +25,14 @@ LEGAL_FORM_TEXT_PATTERNS = (
     (re.compile(r"\bgesmbh\b", re.I), "gmbh"),
 )
 
+# Firmenakte exposes a provider code and a display label as parallel legal-form
+# representations. Keep provider-specific aliases out of the generic matcher so
+# other registry integrations retain their existing comparison semantics.
+FIRMENAKTE_LEGAL_FORM_ALIASES = {
+    "gmbh": "gmbh",
+    "gesellschaftmitbeschrankterhaftung": "gmbh",
+}
+
 
 @dataclass(frozen=True)
 class MatchCandidate:
@@ -48,6 +56,27 @@ def normalize_registration_number(value: str | None) -> str:
 def normalize_legal_form(value: str | None) -> str:
     compact = re.sub(r"[^a-z0-9]+", "", _ascii_fold(value).lower())
     return LEGAL_FORM_ALIASES.get(compact, compact)
+
+
+def normalize_firmenakte_legal_form(value: str | None) -> str:
+    """Normalize only authoritative Firmenakte legal-form equivalences."""
+
+    normalized = normalize_legal_form(value)
+    return FIRMENAKTE_LEGAL_FORM_ALIASES.get(normalized, normalized)
+
+
+def firmenakte_legal_form_equivalent(
+    extracted_value: str | None, *provider_representations: str | None
+) -> bool:
+    """Match an extracted form against any independently supplied provider form."""
+
+    extracted = normalize_firmenakte_legal_form(extracted_value)
+    provider_values = {
+        normalize_firmenakte_legal_form(value)
+        for value in provider_representations
+        if isinstance(value, str) and value.strip()
+    }
+    return bool(extracted and provider_values and extracted in provider_values)
 
 
 def normalize_company_name(value: str | None) -> str:

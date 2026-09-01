@@ -20,7 +20,11 @@ from services.registry.firmenakte_integration import (
     unavailable_firmenakte_snapshot,
 )
 from services.registry.firmenakte_mapper import map_firmenakte_response
-from services.registry.matching import normalize_company_name, normalize_legal_form, normalize_location
+from services.registry.matching import (
+    firmenakte_legal_form_equivalent,
+    normalize_company_name,
+    normalize_location,
+)
 from services.registry.schemas import ExtractedCompanyData, RegistryCheckResult
 
 
@@ -50,11 +54,14 @@ def _candidate_address(candidate: Mapping[str, Any]) -> str | None:
 
 def _candidate_conflicts(extracted: ExtractedCompanyData, candidate: Mapping[str, Any]) -> bool:
     legal_form = candidate.get("legalForm")
-    candidate_legal_form = None
     if isinstance(legal_form, Mapping):
-        candidate_legal_form = legal_form.get("code") or legal_form.get("text")
-    if extracted.legal_form and candidate_legal_form:
-        if normalize_legal_form(extracted.legal_form) != normalize_legal_form(str(candidate_legal_form)):
+        provider_forms = (legal_form.get("code"), legal_form.get("text"))
+        provider_form_present = any(isinstance(value, str) and value.strip() for value in provider_forms)
+        if (
+            extracted.legal_form
+            and provider_form_present
+            and not firmenakte_legal_form_equivalent(extracted.legal_form, *provider_forms)
+        ):
             return True
     extracted_location = extracted.seat or extracted.address
     candidate_location = _candidate_address(candidate)
