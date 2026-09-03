@@ -116,6 +116,41 @@ class UncertaintyContractTests(unittest.TestCase):
         self.assertIsNone(result.entity)
         self.assertEqual(result.status, "ambiguous")
 
+    def test_new_address_and_insolvency_roles_support_target_resolution(self):
+        entities = [
+            sample_entity(entity_id="target", name="Lifecycle Target GmbH"),
+            sample_entity(entity_id="decoy", name="Historical Mention GmbH"),
+            sample_entity(
+                entity_id="seat",
+                entity_type="address",
+                name="Synthetic City",
+            ),
+            sample_entity(
+                entity_id="administrator",
+                entity_type="person",
+                name="Alex Example",
+            ),
+        ]
+        relationships = [
+            sample_relationship(
+                relationship_id="seat-role",
+                from_name="Lifecycle Target GmbH",
+                to_name="Synthetic City",
+                relationship_type="registered_seat",
+            ),
+            sample_relationship(
+                relationship_id="insolvency-role",
+                from_name="Alex Example",
+                to_name="Lifecycle Target GmbH",
+                relationship_type="insolvency_administrator_of",
+            ),
+        ]
+
+        result = resolve_target_entity_detailed(entities, relationships)
+
+        self.assertEqual(result.status, "resolved")
+        self.assertEqual(result.entity.name, "Lifecycle Target GmbH")
+
     def test_build_response_payload_exposes_quality_and_ambiguity_flags(self):
         entities = [
             sample_entity(entity_id="a", name="Acme GmbH", registration_number="FN 1", confidence="medium"),

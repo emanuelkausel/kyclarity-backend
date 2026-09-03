@@ -19,7 +19,6 @@ from config.runtime import (
     CHUNK_TARGET_CHARS,
     COMPLEXITY_THRESHOLD,
     OCR_NOISE_THRESHOLD,
-    OPENAI_INCLUDE_SOURCE_METADATA,
     PRIVACY_STRICT_MINIMIZATION,
     ProcessingStrategyMetrics,
     SINGLE_CALL_MAX_PAGES,
@@ -41,6 +40,14 @@ from domain.deduplication import (
 from domain.logging_utils import log_event
 from domain.normalization import normalize_whitespace
 from domain.privacy import privacy_transform_text_for_upstream
+from parsers.corporate_sections import (
+    parse_formation_deed_authorizations,
+    parse_formation_deed_notarial_actors,
+    parse_formation_deed_notarial_venue_organizations,
+    parse_formation_deed_ownerships,
+    parse_liechtenstein_ownerships,
+    parse_liechtenstein_role_assignments,
+)
 from services.ingestion_service import build_visual_page_tiles, collect_document_text
 from services.parser_service import (
     build_parser_entity,
@@ -51,12 +58,22 @@ from services.parser_service import (
     infer_entity_type_from_name,
     normalize_ownership_percent,
     parse_identity_document_entities,
-    parse_management_names,
+    parse_company_status_details,
     parse_register_address,
+    parse_register_role_assignments,
     parse_register_subject_entity,
+    parse_registered_seat,
 )
 from services.relationship_service import extract_partnership_role_relationships
 from schemas import ChunkExtractionResult, Entity
+
+
+REGISTER_ROLE_RELATIONSHIP_TYPES = {
+    "managing_director": "managing_director_of",
+    "insolvency_administrator": "insolvency_administrator_of",
+    "deputy_insolvency_administrator": "deputy_insolvency_administrator_of",
+    "auditor": "auditor_of",
+}
 
 
 OWNERSHIP_DOCUMENT_CLASSES = {
@@ -139,11 +156,6 @@ def _privacy_strict_minimization_enabled() -> bool:
     return getattr(main_module, "PRIVACY_STRICT_MINIMIZATION", PRIVACY_STRICT_MINIMIZATION)
 
 
-def _include_source_metadata() -> bool:
-    main_module = sys.modules.get("main")
-    return getattr(main_module, "OPENAI_INCLUDE_SOURCE_METADATA", OPENAI_INCLUDE_SOURCE_METADATA)
-
-
 def classify_line_signals(text: str) -> set[str]:
     signals: set[str] = set()
     compact = normalize_whitespace(text)
@@ -172,15 +184,19 @@ def classify_line_signals(text: str) -> set[str]:
 
 
 def classify_operational_bucket_from_signals(signals: set[str], fallback_bucket: str) -> str:
-    corporate_signals = {"ownership", "subject", "address", "management", "foundation"}
+    # Address words occur routinely on identity documents. They are not a
+    # corporate signal unless the page is already in a corporate context;
+    # stronger register/ownership/management markers remain authoritative.
+    strong_corporate_signals = {"ownership", "subject", "management", "foundation"}
     has_identity = "identity" in signals
     has_residency = "residency" in signals
-    has_corporate = bool(signals & corporate_signals)
-    if has_identity and has_corporate:
+    has_strong_corporate = bool(signals & strong_corporate_signals)
+    has_contextual_address = "address" in signals and fallback_bucket == OPERATIONAL_CLASS_CORPORATE
+    if has_identity and has_strong_corporate:
         return OPERATIONAL_CLASS_OTHER
-    if has_identity or (has_residency and not has_corporate):
+    if has_identity or (has_residency and not has_strong_corporate):
         return OPERATIONAL_CLASS_IDENTITY
-    if has_corporate:
+    if has_strong_corporate or (has_contextual_address and not has_residency):
         return OPERATIONAL_CLASS_CORPORATE
     return fallback_bucket
 
@@ -189,6 +205,42 @@ def classify_segment_operational_bucket(segment: DocumentSegment, *, fallback_bu
     return classify_operational_bucket_from_signals(
         classify_line_signals(segment.text),
         fallback_bucket=fallback_bucket,
+    )
+
+
+def _has_dominant_structured_corporate_context(segments: list[DocumentSegment]) -> bool:
+    """Distinguish an incidental ID mention from a genuinely mixed short page.
+
+    Notarial introductions can mention a passport before a complete register
+    extract. Treat that page as corporate only when multiple independent
+    section families establish a dominant structured register context. The ID
+    line is still excluded from upstream text and the raw page image is never
+    forwarded.
+    """
+
+    strong_signals: set[str] = set()
+    corporate_line_count = 0
+    identity_line_count = 0
+    for segment in segments:
+        for line in segment.text.splitlines():
+            signals = classify_line_signals(line)
+            if "identity" in signals:
+                identity_line_count += 1
+            line_corporate_signals = signals & {
+                "ownership",
+                "subject",
+                "management",
+                "foundation",
+            }
+            if line_corporate_signals:
+                corporate_line_count += 1
+                strong_signals.update(line_corporate_signals)
+
+    return (
+        identity_line_count == 1
+        and "subject" in strong_signals
+        and len(strong_signals) >= 3
+        and corporate_line_count >= 3
     )
 
 
@@ -218,14 +270,32 @@ def split_plan_for_operational_classes(plan: FileIngestionPlan) -> list[FileInge
         page_segments.setdefault(segment.page, []).append(segment)
 
     page_buckets: dict[int | None, str] = {}
+    page_signals_by_page: dict[int | None, set[str]] = {}
+    dominant_corporate_pages: set[int | None] = set()
     for page, bucket_segments in page_segments.items():
         page_signals: set[str] = set()
         for segment in bucket_segments:
             page_signals.update(classify_line_signals(segment.text))
-        page_buckets[page] = classify_operational_bucket_from_signals(page_signals, fallback_bucket=fallback_bucket)
+        page_signals_by_page[page] = page_signals
+        if (
+            fallback_bucket == OPERATIONAL_CLASS_CORPORATE
+            and "identity" in page_signals
+            and _has_dominant_structured_corporate_context(bucket_segments)
+        ):
+            dominant_corporate_pages.add(page)
+            page_buckets[page] = OPERATIONAL_CLASS_CORPORATE
+        else:
+            page_buckets[page] = classify_operational_bucket_from_signals(
+                page_signals,
+                fallback_bucket=fallback_bucket,
+            )
 
     buckets_present = set(page_buckets.values())
-    if len(buckets_present) <= 1:
+    if (
+        len(buckets_present) == 1
+        and next(iter(buckets_present)) == fallback_bucket
+        and not dominant_corporate_pages
+    ):
         return [plan]
 
     split_plans: list[FileIngestionPlan] = []
@@ -238,6 +308,15 @@ def split_plan_for_operational_classes(plan: FileIngestionPlan) -> list[FileInge
         bucket_visual_pages = [visual_page for visual_page in plan.visual_pages if visual_page.page in selected_pages]
         if not bucket_segments and not bucket_visual_pages:
             continue
+        has_mixed_sensitive_page = any(
+            "identity" in page_signals_by_page[page]
+            and bool(page_signals_by_page[page] & {"ownership", "subject", "management", "foundation"})
+            and page not in dominant_corporate_pages
+            for page in selected_pages
+        )
+        requires_identity_line_redaction = any(
+            page in dominant_corporate_pages for page in selected_pages
+        )
         split_plans.append(
             FileIngestionPlan(
                 pipeline=plan.pipeline,
@@ -253,7 +332,15 @@ def split_plan_for_operational_classes(plan: FileIngestionPlan) -> list[FileInge
                     *plan.decision_trace,
                     f"operational_split={bucket}",
                     f"selected_pages={sorted(page for page in selected_pages if page is not None)}",
+                    *(["mixed_sensitive_page_fail_closed"] if has_mixed_sensitive_page else []),
+                    *(
+                        ["identity_line_redaction_required"]
+                        if requires_identity_line_redaction
+                        else []
+                    ),
                 ],
+                source_document_id=plan.source_document_id,
+                extraction_method=plan.extraction_method,
             )
         )
 
@@ -298,12 +385,21 @@ def build_relevant_line_snippets(lines: list[str], *, task: str) -> list[str]:
         selected_indices.add(index)
         if index > 0:
             previous = lines[index - 1]
-            if SECTION_LABEL_PATTERN.search(previous) or task in {"ownership", "subject_address"}:
+            previous_signals = classify_line_signals(previous)
+            previous_is_safe_context = not (previous_signals & {"identity", "residency"})
+            if previous_is_safe_context and (
+                line_allowed_for_task(previous_signals, task)
+                or SECTION_LABEL_PATTERN.search(previous)
+                or task in {"ownership", "subject_address"}
+            ):
                 selected_indices.add(index - 1)
         if index + 1 < len(lines):
             next_line = lines[index + 1]
             next_signals = classify_line_signals(next_line)
-            if line_allowed_for_task(next_signals, task) or SECTION_LABEL_PATTERN.search(line):
+            next_is_safe_context = not (next_signals & {"identity", "residency"})
+            if next_is_safe_context and (
+                line_allowed_for_task(next_signals, task) or SECTION_LABEL_PATTERN.search(line)
+            ):
                 selected_indices.add(index + 1)
     if not selected_indices and task == "generic":
         return lines[: min(len(lines), 6)]
@@ -332,7 +428,47 @@ def minimize_segment_for_llm(segment: DocumentSegment, *, task: str) -> Document
     selected_text = privacy_transform_text_for_upstream(selected_text)
     if not selected_text.strip():
         return None
-    return DocumentSegment(source_file=segment.source_file, page=segment.page, text=selected_text[:1600].strip())
+    return DocumentSegment(
+        source_file=segment.source_file,
+        page=segment.page,
+        text=selected_text[:1600].strip(),
+        source_document_id=segment.source_document_id,
+        extraction_method=segment.extraction_method,
+    )
+
+
+def redact_identity_lines_for_non_identity_task(
+    segments: list[DocumentSegment],
+) -> list[DocumentSegment]:
+    """Remove identity-bearing lines even when broad minimization is disabled.
+
+    ``PRIVACY_STRICT_MINIMIZATION`` controls payload breadth, but it must not
+    turn an explicit mixed-page privacy boundary off. The caller uses this only
+    for corporate pages that routing marked as requiring identity redaction.
+    """
+
+    redacted: list[DocumentSegment] = []
+    for segment in segments:
+        safe_lines = [
+            line
+            for line in segment.text.splitlines()
+            if "identity" not in classify_line_signals(line)
+        ]
+        safe_text = "\n".join(line for line in safe_lines if normalize_whitespace(line)).strip()
+        if not safe_text:
+            continue
+        redacted.append(
+            DocumentSegment(
+                source_file=segment.source_file,
+                page=segment.page,
+                text=safe_text,
+                source_document_id=segment.source_document_id,
+                extraction_method=segment.extraction_method,
+            )
+        )
+    return redacted
+
+
 def score_segment_relevance(segment) -> int:
     """Cheap relevance scoring used to avoid wasting model calls on obvious noise."""
 
@@ -501,10 +637,9 @@ def choose_processing_strategy(segments: list) -> tuple[str, object]:
 
 
 def build_segment_block(segment) -> str:
-    marker_parts = []
-    if _include_source_metadata() and segment.source_file:
-        marker_parts.append(f"source_file={segment.source_file}")
-    marker_parts.append(f"page={segment.page}" if segment.page is not None else "page=null")
+    # Filenames can contain customer or subject identifiers. Page numbers are
+    # sufficient for upstream ordering; document identity stays request-local.
+    marker_parts = [f"page={segment.page}" if segment.page is not None else "page=null"]
     return f"[{' '.join(marker_parts)}]\n{segment.text.strip()}"
 
 
@@ -519,9 +654,6 @@ def build_single_call_input(segments: list, *, document_class: str | None = None
     ]
     if document_class:
         metadata_lines.append(f"- document_class: {document_class}")
-    if _include_source_metadata():
-        source_files = sorted({segment.source_file for segment in segments if segment.source_file})
-        metadata_lines.insert(1, f"- source_files: {', '.join(source_files) if source_files else 'null'}")
     return privacy_transform_text_for_upstream(
         "\n".join(metadata_lines) + "\n\nRelevant content only:\n" + combined_blocks
     )
@@ -640,7 +772,9 @@ def prepare_visual_pages_for_llm(
             if task in {"ownership", "subject_address"} and "residency" in signals and not (signals & {"subject", "address"}):
                 continue
         allowed.append(visual_page)
-    selected_pages = allowed or visual_pages[:1]
+    # In strict mode an empty allowlist is a privacy decision, not a reason to
+    # restore a raw visual page that routing deliberately excluded.
+    selected_pages = allowed
     chart_like = document_class == "organigram_or_structure_chart" or any(
         bool(re.search(r"organigram|group structure|struktur|ownership structure", getattr(segment, "text", ""), re.I))
         for segment in segments
@@ -812,6 +946,8 @@ def adaptive_chunk_segments(
                 source_file=segments[0].source_file,
                 page=segments[0].page,
                 text=chunk_text,
+                source_document_id=segments[0].source_document_id,
+                extraction_method=segments[0].extraction_method,
             )
             log_event(logging.INFO, "Created 1 ownership-preserving chunk", step="chunk_text", status="ok")
             return [chunk]
@@ -831,7 +967,15 @@ def adaptive_chunk_segments(
             current_parts = []
             current_len = 0
             return
-        chunks.append(DocumentChunk(source_file=current_source, page=current_page, text=chunk_text))
+        chunks.append(
+            DocumentChunk(
+                source_file=current_source,
+                page=current_page,
+                text=chunk_text,
+                source_document_id=segments[0].source_document_id if segments else None,
+                extraction_method=segments[0].extraction_method if segments else None,
+            )
+        )
         overlap_len = compute_overlap(chunk_text, overlap_chars)
         overlap_text = chunk_text[-overlap_len:].strip() if overlap_len > 0 else ""
         current_parts = [overlap_text] if overlap_text else []
@@ -845,7 +989,13 @@ def adaptive_chunk_segments(
             if not block:
                 continue
             block_text = build_segment_block(
-                DocumentSegment(source_file=segment.source_file, page=segment.page, text=block)
+                DocumentSegment(
+                    source_file=segment.source_file,
+                    page=segment.page,
+                    text=block,
+                    source_document_id=segment.source_document_id,
+                    extraction_method=segment.extraction_method,
+                )
             )
             block_len = len(block_text)
             if current_parts and current_len + block_len > max_chars:
@@ -934,17 +1084,139 @@ def build_deterministic_document_facts(plan) -> tuple[object | None, bool, list[
         ambiguities.append("parser_register: subject entity could not be resolved deterministically")
 
     if subject_entity is not None:
-        address, address_evidence, address_page = parse_register_address(plan.segments)
+        subject_document_id = getattr(subject_entity, "source_document_id", None)
+        if subject_document_id:
+            subject_segments = [
+                segment
+                for segment in plan.segments
+                if getattr(segment, "source_document_id", None) == subject_document_id
+            ]
+        elif subject_entity.source_file:
+            subject_segments = [
+                segment for segment in plan.segments if segment.source_file == subject_entity.source_file
+            ]
+        else:
+            subject_segments = list(plan.segments)
+        subject_segments = subject_segments or list(plan.segments)
+
+        seat_details = parse_registered_seat(subject_segments)
+        status_events = parse_company_status_details(
+            subject_segments,
+            subject_name=subject_entity.name,
+        )
+        if seat_details or status_events:
+            subject_payload = subject_entity.model_dump()
+            evidence_references = list(subject_payload.get("evidence_references") or [])
+            if seat_details:
+                subject_payload["registered_seat"] = seat_details["seat"]
+                evidence_references.append(
+                    {
+                        "source_document_id": seat_details["source_document_id"],
+                        "source_file": seat_details["source_file"],
+                        "page": seat_details["page"],
+                        "evidence_text": seat_details["evidence_text"],
+                        "extraction_method": "deterministic_parser",
+                        "provenance_type": "registered_seat_section",
+                    }
+                )
+            if status_events:
+                status_priority = (
+                    "bankruptcy",
+                    "restructuring_without_self_administration",
+                    "dissolved",
+                )
+                observed_statuses = sorted(
+                    {event["status"] for event in status_events if event.get("status")}
+                )
+                subject_payload["status"] = next(
+                    (
+                        status
+                        for status in status_priority
+                        if any(event["status"] == status for event in status_events)
+                    ),
+                    status_events[0]["status"],
+                )
+                subject_payload["status_details"] = {
+                    "events": status_events,
+                    "observed_statuses": observed_statuses,
+                    "status_conflict": False,
+                    "status_resolution": (
+                        "explicit_precedence"
+                        if len(observed_statuses) > 1
+                        else "single_explicit_status"
+                    ),
+                }
+                evidence_references.extend(
+                    {
+                        "source_document_id": event["source_document_id"],
+                        "source_file": event["source_file"],
+                        "page": event["page"],
+                        "evidence_text": event["evidence_text"],
+                        "extraction_method": "deterministic_parser",
+                        "provenance_type": "company_status_statement",
+                    }
+                    for event in status_events
+                )
+            subject_payload["evidence_references"] = evidence_references
+            subject_entity = Entity.model_validate(subject_payload)
+            entities[0] = subject_entity
+
+        if seat_details:
+            seat_entity = build_parser_entity(
+                name=seat_details["seat"],
+                evidence_text=seat_details["evidence_text"],
+                source_file=seat_details["source_file"],
+                source_document_id=seat_details["source_document_id"],
+                page=seat_details["page"],
+                entity_type="address",
+                address=seat_details["seat"],
+                jurisdiction=subject_entity.jurisdiction,
+                confidence=seat_details["confidence"],
+            )
+            entities.append(seat_entity)
+            relationships.append(
+                build_parser_relationship(
+                    from_name=subject_entity.name,
+                    to_name=seat_entity.name,
+                    relationship_type="registered_seat",
+                    evidence_text=seat_details["evidence_text"],
+                    source_file=seat_details["source_file"],
+                    source_document_id=seat_details["source_document_id"],
+                    page=seat_details["page"],
+                    confidence=seat_details["confidence"],
+                )
+            )
+
+        address, address_evidence, address_page = parse_register_address(subject_segments)
         if address and address_evidence:
+            address_segment = next(
+                (segment for segment in subject_segments if segment.page == address_page),
+                subject_segments[0] if subject_segments else None,
+            )
+            address_document_id = getattr(address_segment, "source_document_id", None)
+            address_source_file = getattr(address_segment, "source_file", None) or subject_entity.source_file
             subject_payload = subject_entity.model_dump()
             subject_payload["address"] = address
+            subject_payload["registered_address"] = address
             subject_payload["evidence_text"] = choose_preferred_value(subject_payload.get("evidence_text"), address_evidence)
+            subject_payload["evidence_references"] = [
+                *(subject_payload.get("evidence_references") or []),
+                {
+                    "source_document_id": address_document_id,
+                    "source_file": address_source_file,
+                    "page": address_page,
+                    "evidence_text": address_evidence[:800],
+                    "extraction_method": "deterministic_parser",
+                    "provenance_type": "registered_address_section",
+                },
+            ]
             subject_entity = Entity.model_validate(subject_payload)
             entities[0] = subject_entity
             address_entity = build_parser_entity(
                 name=address,
                 evidence_text=address_evidence,
-                source_file=subject_entity.source_file,
+                source_file=address_source_file,
+                source_document_id=address_document_id,
                 page=address_page,
                 entity_type="address",
                 address=address,
@@ -957,45 +1229,202 @@ def build_deterministic_document_facts(plan) -> tuple[object | None, bool, list[
                     to_name=address_entity.name,
                     relationship_type="registered_at",
                     evidence_text=address_evidence,
-                    source_file=subject_entity.source_file,
+                    source_file=address_source_file,
+                    source_document_id=address_document_id,
                     page=address_page,
                 )
             )
 
-        for manager_name, evidence_text, page in parse_management_names(plan.segments):
-            manager_entity = build_parser_entity(
-                name=manager_name,
-                evidence_text=evidence_text,
-                source_file=subject_entity.source_file,
-                page=page,
-                entity_type="person",
-                jurisdiction=subject_entity.jurisdiction,
+        is_liechtenstein_subject = (subject_entity.jurisdiction or "").casefold() in {"li", "liechtenstein"}
+        if is_liechtenstein_subject:
+            role_assignments = [
+                {
+                    "name": assignment.name,
+                    "entity_type": assignment.entity_type,
+                    "relationship_type": assignment.relationship_type,
+                    "evidence_text": assignment.evidence_text,
+                    "source_file": assignment.source_file,
+                    "source_document_id": assignment.source_document_id,
+                    "page": assignment.page,
+                    "confidence": assignment.confidence,
+                }
+                for assignment in parse_liechtenstein_role_assignments(subject_segments)
+            ]
+        else:
+            role_assignments = [
+                {
+                    **assignment,
+                    "entity_type": (
+                        infer_entity_type_from_name(assignment["name"])
+                        if assignment["role"] == "auditor"
+                        else "person"
+                    ),
+                    "relationship_type": REGISTER_ROLE_RELATIONSHIP_TYPES[assignment["role"]],
+                }
+                for assignment in parse_register_role_assignments(subject_segments)
+            ]
+            role_assignments.extend(
+                {
+                    "name": assignment.name,
+                    "entity_type": assignment.entity_type,
+                    "relationship_type": assignment.relationship_type,
+                    "evidence_text": assignment.evidence_text,
+                    "source_file": assignment.source_file,
+                    "source_document_id": assignment.source_document_id,
+                    "page": assignment.page,
+                    "confidence": assignment.confidence,
+                }
+                for assignment in parse_formation_deed_authorizations(subject_segments)
             )
-            entities.append(manager_entity)
+
+        for assignment in role_assignments:
+            role_entity = build_parser_entity(
+                name=assignment["name"],
+                evidence_text=assignment["evidence_text"],
+                source_file=assignment["source_file"],
+                source_document_id=assignment["source_document_id"],
+                page=assignment["page"],
+                entity_type=assignment["entity_type"],
+                jurisdiction=subject_entity.jurisdiction,
+                confidence=assignment["confidence"],
+            )
+            entities.append(role_entity)
             relationships.append(
                 build_parser_relationship(
-                    from_name=manager_entity.name,
+                    from_name=role_entity.name,
                     to_name=subject_entity.name,
-                    relationship_type="managing_director_of",
-                    evidence_text=evidence_text,
-                    source_file=subject_entity.source_file,
-                    page=page,
+                    relationship_type=assignment["relationship_type"],
+                    evidence_text=assignment["evidence_text"],
+                    source_file=assignment["source_file"],
+                    source_document_id=assignment["source_document_id"],
+                    page=assignment["page"],
+                    confidence=assignment["confidence"],
                 )
             )
 
-    contributions = extract_shareholder_contributions(plan.segments)
+        # A notarial substitute is a document actor, not a corporate officer.
+        # Preserve the explicitly named person while deliberately avoiding a
+        # graph edge to the company target.
+        for actor in parse_formation_deed_notarial_actors(subject_segments):
+            entities.append(
+                build_parser_entity(
+                    name=actor.name,
+                    evidence_text=actor.evidence_text,
+                    source_file=actor.source_file,
+                    source_document_id=actor.source_document_id,
+                    page=actor.page,
+                    entity_type=actor.entity_type,
+                    jurisdiction=subject_entity.jurisdiction,
+                    confidence=actor.confidence,
+                )
+            )
+
+        # A named notarial venue is document context only.  Retain its
+        # explicit organization identity without turning it into the target or
+        # inventing an ownership, status, or corporate-role edge.
+        for venue in parse_formation_deed_notarial_venue_organizations(subject_segments):
+            entities.append(
+                build_parser_entity(
+                    name=venue.name,
+                    evidence_text=venue.evidence_text,
+                    source_file=venue.source_file,
+                    source_document_id=venue.source_document_id,
+                    page=venue.page,
+                    entity_type=venue.entity_type,
+                    jurisdiction=subject_entity.jurisdiction,
+                    confidence=venue.confidence,
+                )
+            )
+
+    special_ownerships = []
+    liechtenstein_ownership_ambiguities: list[str] = []
+    if subject_entity is not None:
+        liechtenstein_ownerships = parse_liechtenstein_ownerships(
+            subject_segments,
+            ambiguities=liechtenstein_ownership_ambiguities,
+        )
+        ambiguities.extend(liechtenstein_ownership_ambiguities)
+        special_ownerships = [
+            *parse_formation_deed_ownerships(
+                subject_segments,
+                subject_name=subject_entity.name,
+            ),
+            *liechtenstein_ownerships,
+        ]
+    if special_ownerships:
+        # These facts already passed their document-specific section and
+        # capital reconciliation checks. Prefer them over the broad fallback
+        # parser so the same economic holding cannot surface twice.
+        contributions = [
+            {
+                "name": assignment.name,
+                "amount": float(assignment.amount) if assignment.amount is not None else None,
+                "paid_amount": (
+                    float(assignment.paid_amount)
+                    if assignment.paid_amount is not None
+                    else None
+                ),
+                "currency": assignment.currency,
+                "ownership_percent": (
+                    float(assignment.ownership_percent)
+                    if assignment.ownership_percent is not None
+                    else None
+                ),
+                "evidence_text": assignment.evidence_text,
+                "source_file": assignment.source_file,
+                "source_document_id": assignment.source_document_id,
+                "page": assignment.page,
+                "confidence": assignment.confidence,
+                "provenance_type": assignment.provenance_type,
+            }
+            for assignment in special_ownerships
+        ]
+    elif not liechtenstein_ownership_ambiguities:
+        contributions = extract_shareholder_contributions(plan.segments)
+    else:
+        # A recognized but inconsistent LI table must not fall through to the
+        # generic positional parser, which could swap paid and total capital.
+        contributions = []
     if subject_entity is not None and contributions and plan.document_class != "partnership_register":
         for contribution in contributions:
             owner_name = normalize_whitespace(contribution.get("name") or "")
             if not owner_name:
                 continue
+            contribution_source_file = contribution.get("source_file") or subject_entity.source_file
+            contribution_page = contribution.get("page")
+            contribution_segment = next(
+                (
+                    segment
+                    for segment in subject_segments
+                    if segment.source_file == contribution_source_file and segment.page == contribution_page
+                ),
+                subject_segments[0] if subject_segments else None,
+            )
+            contribution_document_id = contribution.get("source_document_id") or getattr(
+                contribution_segment,
+                "source_document_id",
+                None,
+            )
+            contribution_method = (
+                contribution.get("extraction_method")
+                or getattr(contribution_segment, "extraction_method", None)
+                or "deterministic_parser"
+            )
+            contribution_confidence = contribution.get("confidence") or (
+                "medium"
+                if contribution.get("source_kind") in {"ocr_grid_candidate", "fallback_candidate_selection"}
+                else "high"
+            )
             owner_entity = build_parser_entity(
                 name=owner_name,
                 evidence_text=contribution.get("evidence_text") or owner_name,
-                source_file=subject_entity.source_file,
-                page=contribution.get("page"),
+                source_file=contribution_source_file,
+                source_document_id=contribution_document_id,
+                page=contribution_page,
                 entity_type=infer_entity_type_from_name(owner_name),
                 jurisdiction=subject_entity.jurisdiction,
+                confidence=contribution_confidence,
+                extraction_method=contribution_method,
             )
             entities.append(owner_entity)
             relationships.append(
@@ -1004,14 +1433,41 @@ def build_deterministic_document_facts(plan) -> tuple[object | None, bool, list[
                     to_name=subject_entity.name,
                     relationship_type="shareholder_of",
                     evidence_text=contribution.get("evidence_text") or owner_name,
-                    source_file=subject_entity.source_file,
-                    page=contribution.get("page"),
+                    source_file=contribution_source_file,
+                    source_document_id=contribution_document_id,
+                    page=contribution_page,
                     ownership_percent=normalize_ownership_percent(contribution.get("ownership_percent")),
+                    amount=contribution.get("amount"),
+                    paid_amount=contribution.get("paid_amount"),
+                    currency=contribution.get("currency"),
+                    amount_kind="subscribed_capital" if contribution.get("amount") is not None else None,
+                    confidence=contribution_confidence,
+                    extraction_method=contribution_method,
+                    provenance_type=contribution.get("provenance_type") or "deterministic_parser",
                 )
             )
 
     if plan.document_class == "partnership_register" and subject_entity is not None:
         partnership_relationships, partnership_notes = extract_partnership_role_relationships(plan.segments, entities, relationships)
+        known_entity_names = {normalize_whitespace(entity.name).casefold() for entity in entities}
+        for relationship in partnership_relationships:
+            normalized_source_name = normalize_whitespace(relationship.from_entity_name).casefold()
+            if normalized_source_name in known_entity_names:
+                continue
+            entities.append(
+                build_parser_entity(
+                    name=relationship.from_entity_name,
+                    evidence_text=relationship.evidence_text,
+                    source_file=relationship.source_file,
+                    source_document_id=relationship.source_document_id,
+                    page=relationship.page,
+                    entity_type=infer_entity_type_from_name(relationship.from_entity_name),
+                    jurisdiction=subject_entity.jurisdiction,
+                    confidence=relationship.confidence,
+                    extraction_method=relationship.extraction_method,
+                )
+            )
+            known_entity_names.add(normalized_source_name)
         relationships.extend(partnership_relationships)
         ambiguities.extend(f"parser_partnership: {note}" for note in partnership_notes)
 
@@ -1020,7 +1476,19 @@ def build_deterministic_document_facts(plan) -> tuple[object | None, bool, list[
 
     has_subject = subject_entity is not None
     has_structured_relationships = any(
-        relationship.relationship_type in {"shareholder_of", "managing_director_of", "general_partner_of", "limited_partner_of", "registered_at"}
+        relationship.relationship_type
+        in {
+            "shareholder_of",
+            "managing_director_of",
+            "insolvency_administrator_of",
+            "deputy_insolvency_administrator_of",
+            "auditor_of",
+            "authorized_representative_of",
+            "general_partner_of",
+            "limited_partner_of",
+            "registered_at",
+            "registered_seat",
+        }
         for relationship in relationships
     )
     sufficient = has_subject and has_structured_relationships

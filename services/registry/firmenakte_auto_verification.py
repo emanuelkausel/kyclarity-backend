@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import logging
 from datetime import datetime, timezone
-from typing import Any, Mapping
+from typing import Any, Literal, Mapping
 
 from domain.source_provenance import (
     ComparisonType,
@@ -11,6 +12,7 @@ from domain.source_provenance import (
     Materiality,
     ResolutionStatus,
 )
+from domain.logging_utils import log_event
 from services.registry.firmenakte_client import (
     FirmenakteClient,
     FirmenakteInputError,
@@ -159,6 +161,7 @@ def _decorate(
     request_count: int,
     resolved: bool,
     reason: str,
+    scope_binding_status: Literal["not_requested", "unverified", "server_bound"] | None = None,
 ) -> RegistryCheckResult:
     observations: dict[str, str | None] = {}
     if result.matched_record is not None:
@@ -175,32 +178,90 @@ def _decorate(
     resolved_facts = dict(_facts(extracted))
     if resolved:
         resolved_facts.update({key: value for key, value in observations.items() if value is not None})
-    return RegistryCheckResult.model_validate(
-        {
-            **result.model_dump(mode="python"),
-            "automatic_verification_attempted": request_count > 0,
-            "unique_company_resolved": resolved,
-            "extracted_facts": _facts(extracted),
-            "registry_observations": observations,
-            "resolved_verified_facts": resolved_facts,
-            "resolution_policy_id": AUTOMATIC_RESOLUTION_POLICY_ID if resolved else None,
-            "resolution_reason": reason,
-            "manual_review_required": not resolved or _has_open_contradiction(contradictions),
-            "provider_request_count": request_count,
-            "contradictions": contradictions,
-            "suggested_enrichments": {},
-        }
+    decorated = {
+        **result.model_dump(mode="python"),
+        "automatic_verification_attempted": request_count > 0,
+        "unique_company_resolved": resolved,
+        "extracted_facts": _facts(extracted),
+        "registry_observations": observations,
+        "resolved_verified_facts": resolved_facts,
+        "resolution_policy_id": AUTOMATIC_RESOLUTION_POLICY_ID if resolved else None,
+        "resolution_reason": reason,
+        "manual_review_required": not resolved or _has_open_contradiction(contradictions),
+        "provider_request_count": request_count,
+        "contradictions": contradictions,
+        "suggested_enrichments": {},
+    }
+    if scope_binding_status is not None:
+        decorated["scope_binding_status"] = scope_binding_status
+    return RegistryCheckResult.model_validate(decorated)
+
+
+def _safe_provider_failure(
+    extracted: ExtractedCompanyData,
+    *,
+    request_count: int,
+    reason: Literal["direct_lookup_unavailable", "search_unavailable"],
+    target_entity_id: str | None,
+    source_document_id: str | None,
+    scope_binding_status: Literal["not_requested", "unverified", "server_bound"],
+) -> RegistryCheckResult:
+    """Return a minimized failure while preserving attempts and server scope."""
+
+    result = reconcile_firmenakte_snapshot(
+        extracted,
+        unavailable_firmenakte_snapshot("provider_error"),
+        target_entity_id=target_entity_id,
+        source_document_id=source_document_id,
+    )
+    return _decorate(
+        result,
+        extracted,
+        request_count=request_count,
+        resolved=False,
+        reason=reason,
+        scope_binding_status=scope_binding_status,
+    )
+
+
+def _log_provider_failure(exc: Exception) -> None:
+    """Log only the exception class; provider messages can contain raw data."""
+
+    log_event(
+        logging.WARNING,
+        "Unexpected automatic Firmenakte provider failure was downgraded.",
+        step="registry_check",
+        status="degraded",
+        upstream_service="firmenakte",
+        error_type=exc.__class__.__name__,
     )
 
 
 async def run_automatic_firmenakte_verification(
-    extracted: ExtractedCompanyData, client: FirmenakteClient | None
+    extracted: ExtractedCompanyData,
+    client: FirmenakteClient | None,
+    *,
+    target_entity_id: str | None = None,
+    source_document_id: str | None = None,
+    scope_binding_status: Literal["not_requested", "unverified", "server_bound"] = "not_requested",
 ) -> RegistryCheckResult:
     """Use at most two calls and resolve only a unique exact company identity."""
 
     if client is None:
-        result = reconcile_firmenakte_snapshot(extracted, unavailable_firmenakte_snapshot("not_configured"))
-        return _decorate(result, extracted, request_count=0, resolved=False, reason="provider_not_configured")
+        result = reconcile_firmenakte_snapshot(
+            extracted,
+            unavailable_firmenakte_snapshot("not_configured"),
+            target_entity_id=target_entity_id,
+            source_document_id=source_document_id,
+        )
+        return _decorate(
+            result,
+            extracted,
+            request_count=0,
+            resolved=False,
+            reason="provider_not_configured",
+            scope_binding_status=scope_binding_status,
+        )
 
     requests = 0
     try:
@@ -208,54 +269,151 @@ async def run_automatic_firmenakte_verification(
     except FirmenakteInputError:
         fnr = None
 
-    if fnr is not None:
-        lookup = await client.lookup_company(fnr)
+    failure_reason: Literal["direct_lookup_unavailable", "search_unavailable"] = (
+        "search_unavailable"
+    )
+    try:
+        if fnr is not None:
+            # Count the provider-method invocation before awaiting it. This
+            # retains an actually begun request when transport, mapping, or a
+            # test adapter raises before producing a result.
+            requests += 1
+            failure_reason = "direct_lookup_unavailable"
+            lookup = await client.lookup_company(fnr)
+            detail = reconcile_firmenakte_snapshot(
+                extracted,
+                lookup.snapshot,
+                target_entity_id=target_entity_id,
+                source_document_id=source_document_id,
+            )
+            identity_conflict = any(
+                item.status == "mismatch"
+                for item in detail.field_comparisons
+                if item.field_name in {"company_name", "legal_form", "address_or_seat"}
+            )
+            if lookup.snapshot.availability.value != "unavailable" and not identity_conflict:
+                return _decorate(
+                    detail,
+                    extracted,
+                    request_count=requests,
+                    resolved=True,
+                    reason="valid_fnr_identity_consistent",
+                    scope_binding_status=scope_binding_status,
+                )
+            if (
+                lookup.snapshot.availability.value == "unavailable"
+                and lookup.snapshot.failure_classification != "not_found"
+            ):
+                return _decorate(
+                    detail,
+                    extracted,
+                    request_count=requests,
+                    resolved=False,
+                    reason="direct_lookup_unavailable",
+                    scope_binding_status=scope_binding_status,
+                )
+            if not extracted.company_name or requests >= MAX_REQUESTS_PER_TARGET:
+                return _decorate(
+                    detail,
+                    extracted,
+                    request_count=requests,
+                    resolved=False,
+                    reason="direct_lookup_identity_conflict",
+                    scope_binding_status=scope_binding_status,
+                )
+
+        if not extracted.company_name:
+            result = reconcile_firmenakte_snapshot(
+                extracted,
+                unavailable_firmenakte_snapshot("incomplete_identity"),
+                target_entity_id=target_entity_id,
+                source_document_id=source_document_id,
+            )
+            return _decorate(
+                result,
+                extracted,
+                request_count=requests,
+                resolved=False,
+                reason="company_name_missing",
+                scope_binding_status=scope_binding_status,
+            )
+
         requests += 1
-        detail = reconcile_firmenakte_snapshot(extracted, lookup.snapshot)
-        identity_conflict = any(
-            item.status == "mismatch"
-            for item in detail.field_comparisons
-            if item.field_name in {"company_name", "legal_form", "address_or_seat"}
+        failure_reason = "search_unavailable"
+        search = await client.search_companies(extracted.company_name)
+        if search.failure_snapshot is not None:
+            result = reconcile_firmenakte_snapshot(
+                extracted,
+                search.failure_snapshot,
+                target_entity_id=target_entity_id,
+                source_document_id=source_document_id,
+            )
+            return _decorate(
+                result,
+                extracted,
+                request_count=requests,
+                resolved=False,
+                reason="search_unavailable",
+                scope_binding_status=scope_binding_status,
+            )
+        if not search.result_set_complete:
+            result = reconcile_firmenakte_snapshot(
+                extracted,
+                unavailable_firmenakte_snapshot("incomplete_identity"),
+                target_entity_id=target_entity_id,
+                source_document_id=source_document_id,
+            )
+            return _decorate(
+                result,
+                extracted,
+                request_count=requests,
+                resolved=False,
+                reason=f"search_{search.completeness_reason}",
+                scope_binding_status=scope_binding_status,
+            )
+        candidate = _unique_exact_candidate(extracted, search.candidates)
+        if candidate is None:
+            result = reconcile_firmenakte_snapshot(
+                extracted,
+                unavailable_firmenakte_snapshot("incomplete_identity"),
+                target_entity_id=target_entity_id,
+                source_document_id=source_document_id,
+            )
+            return _decorate(
+                result,
+                extracted,
+                request_count=requests,
+                resolved=False,
+                reason="identity_ambiguous_or_conflicting",
+                scope_binding_status=scope_binding_status,
+            )
+        snapshot = map_firmenakte_response(
+            candidate,
+            http_status=200,
+            retrieved_at=search.retrieved_at or datetime.now(timezone.utc),
+            subject_entity_reference=f"firmenakte-search-match:{candidate['fnr']}",
         )
-        if lookup.snapshot.availability.value != "unavailable" and not identity_conflict:
-            return _decorate(detail, extracted, request_count=requests, resolved=True, reason="valid_fnr_identity_consistent")
-        if (
-            lookup.snapshot.availability.value == "unavailable"
-            and lookup.snapshot.failure_classification != "not_found"
-        ):
-            return _decorate(detail, extracted, request_count=requests, resolved=False, reason="direct_lookup_unavailable")
-        if not extracted.company_name or requests >= MAX_REQUESTS_PER_TARGET:
-            return _decorate(detail, extracted, request_count=requests, resolved=False, reason="direct_lookup_identity_conflict")
-
-    if not extracted.company_name:
-        result = reconcile_firmenakte_snapshot(extracted, unavailable_firmenakte_snapshot("incomplete_identity"))
-        return _decorate(result, extracted, request_count=requests, resolved=False, reason="company_name_missing")
-
-    search = await client.search_companies(extracted.company_name)
-    requests += 1
-    if search.failure_snapshot is not None:
-        result = reconcile_firmenakte_snapshot(extracted, search.failure_snapshot)
-        return _decorate(result, extracted, request_count=requests, resolved=False, reason="search_unavailable")
-    if not search.result_set_complete:
         result = reconcile_firmenakte_snapshot(
-            extracted, unavailable_firmenakte_snapshot("incomplete_identity")
+            extracted,
+            snapshot,
+            target_entity_id=target_entity_id,
+            source_document_id=source_document_id,
         )
         return _decorate(
             result,
             extracted,
             request_count=requests,
-            resolved=False,
-            reason=f"search_{search.completeness_reason}",
+            resolved=True,
+            reason="unique_exact_name_no_identity_conflict",
+            scope_binding_status=scope_binding_status,
         )
-    candidate = _unique_exact_candidate(extracted, search.candidates)
-    if candidate is None:
-        result = reconcile_firmenakte_snapshot(extracted, unavailable_firmenakte_snapshot("incomplete_identity"))
-        return _decorate(result, extracted, request_count=requests, resolved=False, reason="identity_ambiguous_or_conflicting")
-    snapshot = map_firmenakte_response(
-        candidate,
-        http_status=200,
-        retrieved_at=search.retrieved_at or datetime.now(timezone.utc),
-        subject_entity_reference=f"firmenakte-search-match:{candidate['fnr']}",
-    )
-    result = reconcile_firmenakte_snapshot(extracted, snapshot)
-    return _decorate(result, extracted, request_count=requests, resolved=True, reason="unique_exact_name_no_identity_conflict")
+    except Exception as exc:
+        _log_provider_failure(exc)
+        return _safe_provider_failure(
+            extracted,
+            request_count=requests,
+            reason=failure_reason,
+            target_entity_id=target_entity_id,
+            source_document_id=source_document_id,
+            scope_binding_status=scope_binding_status,
+        )

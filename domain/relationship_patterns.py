@@ -10,7 +10,7 @@ PARTNERSHIP_LEGAL_FORM_PATTERN = re.compile(
     r"\b("
     r"gmbh\s*&\s*co\s*kg|"
     r"kommanditgesellschaft|"
-    r"kommanditist(?:/in)?|"
+    r"kommanditist(?:/in|in)?|"
     r"komplement(?:aer|[aä])r?(?:in)?|"
     r"unbeschr(?:aenkt|[aä]nkt)\s+haftende(?:/r)?\s+gesellschafter(?:/in)?|"
     r"offene\s+gesellschaft|"
@@ -26,7 +26,7 @@ PARTNERSHIP_LEGAL_FORM_PATTERN = re.compile(
 )
 
 PARTNERSHIP_LIMITED_PARTNER_PATTERN = re.compile(
-    r"\b(kommanditist(?:/in)?|limited\s+partner|haftsumme)\b",
+    r"\b(kommanditist(?:/in|in)?|limited\s+partner|haftsumme)\b",
     re.I,
 )
 

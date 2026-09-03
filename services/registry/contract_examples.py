@@ -203,7 +203,13 @@ def completed_job_example(*, registry_check: RegistryCheckResult | None = None) 
         "document_result_type": "corporate",
         "entities": [],
         "relationships": [],
-        "corporate_result": {"entities": [], "relationships": []},
+        "corporate_result": {
+            "entities": [],
+            "relationships": [],
+            # A completed no-fact example still carries an explicit resolution
+            # outcome; a wholly empty default model is not a substantive result.
+            "graph": {"target_resolution_status": "unresolved"},
+        },
     }
     if registry_check is not None:
         serialized = registry_check.model_dump(mode="json")
@@ -242,11 +248,10 @@ def failed_job_example() -> JobStatusResponse:
         "code": "processing_error",
         "message": "Document processing failed.",
         "stage": "pipeline",
-        "type": "synthetic_failure",
-        "details": "Synthetic safe failure.",
+        "type": "processing_failure",
         "upstream_service": None,
         "request_id": "synthetic-request-1",
-        "failure_category": "processing",
+        "failure_category": "unknown_failure",
         "retryable": False,
     }
     payload.update(status="failed", failed_at=_NOW, error=error, last_error=error)

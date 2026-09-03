@@ -47,7 +47,14 @@ class RuntimeHardeningTests(unittest.TestCase):
 
         with patch(
             "services.job_handlers.execute_job_extraction",
-            new=AsyncMock(return_value={"document_result_type": "corporate", "entities": [], "relationships": [], "ubo_analysis": {}}),
+            new=AsyncMock(
+                return_value={
+                    "document_result_type": "corporate",
+                    "corporate_result": {
+                        "graph": {"target_resolution_status": "unresolved"},
+                    },
+                }
+            ),
         ) as execute_mock:
             asyncio.run(process_extraction_job("job-1", [payload], "req-1"))
 

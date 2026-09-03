@@ -37,11 +37,19 @@ from services.registry.firmenakte_client import FirmenakteClient, FirmenakteConf
 from services.runtime_state_store import RuntimeStateUnavailableError, get_runtime_state_store
 
 
-def _registry_result(note: str, *, registry_check_available: bool) -> RegistryCheckResult:
+def _registry_result(
+    note: str,
+    *,
+    registry_check_available: bool,
+    target_entity_id: str | None = None,
+    source_document_id: str | None = None,
+) -> RegistryCheckResult:
     return RegistryCheckResult(
         overall_status="insufficient_data",
         confidence_score=0.0,
         registry_check_available=registry_check_available,
+        target_entity_id=target_entity_id,
+        source_document_id=source_document_id,
         notes=[note],
     )
 
@@ -93,6 +101,8 @@ def reconcile_company_data(
     registry_company: RegistryCompanyData,
     *,
     confidence_score: float,
+    target_entity_id: str | None = None,
+    source_document_id: str | None = None,
 ) -> RegistryCheckResult:
     """Compare extracted company facts against one matched registry record."""
 
@@ -155,6 +165,8 @@ def reconcile_company_data(
         overall_status=overall_status,
         confidence_score=confidence_score,
         registry_check_available=True,
+        target_entity_id=target_entity_id,
+        source_document_id=source_document_id,
         matched_record=registry_company,
         field_comparisons=comparisons,
         suggested_enrichments=suggested_enrichments,
@@ -165,6 +177,9 @@ def reconcile_company_data(
 async def run_austrian_registry_check(
     extracted: ExtractedCompanyData,
     provider: RegistryProvider | None = None,
+    *,
+    target_entity_id: str | None = None,
+    source_document_id: str | None = None,
 ) -> RegistryCheckResult:
     """Resolve the best registry record and reconcile field-by-field."""
 
@@ -175,7 +190,13 @@ async def run_austrian_registry_check(
         if extracted.registration_number:
             by_reg_no = await provider.get_company_by_registration_number(extracted.registration_number)
             if by_reg_no is not None:
-                result = reconcile_company_data(extracted, by_reg_no, confidence_score=1.0)
+                result = reconcile_company_data(
+                    extracted,
+                    by_reg_no,
+                    confidence_score=1.0,
+                    target_entity_id=target_entity_id,
+                    source_document_id=source_document_id,
+                )
                 log_event(
                     logging.INFO,
                     "Austrian registry check completed.",
@@ -193,12 +214,22 @@ async def run_austrian_registry_check(
                 return result
 
         if not extracted.company_name:
-            return _registry_result("No company name or registration number available for registry lookup.", registry_check_available=False)
+            return _registry_result(
+                "No company name or registration number available for registry lookup.",
+                registry_check_available=False,
+                target_entity_id=target_entity_id,
+                source_document_id=source_document_id,
+            )
 
         candidates = await provider.search_company(_build_search_query(extracted))
         best_match = choose_best_match(extracted, candidates)
         if best_match is None:
-            result = _registry_result("No sufficiently confident registry match was found.", registry_check_available=True)
+            result = _registry_result(
+                "No sufficiently confident registry match was found.",
+                registry_check_available=True,
+                target_entity_id=target_entity_id,
+                source_document_id=source_document_id,
+            )
             log_event(
                 logging.INFO,
                 "Austrian registry check completed without a confident match.",
@@ -218,6 +249,8 @@ async def run_austrian_registry_check(
             extracted,
             best_match.registry_company,
             confidence_score=best_match.confidence_score,
+            target_entity_id=target_entity_id,
+            source_document_id=source_document_id,
         )
         log_event(
             logging.INFO,
@@ -250,7 +283,12 @@ async def run_austrian_registry_check(
                 "match_confidence": 0.0,
             },
         )
-        return _registry_result("Austrian registry provider is not configured.", registry_check_available=False)
+        return _registry_result(
+            "Austrian registry provider is not configured.",
+            registry_check_available=False,
+            target_entity_id=target_entity_id,
+            source_document_id=source_document_id,
+        )
     except RegistryProviderError as exc:
         provider_name = getattr(provider, "provider_name", "unknown")
         log_event(
@@ -268,7 +306,12 @@ async def run_austrian_registry_check(
                 "match_confidence": 0.0,
             },
         )
-        return _registry_result("Registry provider failed; returning insufficient_data fallback.", registry_check_available=False)
+        return _registry_result(
+            "Registry provider failed; returning insufficient_data fallback.",
+            registry_check_available=False,
+            target_entity_id=target_entity_id,
+            source_document_id=source_document_id,
+        )
 
 
 def extracted_company_from_corporate_payload(
@@ -303,9 +346,9 @@ def extracted_company_from_corporate_payload(
             "company_name": company_name,
             "registration_number": company_entity.get("registration_number"),
             "legal_form": company_legal_form,
-            "address": company_entity.get("address"),
-            "seat": None,
-            "status": None,
+            "address": company_entity.get("registered_address") or company_entity.get("address"),
+            "seat": company_entity.get("registered_seat"),
+            "status": company_entity.get("status"),
             "managing_directors": managing_directors,
         }
     )
@@ -379,6 +422,66 @@ def automatic_firmenakte_eligibility(
     return extracted, "eligible"
 
 
+def _server_bound_automatic_scope(
+    payload: dict[str, Any], *, target_entity_id: str
+) -> dict[str, str | None]:
+    """Resolve automatic-check correlation solely from server-built dossier state."""
+
+    source_document_id: str | None = None
+    target_scope_found = False
+    targets = payload.get("targets")
+    if isinstance(targets, list):
+        matching_targets = [
+            target
+            for target in targets
+            if isinstance(target, dict)
+            and target.get("target_entity_id") == target_entity_id
+        ]
+        if len(matching_targets) == 1:
+            target_scope_found = True
+            raw_source_ids = matching_targets[0].get("source_document_ids")
+            if isinstance(raw_source_ids, list):
+                source_ids = {
+                    value.strip()
+                    for value in raw_source_ids
+                    if isinstance(value, str) and value.strip()
+                }
+                # The public registry contract has one source_document_id. For
+                # a multi-document target, retain the bound target without
+                # fabricating an arbitrary primary document.
+                if len(source_ids) == 1:
+                    source_document_id = next(iter(source_ids))
+
+    if source_document_id is None and not target_scope_found:
+        target_entities = [
+            entity
+            for entity in payload.get("entities") or []
+            if isinstance(entity, dict) and entity.get("id") == target_entity_id
+        ]
+        if len(target_entities) == 1:
+            entity_document_id = target_entities[0].get("source_document_id")
+            if isinstance(entity_document_id, str) and entity_document_id.strip():
+                source_document_id = entity_document_id.strip()
+
+    document_ids = {
+        document_id.strip()
+        for document in payload.get("documents") or []
+        if isinstance(document, dict)
+        and isinstance((document_id := document.get("source_document_id")), str)
+        and document_id.strip()
+    }
+    if document_ids and source_document_id not in document_ids:
+        # Inconsistent internal scope must fail closed instead of publishing a
+        # source identifier that the dossier cannot dereference.
+        source_document_id = None
+
+    return {
+        "target_entity_id": target_entity_id,
+        "source_document_id": source_document_id,
+        "scope_binding_status": "server_bound",
+    }
+
+
 async def maybe_attach_registry_check(
     payload: dict[str, Any],
     provider: RegistryProvider | None = None,
@@ -387,22 +490,35 @@ async def maybe_attach_registry_check(
 ) -> dict[str, Any]:
     """Attach a best-effort registry check to existing corporate payloads behind a feature flag."""
 
-    if not ENABLE_AT_REGISTRY_AUTO_ENRICHMENT:
+    # Automatic enrichment is a strictly narrower capability than the manual
+    # registry endpoint.  Both switches must be enabled before any credential,
+    # idempotency-state, or transport path is touched.
+    if not (ENABLE_AT_REGISTRY_AUTO_ENRICHMENT and ENABLE_AT_REGISTRY_CHECK):
+        return payload
+    # The legacy generic provider path has no server-bound target scope,
+    # transport request accounting, or durable idempotency marker.  Keep it
+    # available for explicit manual checks, but never invoke it automatically.
+    if AT_REGISTRY_PROVIDER != "firmenakte":
         return payload
     if AT_REGISTRY_PROVIDER == "firmenakte":
-        if not (ENABLE_AT_REGISTRY_CHECK and ENABLE_FIRMENAKTE_PROVIDER):
+        if not ENABLE_FIRMENAKTE_PROVIDER:
             return payload
         extracted_company, _eligibility_reason = automatic_firmenakte_eligibility(payload)
         if extracted_company is None:
             return payload
         target_id = (payload.get("graph") or {}).get("target_entity_id")
         target = next(entity for entity in payload["entities"] if entity.get("id") == target_id)
+        automatic_scope = _server_bound_automatic_scope(
+            payload,
+            target_entity_id=target_id,
+        )
         job_id = registry_job_id_ctx.get()
         marker_key = None
         if job_id != "-":
             identity = "\x1f".join(
                 [
                     str(target.get("id") or ""),
+                    str(automatic_scope["source_document_id"] or ""),
                     extracted_company.company_name or "",
                     extracted_company.registration_number or "",
                 ]
@@ -417,8 +533,23 @@ async def maybe_attach_registry_check(
                 if isinstance(existing, dict) and existing.get("state") == "started":
                     # A claimed worker may be restarted after spending quota.
                     # Never repeat an uncertain call; the manual endpoint remains available.
-                    result = await run_automatic_firmenakte_verification(extracted_company, None)
-                    result = result.model_copy(update={"resolution_reason": "prior_attempt_outcome_unknown"})
+                    # A durable ``started`` marker cannot prove whether the
+                    # transport completed, but it does prove that the automatic
+                    # attempt entered the quota-bearing section. Conservatively
+                    # retain one attempt so a failed completed-marker write
+                    # cannot later publish a false zero-call result.
+                    result = await run_automatic_firmenakte_verification(
+                        extracted_company,
+                        None,
+                        **automatic_scope,
+                    )
+                    result = result.model_copy(
+                        update={
+                            "automatic_verification_attempted": True,
+                            "provider_request_count": 1,
+                            "resolution_reason": "prior_attempt_outcome_unknown",
+                        }
+                    )
                     payload["registry_check"] = result.model_dump(mode="json")
                     return payload
                 get_runtime_state_store().set_with_ttl(
@@ -427,7 +558,11 @@ async def maybe_attach_registry_check(
                     max(JOB_RETENTION_COMPLETED_SECONDS, 1.0),
                 )
             except RuntimeStateUnavailableError:
-                result = await run_automatic_firmenakte_verification(extracted_company, None)
+                result = await run_automatic_firmenakte_verification(
+                    extracted_company,
+                    None,
+                    **automatic_scope,
+                )
                 result = result.model_copy(update={"resolution_reason": "idempotency_state_unavailable"})
                 payload["registry_check"] = result.model_dump(mode="json")
                 return payload
@@ -440,7 +575,11 @@ async def maybe_attach_registry_check(
             except FirmenakteConfigurationError:
                 pass
         try:
-            result = await run_automatic_firmenakte_verification(extracted_company, client)
+            result = await run_automatic_firmenakte_verification(
+                extracted_company,
+                client,
+                **automatic_scope,
+            )
         except Exception as exc:
             log_event(
                 logging.WARNING,
@@ -450,7 +589,11 @@ async def maybe_attach_registry_check(
                 upstream_service="firmenakte",
                 error_type=exc.__class__.__name__,
             )
-            result = await run_automatic_firmenakte_verification(extracted_company, None)
+            result = await run_automatic_firmenakte_verification(
+                extracted_company,
+                None,
+                **automatic_scope,
+            )
         finally:
             if client is not None and owns_client:
                 await client.aclose()
@@ -465,32 +608,6 @@ async def maybe_attach_registry_check(
             except RuntimeStateUnavailableError:
                 pass
         return payload
-    extracted_company = extracted_company_from_corporate_payload(payload)
-    if extracted_company is None:
-        payload["registry_check"] = RegistryCheckResult(
-            overall_status="insufficient_data",
-            confidence_score=0.0,
-            registry_check_available=False,
-            notes=["No company entity available for Austrian registry verification."],
-        ).model_dump(mode="json")
-        return payload
-    try:
-        result = await run_austrian_registry_check(extracted_company, provider=provider)
-    except Exception as exc:
-        log_event(
-            logging.WARNING,
-            "Unexpected Austrian registry-check failure was downgraded.",
-            step="registry_check",
-            status="degraded",
-            upstream_service="austrian_registry",
-            error_type=exc.__class__.__name__,
-            details={
-                "provider_name": getattr(provider, "provider_name", "unknown"),
-                "request_success": False,
-                "registry_check_available": False,
-                "match_confidence": 0.0,
-            },
-        )
-        result = _registry_result("Unexpected registry-check failure was downgraded to insufficient_data.", registry_check_available=False)
-    payload["registry_check"] = result.model_dump(mode="json")
+    # The Firmenakte branch always returns above. This defensive return keeps
+    # future providers fail-closed unless they implement the same guarantees.
     return payload

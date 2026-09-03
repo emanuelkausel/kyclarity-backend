@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 ENTITY_TYPES = (
     "person",
@@ -40,6 +40,12 @@ RELATIONSHIP_TYPES = (
     "trustee_of",
     "settlor_of",
     "registered_at",
+    "registered_address",
+    "registered_seat",
+    "insolvency_administrator_of",
+    "deputy_insolvency_administrator_of",
+    "auditor_of",
+    "authorized_representative_of",
     "mentioned_in",
     "merged_with",
     "absorbed_entity_of",
@@ -55,6 +61,51 @@ CONTROL_BASIS = (
     "senior_managing_official",
 )
 CHAIN_BASIS = ("direct", "indirect", "control_only")
+
+
+class EvidenceReference(BaseModel):
+    """Document-scoped support for one extracted or derived fact.
+
+    Fields remain nullable so legacy and deterministically derived facts can be
+    represented while the extraction pipeline is migrated to complete source
+    references. The pipeline, rather than this compatibility model, is
+    responsible for bounding evidence text before it reaches a public payload.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    source_document_id: str | None = None
+    source_file: str | None = None
+    page: int | None = Field(default=None, ge=1)
+    evidence_text: str | None = None
+    extraction_method: str | None = None
+    provenance_type: str | None = None
+
+
+class CompanyStatusEvent(BaseModel):
+    """One explicitly sourced lifecycle or insolvency event."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    status_type: str | None = None
+    status: str | None = None
+    event_date: str | None = None
+    source_document_id: str | None = None
+    source_file: str | None = None
+    page: int | None = Field(default=None, ge=1)
+    evidence_text: str | None = None
+    confidence: Literal["high", "medium", "low"] | None = None
+
+
+class CompanyStatusDetails(BaseModel):
+    """Closed status schema suitable for strict structured extraction."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    events: list[CompanyStatusEvent] = Field(default_factory=list)
+    observed_statuses: list[str] = Field(default_factory=list)
+    status_conflict: bool = False
+    status_resolution: str | None = None
 
 
 class Entity(BaseModel):
@@ -77,9 +128,16 @@ class Entity(BaseModel):
     jurisdiction: str | None = None
     registration_number: str | None = None
     address: str | None = None
+    registered_seat: str | None = None
+    registered_address: str | None = None
+    status: str | None = None
+    status_details: CompanyStatusDetails | None = None
     source_file: str | None = None
-    page: int | None = None
+    source_document_id: str | None = None
+    page: int | None = Field(default=None, ge=1)
     evidence_text: str
+    extraction_method: str | None = None
+    evidence_references: list[EvidenceReference] = Field(default_factory=list)
     confidence: Literal["high", "medium", "low"]
 
 
@@ -112,6 +170,12 @@ class Relationship(BaseModel):
         "trustee_of",
         "settlor_of",
         "registered_at",
+        "registered_address",
+        "registered_seat",
+        "insolvency_administrator_of",
+        "deputy_insolvency_administrator_of",
+        "auditor_of",
+        "authorized_representative_of",
         "mentioned_in",
         "merged_with",
         "absorbed_entity_of",
@@ -119,10 +183,49 @@ class Relationship(BaseModel):
     ]
     ownership_percent: float | None = None
     ownership_basis: Literal["direct", "indirect", "unknown"]
+    amount: float | None = Field(default=None, ge=0)
+    paid_amount: float | None = Field(default=None, ge=0)
+    currency: str | None = None
+    amount_kind: str | None = None
     source_file: str | None = None
-    page: int | None = None
+    source_document_id: str | None = None
+    page: int | None = Field(default=None, ge=1)
     evidence_text: str
+    extraction_method: str | None = None
+    evidence_references: list[EvidenceReference] = Field(default_factory=list)
     confidence: Literal["high", "medium", "low"]
+
+    @model_validator(mode="after")
+    def validate_economic_fields(self) -> "Relationship":
+        """Keep capital and liability amounts on their applicable legal roles."""
+
+        economic_fields_present = any(
+            value is not None
+            for value in (self.amount, self.paid_amount, self.currency, self.amount_kind)
+        )
+        if not economic_fields_present:
+            return self
+
+        if self.relationship_type not in {"owns", "shareholder_of", "limited_partner_of"}:
+            raise ValueError(
+                "amount, paid_amount, currency, and amount_kind are only valid on "
+                "ownership or limited-partner relationships"
+            )
+        if self.amount is not None and self.paid_amount is not None and self.paid_amount > self.amount + 0.01:
+            raise ValueError("paid_amount must not exceed amount")
+
+        if self.relationship_type == "limited_partner_of":
+            if self.paid_amount is not None:
+                raise ValueError("limited-partner liability must not be represented as paid capital")
+            if self.amount_kind not in {None, "liability_amount"}:
+                raise ValueError("limited-partner amounts must use amount_kind='liability_amount'")
+            if (self.amount is not None or self.currency is not None) and self.amount_kind != "liability_amount":
+                raise ValueError("limited-partner economic fields require amount_kind='liability_amount'")
+            if self.amount_kind == "liability_amount" and self.amount is None:
+                raise ValueError("limited-partner liability metadata requires an explicit amount")
+        elif self.amount_kind not in {None, "subscribed_capital", "capital_contribution"}:
+            raise ValueError("ownership amounts must describe subscribed capital")
+        return self
 
 
 class ChunkExtractionResult(BaseModel):

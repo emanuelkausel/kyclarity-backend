@@ -343,7 +343,7 @@ class RegistryEndpointTests(unittest.TestCase):
 
 
 class RegistryExtractionIntegrationTests(unittest.TestCase):
-    def test_maybe_attach_registry_check_downgrades_provider_failure_without_breaking_payload(self):
+    def test_legacy_provider_is_never_called_by_automatic_enrichment(self):
         class FailingProvider(RegistryProvider):
             provider_name = "compass"
 
@@ -367,12 +367,12 @@ class RegistryExtractionIntegrationTests(unittest.TestCase):
             "relationships": [],
             "graph": {"target_entity_id": "company-1"},
         }
-        with patch("services.registry.reconciliation.ENABLE_AT_REGISTRY_AUTO_ENRICHMENT", True):
+        with patch("services.registry.reconciliation.ENABLE_AT_REGISTRY_AUTO_ENRICHMENT", True), patch(
+            "services.registry.reconciliation.ENABLE_AT_REGISTRY_CHECK", True
+        ), patch("services.registry.reconciliation.AT_REGISTRY_PROVIDER", "compass"):
             payload = asyncio.run(maybe_attach_registry_check(dict(corporate_payload), provider=FailingProvider()))
         self.assertEqual(payload["entities"][0]["name"], "Acme GmbH")
-        self.assertEqual(payload["registry_check"]["overall_status"], "insufficient_data")
-        self.assertFalse(payload["registry_check"]["registry_check_available"])
-        self.assertIn("Unexpected registry-check failure", payload["registry_check"]["notes"][0])
+        self.assertNotIn("registry_check", payload)
 
 
 class HttpProviderBehaviorTests(unittest.TestCase):

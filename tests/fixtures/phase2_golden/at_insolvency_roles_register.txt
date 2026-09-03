@@ -1,0 +1,25 @@
+SYNTHETIC TEST FIXTURE — NOT A REAL REGISTER EXCERPT
+FIRMENBUCH
+FN 610004 c
+FIRMA
+Sonnenfeld Beteiligung Synthetic GmbH
+RECHTSFORM
+Gesellschaft mit beschränkter Haftung
+SITZ
+Musterstadt
+STAMMKAPITAL EUR 35.000,00
+GESCHÄFTSFÜHRER/IN (handelsrechtlich)
+A Nika Beispiel
+vertritt selbständig
+MASSEVERWALTER/IN
+B Stefan Muster
+STELLVERTRETER/IN DES MASSEVERWALTERS
+C Katja Platzhalter
+GESELLSCHAFTER/IN STAMMEINLAGE HIERAUF GELEISTET
+D Sonnenfeld Holding Synthetic GmbH EUR 32.875,00 EUR 32.875,00
+E Gamma Beteiligung Synthetic GmbH EUR 2.125,00 EUR 2.125,00
+SUMMEN EUR 35.000,00 EUR 35.000,00
+INSOLVENZ
+Eröffnung des Sanierungsverfahrens ohne Eigenverwaltung im synthetischen Testfall am 01.02.2026.
+Änderung der Bezeichnung von Sanierungsverfahren in Konkursverfahren am 02.03.2026.
+Die Gesellschaft ist im synthetischen Testfall infolge Eröffnung des Konkursverfahrens aufgelöst.

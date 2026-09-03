@@ -63,19 +63,36 @@ class RuntimeStateStoreTests(unittest.TestCase):
             files=["scan.pdf"],
         )
         create_job(job)
+        retained_entity = {
+            "id": "entity-1",
+            "type": "company",
+            "name": "Example GmbH",
+            "evidence_text": "SECRET OCR LINE",
+            "source_file": "scan.pdf",
+            "source_document_id": "document_0001",
+            "page": 1,
+            "extraction_method": "deterministic_parser",
+            "evidence_references": [
+                {
+                    "source_document_id": "document_0001",
+                    "source_file": "scan.pdf",
+                    "page": 1,
+                    "evidence_text": "SECRET OCR LINE",
+                    "extraction_method": "deterministic_parser",
+                }
+            ],
+        }
         update_job(
             job,
             status="completed",
             result={
-                "entities": [
-                    {
-                        "id": "entity-1",
-                        "type": "company",
-                        "name": "Example GmbH",
-                        "evidence_text": "SECRET OCR LINE",
-                        "source_file": "scan.pdf",
-                    }
-                ]
+                "document_result_type": "corporate",
+                "entities": [retained_entity],
+                "relationships": [],
+                "corporate_result": {
+                    "entities": [retained_entity],
+                    "relationships": [],
+                },
             },
         )
 
@@ -86,8 +103,14 @@ class RuntimeStateStoreTests(unittest.TestCase):
         self.assertIsNotNone(reloaded_job)
         self.assertEqual(reloaded_job.status, "completed")
         self.assertEqual(get_job_by_request("client-a", "req-1").job_id, "job-1")
-        self.assertEqual(reloaded_job.result["entities"][0]["evidence_text"], None)
-        self.assertEqual(reloaded_job.result["entities"][0]["source_file"], None)
+        self.assertEqual(
+            reloaded_job.result["entities"][0]["evidence_text"],
+            "[evidence withheld by retention policy]",
+        )
+        self.assertEqual(
+            reloaded_job.result["entities"][0]["source_file"],
+            "[source file withheld by retention policy]",
+        )
         self.assertEqual(reloaded_job.result_version, CURRENT_RESULT_VERSION)
         self.assertEqual(reloaded_job.result["result_version"], CURRENT_RESULT_VERSION)
 

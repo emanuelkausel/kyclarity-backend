@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import unittest
+from unittest.mock import patch
 
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -10,6 +11,103 @@ from evals.private_smoke import evaluate_smoke_case_payload, run_smoke_suite
 
 
 class PrivateSmokeTests(unittest.TestCase):
+    def test_exact_only_entity_collision_fails_before_extraction(self):
+        dataset = {
+            "version": "synthetic_smoke_v1",
+            "cases": [
+                {
+                    "case_id": "synthetic_exact_entity_collision",
+                    "fixtures": [],
+                    "expectations": {
+                        "exact_entities": [
+                            {"type": "company", "name": "Synthetic Alpha Holdings GmbH"}
+                        ],
+                        "forbidden_entities": [
+                            {"type": "company", "name": "Synthetic Alpha Holdings Gmbi"}
+                        ],
+                    },
+                }
+            ],
+        }
+        with TemporaryDirectory() as tmp_dir:
+            dataset_path = Path(tmp_dir) / "smoke_cases.json"
+            dataset_path.write_text(json.dumps(dataset), encoding="utf-8")
+
+            with patch(
+                "evals.private_smoke._run_case",
+                side_effect=AssertionError("invalid contracts must fail before extraction"),
+            ) as run_case:
+                with self.assertRaisesRegex(ValueError, "entity collision"):
+                    run_smoke_suite(dataset_path)
+
+            run_case.assert_not_called()
+
+    def test_normalized_required_forbidden_collision_fails_before_extraction(self):
+        dataset = {
+            "version": "synthetic_smoke_v1",
+            "cases": [
+                {
+                    "case_id": "synthetic_relationship_collision",
+                    "fixtures": [],
+                    "expectations": {
+                        "relationships": [
+                            {
+                                "type": "owns",
+                                "from": "Synthetic Alpha Holdings GmbH",
+                                "to": "Synthetic Workshop Operations GmbH",
+                            }
+                        ],
+                        "forbidden_relationships": [
+                            {
+                                "type": "owns",
+                                "from": "Synthetic Alpha Holdings Gmbi",
+                                "to": "Synthetic Workshop Operations GmbH",
+                            }
+                        ],
+                    },
+                }
+            ],
+        }
+        with TemporaryDirectory() as tmp_dir:
+            dataset_path = Path(tmp_dir) / "smoke_cases.json"
+            dataset_path.write_text(json.dumps(dataset), encoding="utf-8")
+
+            with patch(
+                "evals.private_smoke._run_case",
+                side_effect=AssertionError("invalid contracts must fail before extraction"),
+            ) as run_case:
+                with self.assertRaisesRegex(ValueError, "relationship collision"):
+                    run_smoke_suite(dataset_path)
+
+            run_case.assert_not_called()
+
+    def test_exact_entity_spelling_catches_normalization_equivalent_synthetic_typo(self):
+        case = {
+            "case_id": "synthetic_entity_spelling",
+            "fixtures": [],
+            "expectations": {
+                "entities": [{"type": "company", "name": "Synthetic Alpha Holdings GmbH"}],
+                "exact_entities": [{"type": "company", "name": "Synthetic Alpha Holdings GmbH"}],
+            },
+        }
+        payload = {
+            "entities": [{"type": "company", "name": "Synthetic Alpha Holdings Gmbi"}],
+            "relationships": [],
+            "graph": {"target_entity_id": None},
+            "ubo_analysis": {"target_entity": None, "ubo_list": []},
+        }
+
+        result = evaluate_smoke_case_payload(case, payload)
+
+        # Normalized presence intentionally accepts the OCR-equivalent token;
+        # the explicit serialized-spelling check must still fail it.
+        self.assertEqual(result.entity_found, 1)
+        self.assertEqual(result.issue_categories, ["exact_entity_spelling_mismatch"])
+        self.assertEqual(result.failed_checks, ["entities_exact_spelling"])
+
+        payload["entities"][0]["name"] = "Synthetic Alpha Holdings GmbH"
+        self.assertTrue(evaluate_smoke_case_payload(case, payload).passed)
+
     def test_smoke_case_reports_only_categories_and_counts(self):
         case = {
             "case_id": "ocr_scan_case",

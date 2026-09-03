@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from config.runtime import UploadedFilePayload
+from domain.normalization import normalize_whitespace
 from evals.extraction_quality import (
     REQUIRED_PAYLOAD_KEYS,
     _build_normalized_snapshot,
@@ -96,6 +97,48 @@ def _record_counter(records: list[dict[str, Any]], key_fields: tuple[str, ...]) 
     return Counter(tuple(record.get(field) for field in key_fields) for record in records)
 
 
+def _validate_expectation_contract(case: dict[str, Any]) -> None:
+    """Reject smoke contracts whose normalized requirements contradict forbiddens."""
+
+    expectations = case.get("expectations", {})
+    # ``exact_entities`` strengthens serialized spelling checks, but each item
+    # is still a required entity for normalized contract linting. Otherwise an
+    # exact-only requirement could contradict a forbidden OCR-equivalent name
+    # and reach extraction before the contradiction is noticed.
+    required_entity_items = [
+        *expectations.get("entities", []),
+        *expectations.get("exact_entities", []),
+    ]
+    required_entities = {
+        (item["type"], item["name_key"])
+        for item in map(_normalize_expected_entity, required_entity_items)
+    }
+    forbidden_entities = {
+        (item["type"], item["name_key"])
+        for item in map(_normalize_entity_record, expectations.get("forbidden_entities", []))
+    }
+    if required_entities.intersection(forbidden_entities):
+        raise ValueError(
+            f"Smoke case {case.get('case_id', '<unknown>')!r} has a normalized "
+            "required/forbidden entity collision."
+        )
+
+    relationship_fields = ("type", "from_key", "to_key")
+    required_relationships = {
+        tuple(item[field] for field in relationship_fields)
+        for item in map(_normalize_expected_relationship, expectations.get("relationships", []))
+    }
+    forbidden_relationships = {
+        tuple(item[field] for field in relationship_fields)
+        for item in map(_normalize_expected_relationship, expectations.get("forbidden_relationships", []))
+    }
+    if required_relationships.intersection(forbidden_relationships):
+        raise ValueError(
+            f"Smoke case {case.get('case_id', '<unknown>')!r} has a normalized "
+            "required/forbidden relationship collision."
+        )
+
+
 def _extract_upstream_failure_types(payload: dict[str, Any]) -> list[str]:
     failures: set[str] = set()
     for entry in payload.get("processing_errors") or []:
@@ -129,6 +172,7 @@ def _extract_processing_failure_categories(payload: dict[str, Any]) -> list[str]
 
 
 def evaluate_smoke_case_payload(case: dict[str, Any], payload: dict[str, Any]) -> SmokeCaseResult:
+    _validate_expectation_contract(case)
     normalized_payload = _coerce_payload_for_eval(payload)
     payload_valid = REQUIRED_PAYLOAD_KEYS.issubset(normalized_payload)
     snapshot = _build_normalized_snapshot(payload)
@@ -150,6 +194,19 @@ def evaluate_smoke_case_payload(case: dict[str, Any], payload: dict[str, Any]) -
     if entity_found < sum(entity_expected_counter.values()):
         issue_categories.append("missing_expected_entities")
         failed_checks.append("entities_presence")
+
+    exact_expected_entities = Counter(
+        (str(item.get("type") or ""), normalize_whitespace(item.get("name") or ""))
+        for item in expectations.get("exact_entities", [])
+    )
+    exact_found_entities = Counter(
+        (str(item.get("type") or ""), normalize_whitespace(item.get("name") or ""))
+        for item in normalized_payload.get("entities", [])
+        if isinstance(item, dict)
+    )
+    if any(exact_found_entities.get(key, 0) < count for key, count in exact_expected_entities.items()):
+        issue_categories.append("exact_entity_spelling_mismatch")
+        failed_checks.append("entities_exact_spelling")
 
     expected_relationships = [_normalize_expected_relationship(item) for item in expectations.get("relationships", [])]
     relationship_expected_counter = _record_counter(expected_relationships, ("type", "from_key", "to_key"))
@@ -280,7 +337,12 @@ def run_smoke_suite(
     tier: str | None = None,
 ) -> dict[str, Any]:
     dataset = _load_dataset(dataset_path)
-    selected_cases = dataset.get("cases", [])
+    all_cases = dataset.get("cases", [])
+    # Fail before reading documents or invoking extraction so a contradictory
+    # private contract can never produce a misleading green smoke result.
+    for case in all_cases:
+        _validate_expectation_contract(case)
+    selected_cases = list(all_cases)
     if case_id is not None:
         selected_cases = [case for case in selected_cases if case["case_id"] == case_id]
     if category is not None:

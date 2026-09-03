@@ -216,6 +216,9 @@ def _stale_contradictions(snapshot: SourceSnapshot) -> tuple[Contradiction, ...]
 def reconcile_firmenakte_snapshot(
     extracted: ExtractedCompanyData,
     snapshot: SourceSnapshot,
+    *,
+    target_entity_id: str | None = None,
+    source_document_id: str | None = None,
 ) -> RegistryCheckResult:
     """Compare sources deterministically and never choose a winning value."""
 
@@ -224,6 +227,8 @@ def reconcile_firmenakte_snapshot(
             overall_status="insufficient_data",
             confidence_score=0.0,
             registry_check_available=False,
+            target_entity_id=target_entity_id,
+            source_document_id=source_document_id,
             notes=["Firmenakte registry source was unavailable."],
             source_snapshot=snapshot.model_dump(mode="json"),
         )
@@ -261,6 +266,8 @@ def reconcile_firmenakte_snapshot(
         overall_status=overall_status,
         confidence_score=1.0,
         registry_check_available=True,
+        target_entity_id=target_entity_id,
+        source_document_id=source_document_id,
         matched_record=_registry_company(snapshot),
         field_comparisons=comparisons,
         # Deliberately empty: a commercial provider never wins automatically.
@@ -276,11 +283,18 @@ async def run_firmenakte_registry_check(
     client: FirmenakteClient | None,
     *,
     lookup_registration_number: str | None = None,
+    target_entity_id: str | None = None,
+    source_document_id: str | None = None,
 ) -> RegistryCheckResult:
     """Run one exact-FNR lookup with controlled configuration and input failures."""
 
     if client is None:
-        return reconcile_firmenakte_snapshot(extracted, unavailable_firmenakte_snapshot("not_configured"))
+        return reconcile_firmenakte_snapshot(
+            extracted,
+            unavailable_firmenakte_snapshot("not_configured"),
+            target_entity_id=target_entity_id,
+            source_document_id=source_document_id,
+        )
     lookup_value = (
         lookup_registration_number
         if lookup_registration_number is not None
@@ -289,9 +303,24 @@ async def run_firmenakte_registry_check(
     try:
         registration_number = normalize_firmenakte_lookup_fnr(lookup_value or "")
     except FirmenakteInputError:
-        return reconcile_firmenakte_snapshot(extracted, unavailable_firmenakte_snapshot("invalid_response"))
+        return reconcile_firmenakte_snapshot(
+            extracted,
+            unavailable_firmenakte_snapshot("invalid_response"),
+            target_entity_id=target_entity_id,
+            source_document_id=source_document_id,
+        )
     try:
         lookup = await client.lookup_company(registration_number)
     except FirmenakteConfigurationError:
-        return reconcile_firmenakte_snapshot(extracted, unavailable_firmenakte_snapshot("not_configured"))
-    return reconcile_firmenakte_snapshot(extracted, lookup.snapshot)
+        return reconcile_firmenakte_snapshot(
+            extracted,
+            unavailable_firmenakte_snapshot("not_configured"),
+            target_entity_id=target_entity_id,
+            source_document_id=source_document_id,
+        )
+    return reconcile_firmenakte_snapshot(
+        extracted,
+        lookup.snapshot,
+        target_entity_id=target_entity_id,
+        source_document_id=source_document_id,
+    )

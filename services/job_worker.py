@@ -100,10 +100,13 @@ async def _process_claimed_job(job_id: str, worker_id: str) -> None:
             job,
             status=JOB_STATUS_TIMED_OUT,
             last_error={
+                "code": "processing_error",
+                "message": "Document processing timed out.",
                 "stage": "pipeline",
                 "upstream_service": "pipeline",
                 "type": "timeout",
-                "details": f"Job exceeded {JOB_PROCESSING_TIMEOUT_SECONDS} seconds.",
+                "failure_category": "timeout",
+                "retryable": False,
                 "request_id": job.request_id,
             },
         )
@@ -113,7 +116,16 @@ async def _process_claimed_job(job_id: str, worker_id: str) -> None:
         terminal_status = JOB_STATUS_TIMED_OUT if getattr(exc, "status_code", None) == 504 else JOB_STATUS_FAILED
         update_job(job, status=terminal_status, last_error=job_handlers.build_job_error_payload(exc))
         purge_job_spool(job.spool_path)
-        log_event(logging.ERROR, f"Job {job_id} failed", step="job", status="failed", error_type=type(exc).__name__, exc_info=True)
+        # Worker exceptions may embed provider responses or extracted document
+        # material; log the allowlisted type without serializing the traceback.
+        log_event(
+            logging.ERROR,
+            f"Job {job_id} failed",
+            step="job",
+            status="failed",
+            error_type=type(exc).__name__,
+            exc_info=False,
+        )
     finally:
         from services.auth_service import release_concurrent_job_slot
 
@@ -144,7 +156,9 @@ async def _job_worker_loop(worker_id: str, stop_event: asyncio.Event) -> None:
                 step="job_worker",
                 status="failed",
                 error_type="worker_loop_error",
-                exc_info=True,
+                # The loop boundary has no request-local context with which to
+                # prove exception contents safe for logging.
+                exc_info=False,
             )
             await asyncio.sleep(JOB_WORKER_POLL_SECONDS)
 

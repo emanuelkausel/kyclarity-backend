@@ -42,6 +42,7 @@ from domain.normalization import (
 from domain.reference_resolution import build_entity_alias_index, resolve_entity_reference, resolve_entity_reference_detailed
 from domain.target_resolution import TargetResolutionResult, resolve_target_entity, resolve_target_entity_detailed
 from parsers import share_capital as share_capital_parser
+from parsers.corporate_sections import parse_liechtenstein_ownerships
 from schemas import Entity, FinalUBOResult, Relationship, UBOAnalysis
 from services.parser_service import (
     build_parser_entity,
@@ -54,11 +55,15 @@ from services.parser_service import (
     strip_person_birth_details,
 )
 from services.relationship_service import (
+    ADDRESS_RELATIONSHIP_TYPES,
+    STRICT_ENDPOINT_RELATIONSHIP_TYPES,
     apply_share_capital_relationship_updates,
     build_ownership_consistency_notes,
+    contribution_source_scope,
     extract_partnership_role_relationships,
     filter_irrelevant_relationships,
     normalize_ownership_graph,
+    relationship_endpoint_type_preferences as graph_relationship_endpoint_type_preferences,
     repair_relationship_targets,
     target_structure_kind,
     validate_relationship_graph,
@@ -79,6 +84,9 @@ STRUCTURAL_RELATIONSHIP_TYPES = {
     "trustee_of",
     "settlor_of",
 }
+PUBLIC_EVIDENCE_TEXT_LIMIT = 400
+PUBLIC_PROVENANCE_SOURCE_FILE_WITHHELD = "[source file withheld by response policy]"
+PUBLIC_PROVENANCE_EVIDENCE_TEXT_WITHHELD = "[evidence withheld by response policy]"
 PARTNERSHIP_GRAPH_RELATIONSHIP_TYPES = {"limited_partner_of", "general_partner_of"}
 FOUNDATION_GRAPH_RELATIONSHIP_TYPES = {
     "foundation_board_member_of",
@@ -88,20 +96,34 @@ FOUNDATION_GRAPH_RELATIONSHIP_TYPES = {
 }
 
 
-def _resolution_confidence_from_statuses(statuses: list[str], confidences: list[str]) -> str:
-    """Collapse per-edge resolution signals into one stable frontend contract value."""
+def _resolution_confidence_from_statuses(statuses: list[str]) -> str:
+    """Collapse endpoint matching outcomes without borrowing fact confidence.
+
+    ``EntityResolutionResult.confidence`` reflects the confidence of the
+    matched entity fact.  It must not lower or raise confidence in the separate
+    question of whether a relationship endpoint was resolved unambiguously.
+    """
 
     if any(status in {"ambiguous", "unresolved"} for status in statuses):
         return "low"
     if any(status == "low_confidence" for status in statuses):
         return "medium"
-    if not confidences:
-        return "high"
-    if all(level == "high" for level in confidences):
-        return "high"
-    if any(level == "low" for level in confidences):
+    if any(status != "resolved" for status in statuses):
         return "low"
-    return "medium"
+    return "high"
+
+
+def _aggregate_factual_confidence(confidences: list[str]) -> str | None:
+    """Return the weakest asserted fact confidence, or ``None`` for no facts."""
+
+    normalized = [level for level in confidences if level in {"high", "medium", "low"}]
+    if not normalized:
+        return None
+    if "low" in normalized:
+        return "low"
+    if "medium" in normalized:
+        return "medium"
+    return "high"
 
 
 def _relationship_resolution_status(from_status: str, to_status: str) -> str:
@@ -121,6 +143,207 @@ def _is_structural_relationship(relationship_type: str) -> bool:
     """Flag graph-defining edges explicitly instead of forcing UI type-string heuristics."""
 
     return relationship_type in STRUCTURAL_RELATIONSHIP_TYPES
+
+
+def _relationship_category(relationship_type: str) -> str:
+    """Expose stable semantic buckets for graph filters and counters."""
+
+    if relationship_type in {"owns", "shareholder_of"}:
+        return "ownership"
+    if relationship_type in {"limited_partner_of", "general_partner_of"}:
+        return "partnership_role"
+    if relationship_type == "controls":
+        return "control"
+    if relationship_type in {
+        "manages",
+        "director_of",
+        "managing_director_of",
+        "foundation_board_member_of",
+        "supervisory_board_member_of",
+    }:
+        return "organ_role"
+    if relationship_type in {"insolvency_administrator_of", "deputy_insolvency_administrator_of"}:
+        return "insolvency_role"
+    if relationship_type == "auditor_of":
+        return "audit_role"
+    if relationship_type == "authorized_representative_of":
+        return "authorization_role"
+    if relationship_type in {"registered_at", "registered_address", "registered_seat"}:
+        return "address"
+    return "other"
+
+
+def _bounded_public_evidence(value: str | None) -> str | None:
+    """Return a short verbatim excerpt suitable for an authenticated response."""
+
+    if not value:
+        return None
+    return value.strip()[:PUBLIC_EVIDENCE_TEXT_LIMIT] or None
+
+
+def _public_evidence_references(fact: Entity | Relationship, *, include_provenance: bool) -> list[dict[str, Any]]:
+    """Serialize references and make the legacy top-level tuple dereferenceable.
+
+    The top-level provenance fields are retained for compatibility, but they
+    must identify exactly one assertion in ``evidence_references``. Copying the
+    already source-bound fact tuple into that list is representation only; no
+    field is derived or borrowed from a second source.
+    """
+
+    references: list[dict[str, Any]] = []
+    raw_references = [reference.model_dump(mode="json") for reference in fact.evidence_references]
+    top_level_reference = {
+        "source_document_id": fact.source_document_id,
+        "source_file": fact.source_file,
+        "page": fact.page,
+        "evidence_text": fact.evidence_text or None,
+        "extraction_method": fact.extraction_method,
+        "provenance_type": "source",
+    }
+    top_level_tuple = tuple(
+        top_level_reference.get(field)
+        for field in (
+            "source_document_id",
+            "source_file",
+            "page",
+            "evidence_text",
+            "extraction_method",
+        )
+    )
+    if any(value is not None for value in top_level_tuple) and not any(
+        tuple(
+            reference.get(field)
+            for field in (
+                "source_document_id",
+                "source_file",
+                "page",
+                "evidence_text",
+                "extraction_method",
+            )
+        )
+        == top_level_tuple
+        for reference in raw_references
+    ):
+        raw_references.append(top_level_reference)
+
+    seen_assertions: set[tuple[Any, ...]] = set()
+    for raw_reference in raw_references:
+        payload = dict(raw_reference)
+        source_file = Path(payload["source_file"]).name if payload.get("source_file") else None
+        payload["source_file"] = maybe_public_field("source_file", source_file)
+        payload["evidence_text"] = maybe_public_field(
+            "evidence_text",
+            _bounded_public_evidence(payload.get("evidence_text")),
+        )
+        # Redaction, basename projection, and evidence bounding can make two
+        # internally distinct references identical at the public boundary.
+        # Deduplicate after those transformations so the public top-level
+        # five-tuple still dereferences to exactly one complete assertion.
+        assertion_key = tuple(
+            payload.get(field)
+            for field in (
+                "source_document_id",
+                "source_file",
+                "page",
+                "evidence_text",
+                "extraction_method",
+            )
+        )
+        if assertion_key in seen_assertions:
+            continue
+        seen_assertions.add(assertion_key)
+        references.append(payload)
+    return references
+
+
+def _public_status_details(
+    value: dict[str, Any] | None,
+    *,
+    parent_fact: Entity,
+    include_provenance: bool,
+) -> dict[str, Any] | None:
+    """Serialize status events with one complete source-bound assertion."""
+
+    if hasattr(value, "model_dump"):
+        value = value.model_dump(mode="json")
+    if not isinstance(value, dict):
+        return None
+    public_value: dict[str, Any] = {
+        "observed_statuses": [
+            status for status in value.get("observed_statuses") or [] if isinstance(status, str)
+        ][:12],
+        "status_conflict": bool(value.get("status_conflict")),
+        "status_resolution": value.get("status_resolution"),
+    }
+    events = value.get("events")
+    if isinstance(events, list):
+        public_events: list[dict[str, Any]] = []
+        parent_references = _public_evidence_references(
+            parent_fact,
+            include_provenance=include_provenance,
+        )
+        for event in events:
+            if not isinstance(event, dict):
+                continue
+            source_file = maybe_public_field(
+                "source_file",
+                Path(event["source_file"]).name if event.get("source_file") else None,
+            )
+            evidence_text = maybe_public_field(
+                "evidence_text",
+                _bounded_public_evidence(event.get("evidence_text")),
+            )
+            event_source_key = (
+                event.get("source_document_id"),
+                source_file,
+                event.get("page"),
+                evidence_text,
+            )
+            matching_references = [
+                reference
+                for reference in parent_references
+                if tuple(
+                    reference.get(field_name)
+                    for field_name in (
+                        "source_document_id",
+                        "source_file",
+                        "page",
+                        "evidence_text",
+                    )
+                )
+                == event_source_key
+            ]
+            extraction_methods = {
+                reference.get("extraction_method")
+                for reference in matching_references
+                if reference.get("extraction_method")
+            }
+            extraction_method = (
+                next(iter(extraction_methods))
+                if len(extraction_methods) == 1
+                else None
+            )
+            event_references = [
+                reference
+                for reference in matching_references
+                if reference.get("extraction_method") == extraction_method
+            ]
+            public_events.append(
+                {
+                    "status_type": event.get("status_type"),
+                    "status": event.get("status"),
+                    "event_date": event.get("event_date"),
+                    "source_document_id": event.get("source_document_id"),
+                    "source_file": source_file,
+                    "page": event.get("page"),
+                    "evidence_text": evidence_text,
+                    "extraction_method": extraction_method,
+                    "evidence_references": event_references,
+                    "confidence": event.get("confidence"),
+                }
+            )
+        public_value["events"] = public_events
+    return public_value or None
 
 
 def _infer_graph_type(
@@ -171,6 +394,12 @@ def _make_graph_payload(
         "target_candidates": target_candidates or [],
         "global_graph_status": global_graph_status,
         "connected_subgraph_only": connected_subgraph_only,
+        "confidence_dimensions": {
+            "target_resolution_confidence": _resolution_confidence_from_statuses(
+                [target_resolution_status],
+            ),
+            "relationship_endpoint_resolution_confidence": relationship_resolution_confidence,
+        },
     }
 
 
@@ -470,11 +699,14 @@ def _build_target_candidates(
 ) -> list[dict[str, Any]]:
     """Expose a few deterministic target candidates so the frontend never guesses."""
 
-    company_like = {
-        canonicalize_name(entity.name): entity
+    # A canonical name is not an identity. Keep every entity so two legal
+    # persons with the same display name but different register numbers remain
+    # visible as separate candidates.
+    company_like = [
+        entity
         for entity in entities
         if entity.entity_type in {"company", "foundation", "trust"}
-    }
+    ]
     incoming: defaultdict[str, int] = defaultdict(int)
     incident: defaultdict[str, int] = defaultdict(int)
     for relationship in relationships:
@@ -485,14 +717,16 @@ def _build_target_candidates(
         if _is_structural_relationship(relationship.relationship_type):
             incoming[to_key] += 1
     ranked = sorted(
-        company_like.values(),
+        company_like,
         key=lambda entity: (
-            incoming.get(canonicalize_name(entity.name), 0),
-            incident.get(canonicalize_name(entity.name), 0),
-            1 if entity.registration_number else 0,
-            confidence_rank(entity.confidence),
+            -incoming.get(canonicalize_name(entity.name), 0),
+            -incident.get(canonicalize_name(entity.name), 0),
+            -(1 if entity.registration_number else 0),
+            -confidence_rank(entity.confidence),
+            _normalize_registration_identifier(entity.registration_number),
+            canonicalize_name(entity.name),
+            entity.entity_id,
         ),
-        reverse=True,
     )
     candidates = [
         {
@@ -502,7 +736,6 @@ def _build_target_candidates(
             "confidence": entity.confidence,
         }
         for entity in ranked[:5]
-        if stable_entity_ids.get(id(entity))
     ]
     return candidates
 
@@ -572,19 +805,20 @@ def _remap_target_candidates_to_public_entities(
     entity_lookup = _build_public_entity_id_lookup(entities_payload)
     remapped: list[dict[str, Any]] = []
     for candidate in target_candidates:
-        public_entity_id = candidate.get("entity_id")
-        if not public_entity_id:
-            identity_key = _entity_identity_key(
-                name=candidate.get("name"),
-                registration_number=candidate.get("registration_number"),
-            )
-            candidate_name_key = canonicalize_name(candidate.get("name") or "")
-            candidate_registration_key = _normalize_registration_identifier(candidate.get("registration_number"))
-            public_entity_id = (
-                entity_lookup.get(identity_key)
-                or entity_lookup.get((candidate_registration_key, ""))
-                or entity_lookup.get(("", candidate_name_key))
-            )
+        identity_key = _entity_identity_key(
+            name=candidate.get("name"),
+            registration_number=candidate.get("registration_number"),
+        )
+        candidate_name_key = canonicalize_name(candidate.get("name") or "")
+        candidate_registration_key = _normalize_registration_identifier(candidate.get("registration_number"))
+        # Resolve against the final payload first. Object identity is not stable
+        # across Pydantic validation/copying and previously produced null IDs.
+        public_entity_id = (
+            entity_lookup.get(identity_key)
+            or entity_lookup.get((candidate_registration_key, ""))
+            or entity_lookup.get(("", candidate_name_key))
+            or candidate.get("entity_id")
+        )
         remapped.append({**candidate, "entity_id": public_entity_id})
     return remapped
 
@@ -930,8 +1164,8 @@ def build_fast_chart_partial_output(
             if register_key:
                 groups[register_key].append(entity)
 
-        keep_by_name: dict[str, Entity] = {canonicalize_name(entity.name): entity for entity in entities}
-        remap_by_name: dict[str, str] = {}
+        retained_entity_ids = {id(entity) for entity in entities}
+        removed_alias_targets: defaultdict[str, set[str]] = defaultdict(set)
 
         def _collision_score(entity: Entity) -> tuple[int, int, int, int]:
             return (
@@ -947,27 +1181,38 @@ def build_fast_chart_partial_output(
             distinct_labels = {canonicalize_name(entity.name) for entity in collided_entities}
             if len(distinct_labels) < 2:
                 continue
-            canonical_entity = sorted(
+            canonical_entity = min(
                 collided_entities,
                 key=lambda entity: (
-                    _collision_score(entity),
-                    len(normalize_whitespace(entity.name)),
+                    tuple(-value for value in _collision_score(entity)),
+                    -len(normalize_whitespace(entity.name)),
+                    canonicalize_name(entity.name),
+                    entity.source_document_id or "",
+                    entity.entity_id,
                 ),
-                reverse=True,
-            )[0]
+            )
             canonical_name = canonicalize_name(canonical_entity.name)
             for entity in collided_entities:
                 entity_name = canonicalize_name(entity.name)
                 if entity_name == canonical_name:
                     continue
-                keep_by_name.pop(entity_name, None)
-                remap_by_name[entity_name] = canonical_entity.name
+                retained_entity_ids.discard(id(entity))
+                removed_alias_targets[entity_name].add(canonical_entity.name)
 
         filtered_entities = [
             entity
             for entity in entities
-            if canonicalize_name(entity.name) in keep_by_name
+            if id(entity) in retained_entity_ids
         ]
+        retained_names = {canonicalize_name(entity.name) for entity in filtered_entities}
+        remap_by_name = {
+            alias: next(iter(target_names))
+            for alias, target_names in removed_alias_targets.items()
+            # If an independent legal person still owns the same display name,
+            # the relationship endpoint is ambiguous and must not be rewritten
+            # to the renamed register collision winner.
+            if alias not in retained_names and len(target_names) == 1
+        }
         return filtered_entities, remap_by_name
 
     def _is_materially_noisy_chart_partial(
@@ -1048,6 +1293,7 @@ def build_fast_chart_partial_output(
     merged_entities = merge_entities(deduped_entities) if deduped_entities else []
     merged_entities, remapped_entity_names = _resolve_registration_number_collisions(merged_entities)
     entity_type_by_name = {canonicalize_name(entity.name): entity.entity_type for entity in merged_entities}
+    merged_alias_index = build_entity_alias_index(merged_entities)
     filtered_relationships = []
     for relationship in deduped_relationships:
         remapped_from_name = remapped_entity_names.get(
@@ -1065,6 +1311,24 @@ def build_fast_chart_partial_output(
                     "to_entity_name": remapped_to_name,
                 }
             )
+        # Exact-register rename dedupe can collapse two source labels before
+        # the legacy collision pass sees them. Resolve retained source aliases
+        # through the multimap and remap only when the endpoint is unique.
+        from_alias = resolve_entity_reference(
+            relationship.from_entity_name,
+            alias_index=merged_alias_index,
+        )
+        to_alias = resolve_entity_reference(
+            relationship.to_entity_name,
+            alias_index=merged_alias_index,
+        )
+        alias_updates: dict[str, str] = {}
+        if from_alias is not None:
+            alias_updates["from_entity_name"] = from_alias.name
+        if to_alias is not None:
+            alias_updates["to_entity_name"] = to_alias.name
+        if alias_updates:
+            relationship = relationship.model_copy(update=alias_updates)
         from_key = canonicalize_name(relationship.from_entity_name)
         to_key = canonicalize_name(relationship.to_entity_name)
         from_type = entity_type_by_name.get(from_key)
@@ -1099,9 +1363,10 @@ def build_fast_chart_partial_output(
             unresolved_ambiguities.append("graph:partial_survivor_only")
     unique_structural_targets = {target for target in structural_targets if target}
     if len(unique_structural_targets) == 1 and not materially_noisy_partial and len(merged_relationships) > 1:
-        target_resolution = next(
-            (entity for entity in merged_entities if canonicalize_name(entity.name) in unique_structural_targets),
-            None,
+        target_resolution = resolve_entity_reference(
+            next(iter(unique_structural_targets)),
+            alias_index=merged_alias_index,
+            preferred_types=("company", "foundation", "trust"),
         )
     if target_resolution is None and not materially_noisy_partial:
         target_resolution = resolve_target_entity(merged_entities, merged_relationships)
@@ -1183,6 +1448,9 @@ def build_identity_response_payload(
                     "jurisdiction": entity.jurisdiction,
                     "birth_date": extract_embedded_date(holder_name),
                     "page": entity.page,
+                    "confidence_dimensions": {
+                        "factual_confidence": entity.confidence,
+                    },
                 }
             )
         elif entity.entity_type == "document":
@@ -1198,6 +1466,9 @@ def build_identity_response_payload(
                     "jurisdiction": entity.jurisdiction,
                     "issuing_authority": entity.address,
                     "page": entity.page,
+                    "confidence_dimensions": {
+                        "factual_confidence": entity.confidence,
+                    },
                 }
             )
     holders.sort(key=lambda holder: (canonicalize_name(holder["name"]), holder["id"]))
@@ -1209,6 +1480,16 @@ def build_identity_response_payload(
         "evidence_strength": "weak" if identity_ambiguity_flags else "strong",
         "evidence_coverage": "partial" if identity_ambiguity_flags else "complete",
         "ambiguity_flags": sorted(set(identity_ambiguity_flags)),
+        "confidence_dimensions": {
+            "overall_confidence": "low" if identity_ambiguity_flags else "high",
+            "entity_factual_confidence": _aggregate_factual_confidence(
+                [entity.confidence for entity in entities]
+            ),
+            "relationship_factual_confidence": None,
+            "ubo_factual_confidence": None,
+            "target_resolution_confidence": "low",
+            "relationship_endpoint_resolution_confidence": "high",
+        },
     }
     graph_payload = _make_graph_payload(
         target_entity_id=None,
@@ -1261,7 +1542,12 @@ def stable_entity_signature(entity: Entity) -> str:
             canonicalize_name(entity.canonical_name or entity.name),
             canonicalize_name(entity.registration_number or ""),
             extract_embedded_date(entity.name) or extract_embedded_date(entity.canonical_name) or "",
+            canonicalize_name(entity.jurisdiction or ""),
             canonicalize_name(entity.address or ""),
+            canonicalize_name(entity.registered_seat or ""),
+            canonicalize_name(entity.registered_address or ""),
+            entity.source_document_id or "",
+            str(entity.page or ""),
             canonicalize_name(entity.evidence_text or ""),
         ]
     )
@@ -1279,32 +1565,29 @@ def build_stable_entity_ids(entities: list[Entity]) -> dict[int, str]:
         if len(bucket) == 1:
             resolved[id(bucket[0])] = base
             continue
-        for entity in sorted(bucket, key=stable_entity_signature):
+        collision_counts: defaultdict[str, int] = defaultdict(int)
+        for entity in sorted(
+            bucket,
+            key=lambda candidate: (
+                stable_entity_signature(candidate),
+                canonicalize_name(candidate.entity_id),
+            ),
+        ):
             signature = stable_entity_signature(entity)
             suffix = hashlib.sha1(signature.encode("utf-8")).hexdigest()[:8]
-            resolved[id(entity)] = f"{base}_{suffix}"
+            collision_counts[suffix] += 1
+            occurrence = collision_counts[suffix]
+            candidate_id = f"{base}_{suffix}"
+            resolved[id(entity)] = candidate_id if occurrence == 1 else f"{candidate_id}_{occurrence}"
     return resolved
 
 
 def relationship_endpoint_type_preferences(
     relationship_type: str,
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    if relationship_type == "registered_at":
-        return ("company", "foundation", "trust", "person"), ("address",)
-    if relationship_type in {
-        "owns",
-        "shareholder_of",
-        "managing_director_of",
-        "director_of",
-        "general_partner_of",
-        "limited_partner_of",
-        "controls",
-    }:
-        return ("person", "company", "foundation", "trust"), ("company", "foundation", "trust")
-    return (
-        ("person", "company", "foundation", "trust", "government_body", "document", "address"),
-        ("company", "foundation", "trust", "person", "government_body", "document", "address"),
-    )
+    """Expose the graph-layer endpoint contract to response assembly callers."""
+
+    return graph_relationship_endpoint_type_preferences(relationship_type)
 
 
 def stable_relationship_id(
@@ -1312,14 +1595,25 @@ def stable_relationship_id(
     from_entity_id: str | None,
     to_entity_id: str | None,
 ) -> str:
-    signature = "|".join(
-        [
-            relationship.relationship_type,
-            from_entity_id or canonicalize_name(relationship.from_entity_name),
-            to_entity_id or canonicalize_name(relationship.to_entity_name),
-            f"{normalize_ownership_percent(relationship.ownership_percent) or ''}",
-        ]
+    normalized_percent = normalize_ownership_percent(relationship.ownership_percent)
+    signature_fields = [
+        relationship.relationship_type,
+        from_entity_id or canonicalize_name(relationship.from_entity_name),
+        to_entity_id or canonicalize_name(relationship.to_entity_name),
+        "" if normalized_percent is None else str(normalized_percent),
+    ]
+    economic_fields = (
+        relationship.amount,
+        relationship.paid_amount,
+        relationship.currency,
+        relationship.amount_kind,
     )
+    if any(value not in (None, "") for value in economic_fields):
+        # Legacy role/percentage IDs remain unchanged. Amount-bearing parallel
+        # facts need their economics in the signature so reversing input order
+        # cannot swap a base ID and a collision suffix between assertions.
+        signature_fields.extend("" if value is None else str(value) for value in economic_fields)
+    signature = "|".join(signature_fields)
     digest = hashlib.sha1(signature.encode("utf-8")).hexdigest()[:10]
     return f"relationship_{relationship.relationship_type}_{digest}"
 
@@ -1328,11 +1622,11 @@ def maybe_public_field(key: str, value: Any) -> Any:
     """Hide privacy-sensitive response fields unless explicitly enabled."""
 
     if key == "evidence_text" and not RESPONSE_INCLUDE_EVIDENCE_TEXT:
-        return None
+        return PUBLIC_PROVENANCE_EVIDENCE_TEXT_WITHHELD if value else None
     if key == "legacy_id" and not RESPONSE_INCLUDE_LEGACY_IDS:
         return None
     if key == "source_file" and not RESPONSE_INCLUDE_SOURCE_FILE:
-        return None
+        return PUBLIC_PROVENANCE_SOURCE_FILE_WITHHELD if value else None
     return value
 
 
@@ -1363,13 +1657,47 @@ def _materialize_missing_relationship_entities(
             return False
         if compact.count(" ") > 10:
             return False
-        if relationship.relationship_type == "registered_at":
+        if relationship.relationship_type in ADDRESS_RELATIONSHIP_TYPES - {"registered_seat"}:
             return bool(re.search(r"\d", compact))
         return bool(re.search(r"[A-Za-zÄÖÜäöü]", compact))
 
+    def inherited_evidence_references(relationship: Relationship) -> list[dict[str, Any]]:
+        """Carry relationship provenance onto an endpoint derived from that fact."""
+
+        references = [reference.model_dump(mode="json") for reference in relationship.evidence_references]
+        if references:
+            return references
+        return [
+            {
+                "source_document_id": relationship.source_document_id,
+                "source_file": relationship.source_file,
+                "page": relationship.page,
+                "evidence_text": relationship.evidence_text or None,
+                "extraction_method": relationship.extraction_method,
+                "provenance_type": "relationship_endpoint_materialization",
+            }
+        ]
+
     def append_entity(candidate_name: str, *, preferred_types: tuple[str, ...], relationship: Relationship) -> None:
         nonlocal synthetic_counter, alias_index, expanded
-        if resolve_entity_reference(candidate_name, alias_index=alias_index, preferred_types=preferred_types):
+        preferred_alias_index = {
+            alias: [entity for entity in candidates if entity.entity_type in preferred_types]
+            for alias, candidates in alias_index.items()
+        }
+        if resolve_entity_reference(
+            candidate_name,
+            alias_index=preferred_alias_index,
+            preferred_types=preferred_types,
+        ):
+            return
+        existing_entity = resolve_entity_reference(candidate_name, alias_index=alias_index)
+        if existing_entity is not None:
+            # Never manufacture a second entity with another type merely to make
+            # an invalid role edge resolve. The graph validator owns that choice.
+            notes.append(
+                f"Skipped {relationship.relationship_type} endpoint materialization because an entity of type "
+                f"{existing_entity.entity_type} already resolves to that endpoint."
+            )
             return
         if not safe_materialization_candidate(candidate_name, relationship):
             notes.append(f"Skipped weak endpoint materialization for '{normalize_whitespace(candidate_name)}'")
@@ -1379,9 +1707,17 @@ def _materialize_missing_relationship_entities(
             entity_type = "address"
         else:
             inferred_type = infer_entity_type_from_name(candidate_name)
+            if relationship.relationship_type in STRICT_ENDPOINT_RELATIONSHIP_TYPES and inferred_type not in preferred_types:
+                notes.append(
+                    f"Skipped {relationship.relationship_type} endpoint materialization because its inferred type "
+                    f"{inferred_type} violates the endpoint contract."
+                )
+                return
             entity_type = inferred_type if inferred_type in preferred_types else preferred_types[0]
 
         synthetic_counter += 1
+        evidence_text = relationship.evidence_text or ""
+        evidence_references = inherited_evidence_references(relationship)
         if entity_type == "address":
             payload = {
                 "entity_id": f"synthetic-address-{synthetic_counter}",
@@ -1392,21 +1728,28 @@ def _materialize_missing_relationship_entities(
                 "registration_number": None,
                 "address": normalize_whitespace(candidate_name),
                 "source_file": relationship.source_file,
+                "source_document_id": relationship.source_document_id,
                 "page": relationship.page,
-                "evidence_text": normalize_whitespace(relationship.evidence_text or candidate_name),
+                "evidence_text": evidence_text,
+                "extraction_method": relationship.extraction_method,
+                "evidence_references": evidence_references,
                 "confidence": relationship.confidence,
             }
             expanded.append(Entity.model_validate(payload))
         else:
-            expanded.append(
-                build_parser_entity(
-                    name=candidate_name,
-                    evidence_text=relationship.evidence_text or candidate_name,
-                    source_file=relationship.source_file,
-                    page=relationship.page,
-                    entity_type=entity_type,
-                )
+            materialized = build_parser_entity(
+                name=candidate_name,
+                evidence_text=evidence_text,
+                source_file=relationship.source_file,
+                page=relationship.page,
+                entity_type=entity_type,
+                confidence=relationship.confidence,
+                source_document_id=relationship.source_document_id,
+                extraction_method=relationship.extraction_method,
             )
+            materialized_payload = materialized.model_dump()
+            materialized_payload["evidence_references"] = evidence_references
+            expanded.append(Entity.model_validate(materialized_payload))
         alias_index = build_entity_alias_index(expanded)
 
     for relationship in relationships:
@@ -1790,7 +2133,7 @@ def _assess_organigram_graph_quality(
     return sorted(set(chart_notes))
 
 
-def build_response_payload(result: FinalUBOResult) -> dict[str, Any]:
+def build_response_payload(result: FinalUBOResult, *, include_provenance: bool = False) -> dict[str, Any]:
     """Translate internal schema objects to the stable frontend response shape."""
 
     stable_entity_ids = build_stable_entity_ids(result.entities)
@@ -1864,10 +2207,30 @@ def build_response_payload(result: FinalUBOResult) -> dict[str, Any]:
             "jurisdiction": entity.jurisdiction,
             "registration_number": entity.registration_number,
             "address": entity.address,
-            "source_file": maybe_public_field("source_file", entity.source_file),
+            "registered_seat": entity.registered_seat,
+            "registered_address": entity.registered_address,
+            "status": entity.status,
+            "status_details": _public_status_details(
+                entity.status_details,
+                parent_fact=entity,
+                include_provenance=include_provenance,
+            ),
+            "source_document_id": entity.source_document_id,
+            "source_file": maybe_public_field(
+                "source_file",
+                Path(entity.source_file).name if entity.source_file else None,
+            ),
             "page": entity.page,
-            "evidence_text": maybe_public_field("evidence_text", entity.evidence_text),
+            "evidence_text": maybe_public_field(
+                "evidence_text",
+                _bounded_public_evidence(entity.evidence_text),
+            ),
+            "extraction_method": entity.extraction_method,
+            "evidence_references": _public_evidence_references(entity, include_provenance=include_provenance),
             "confidence": entity.confidence,
+            "confidence_dimensions": {
+                "factual_confidence": entity.confidence,
+            },
             "provenance": entity_provenance(entity),
             "ambiguity_flags": [],
             "legacy_id": maybe_public_field("legacy_id", entity.entity_id),
@@ -1877,7 +2240,6 @@ def build_response_payload(result: FinalUBOResult) -> dict[str, Any]:
 
     relationships_payload = []
     relationship_resolution_statuses: list[str] = []
-    relationship_resolution_confidences: list[str] = []
     for relationship in result.relationships:
         source_types, target_types = relationship_endpoint_type_preferences(relationship.relationship_type)
         from_resolution = resolve_entity_reference_detailed(
@@ -1902,7 +2264,6 @@ def build_response_payload(result: FinalUBOResult) -> dict[str, Any]:
         resolution_status = _relationship_resolution_status(from_resolution.status, to_resolution.status)
         resolution_confidence = _resolution_confidence_from_statuses(
             [from_resolution.status, to_resolution.status],
-            [from_resolution.confidence, to_resolution.confidence],
         )
         if relationship_ambiguities:
             ambiguity_flags.append(
@@ -1919,7 +2280,6 @@ def build_response_payload(result: FinalUBOResult) -> dict[str, Any]:
             resolution_confidence = "low"
             provenance = "partial_noisy_chart_survivor"
         relationship_resolution_statuses.append(resolution_status)
-        relationship_resolution_confidences.append(resolution_confidence)
         relationships_payload.append(
             {
                 "id": stable_relationship_id(relationship, from_entity_id, to_entity_id),
@@ -1930,13 +2290,34 @@ def build_response_payload(result: FinalUBOResult) -> dict[str, Any]:
                 "type": relationship.relationship_type,
                 "ownership_percent": relationship.ownership_percent,
                 "ownership_basis": relationship.ownership_basis,
-                "source_file": maybe_public_field("source_file", relationship.source_file),
+                "amount": relationship.amount,
+                "paid_amount": relationship.paid_amount,
+                "currency": relationship.currency,
+                "amount_kind": relationship.amount_kind,
+                "source_document_id": relationship.source_document_id,
+                "source_file": maybe_public_field(
+                    "source_file",
+                    Path(relationship.source_file).name if relationship.source_file else None,
+                ),
                 "page": relationship.page,
-                "evidence_text": maybe_public_field("evidence_text", relationship.evidence_text),
+                "evidence_text": maybe_public_field(
+                    "evidence_text",
+                    _bounded_public_evidence(relationship.evidence_text),
+                ),
+                "extraction_method": relationship.extraction_method,
+                "evidence_references": _public_evidence_references(
+                    relationship,
+                    include_provenance=include_provenance,
+                ),
                 "confidence": relationship.confidence,
                 "resolution_status": resolution_status,
                 "resolution_confidence": resolution_confidence,
+                "confidence_dimensions": {
+                    "factual_confidence": relationship.confidence,
+                    "endpoint_resolution_confidence": resolution_confidence,
+                },
                 "is_structural": _is_structural_relationship(relationship.relationship_type),
+                "category": _relationship_category(relationship.relationship_type),
                 "provenance": provenance,
                 "ambiguity_flags": relationship_ambiguities,
                 "legacy_id": maybe_public_field("legacy_id", relationship.relationship_id),
@@ -1970,6 +2351,12 @@ def build_response_payload(result: FinalUBOResult) -> dict[str, Any]:
                 {
                     **item,
                     "ubo_entity_id": stable_entity_ids.get(id(resolved_entity)) if resolved_entity is not None else None,
+                    "confidence_dimensions": {
+                        "factual_confidence": item.get("confidence"),
+                        "person_endpoint_resolution_confidence": _resolution_confidence_from_statuses(
+                            [resolution.status],
+                        ),
+                    },
                 }
             )
         return enriched_items
@@ -2019,12 +2406,34 @@ def build_response_payload(result: FinalUBOResult) -> dict[str, Any]:
         ubo_analysis_payload["ambiguity_details"] = ambiguity_details
     entity_resolution_confidence = _resolution_confidence_from_statuses(
         [target_resolution.status],
-        [target_entity.confidence] if target_entity is not None else [],
     )
     relationship_resolution_confidence = _resolution_confidence_from_statuses(
         relationship_resolution_statuses,
-        relationship_resolution_confidences,
     )
+    entity_factual_confidence = _aggregate_factual_confidence(
+        [entity.confidence for entity in result.entities]
+    )
+    relationship_factual_confidence = _aggregate_factual_confidence(
+        [relationship.confidence for relationship in result.relationships]
+    )
+    structural_relationship_factual_confidence = _aggregate_factual_confidence(
+        [
+            relationship.confidence
+            for relationship in result.relationships
+            if _is_structural_relationship(relationship.relationship_type)
+        ]
+    )
+    ubo_factual_confidence = _aggregate_factual_confidence(
+        [ubo.confidence for ubo in result.ubo_analysis.ubo_list]
+    )
+    quality_payload["confidence_dimensions"] = {
+        "overall_confidence": confidence,
+        "entity_factual_confidence": entity_factual_confidence,
+        "relationship_factual_confidence": relationship_factual_confidence,
+        "ubo_factual_confidence": ubo_factual_confidence,
+        "target_resolution_confidence": entity_resolution_confidence,
+        "relationship_endpoint_resolution_confidence": relationship_resolution_confidence,
+    }
     target_candidates = _remap_target_candidates_to_public_entities(
         _build_target_candidates(result.entities, result.relationships, stable_entity_ids),
         entities_payload,
@@ -2068,6 +2477,12 @@ def build_response_payload(result: FinalUBOResult) -> dict[str, Any]:
         global_graph_status=global_graph_status,
         connected_subgraph_only=connected_subgraph_only,
     )
+    graph_payload["confidence_dimensions"].update(
+        {
+            "target_entity_factual_confidence": target_entity.confidence if target_entity is not None else None,
+            "structural_relationship_factual_confidence": structural_relationship_factual_confidence,
+        }
+    )
     return {
         "entities": entities_payload,
         "relationships": relationships_payload,
@@ -2098,8 +2513,23 @@ def post_process_final_output(
         normalized_entities,
         result.relationships,
     )
+    li_table_ambiguities: list[str] = []
+    parse_liechtenstein_ownerships(segments, ambiguities=li_table_ambiguities)
+    if li_table_ambiguities:
+        ambiguities = sorted(set([*ambiguities, *li_table_ambiguities]))
+    li_table_fail_closed = bool(li_table_ambiguities)
     capital_result = share_capital_parser.extract_share_capital_details(segments)
     contribution_entries = share_capital_parser.extract_shareholder_contributions_details(segments)
+    if li_table_fail_closed:
+        # Do not reinterpret an explicitly ambiguous LI grid through generic
+        # positional or extracted-evidence fallbacks.
+        capital_result = share_capital_parser.ShareCapitalExtraction(
+            amount=None,
+            evidence_text=None,
+            source_kind=None,
+            decision_trace=(),
+        )
+        contribution_entries = []
     if structure_kind == "partnership":
         if contribution_entries or capital_result.amount is not None:
             log_event(
@@ -2115,7 +2545,11 @@ def post_process_final_output(
             decision_trace=(),
         )
         contribution_entries = []
-    if structure_kind != "partnership" and (capital_result.amount is None or not contribution_entries):
+    if (
+        not li_table_fail_closed
+        and structure_kind != "partnership"
+        and (capital_result.amount is None or not contribution_entries)
+    ):
         fallback_segments = build_parser_fallback_segments(result, ambiguities)
         if fallback_segments:
             if capital_result.amount is None:
@@ -2124,7 +2558,7 @@ def post_process_final_output(
                     capital_result = fallback_capital
                     log_event(
                         logging.INFO,
-                        f"Capital recovered from extracted evidence fallback: {fallback_capital.evidence_text}",
+                        "Capital recovered from an extracted-evidence fallback.",
                         step="share_capital_parse",
                         status="fallback",
                     )
@@ -2140,7 +2574,7 @@ def post_process_final_output(
                         step="shareholder_parse",
                         status="fallback",
                     )
-    if structure_kind != "partnership" and not contribution_entries:
+    if not li_table_fail_closed and structure_kind != "partnership" and not contribution_entries:
         contribution_entries = share_capital_parser.coerce_contribution_entries(
             recover_contributions_from_extracted_evidence(result, ambiguities)
         )
@@ -2154,7 +2588,11 @@ def post_process_final_output(
                 step="shareholder_parse",
                 status="fallback",
             )
-    share_percentage_decisions = share_capital_parser.compute_share_percentage_decisions(capital_result.amount, contribution_entries)
+    share_percentage_decisions = share_capital_parser.compute_share_percentage_decisions(
+        capital_result.amount,
+        contribution_entries,
+        capital_currency=capital_result.currency,
+    )
     share_capital = share_capital_parser.decimal_to_float(capital_result.amount)
     capital_evidence = capital_result.evidence_text
     contributions = [share_capital_parser.contribution_to_public_dict(entry) for entry in contribution_entries]
@@ -2163,10 +2601,14 @@ def post_process_final_output(
         if derived_capital is not None:
             share_capital = derived_capital
             capital_evidence = derived_evidence
-            share_percentage_decisions = share_capital_parser.compute_share_percentage_decisions(share_capital, contribution_entries)
+            share_percentage_decisions = share_capital_parser.compute_share_percentage_decisions(
+                share_capital,
+                contribution_entries,
+                capital_currency=(contribution_entries[0].currency if contribution_entries else None),
+            )
             log_event(
                 logging.INFO,
-                f"Capital derived from explicit shareholder contribution sum: {derived_evidence}",
+                "Capital derived from reconciled explicit shareholder contributions.",
                 step="share_capital_parse",
                 status="fallback",
             )
@@ -2178,7 +2620,7 @@ def post_process_final_output(
         )
         log_event(
             logging.INFO,
-            f"{capital_msg}: {capital_result.evidence_text}",
+            f"{capital_msg}.",
             step="share_capital_parse",
             status="ok",
         )
@@ -2219,12 +2661,63 @@ def post_process_final_output(
         [*result.relationships, *partnership_relationships],
         normalized_entities,
     )
+    scoped_segments: dict[tuple[str, str], list[Any]] = defaultdict(list)
+    for segment in segments:
+        scope = contribution_source_scope(
+            {
+                "source_document_id": getattr(segment, "source_document_id", None),
+                "source_file": getattr(segment, "source_file", None),
+            }
+        )
+        if scope is not None:
+            scoped_segments[scope].append(segment)
+    share_capital_by_scope: dict[tuple[str, str], tuple[float, str | None]] = {}
+    capital_reference_by_scope: dict[tuple[str, str], dict[str, Any]] = {}
+    if len(scoped_segments) > 1:
+        # Exact-registration grouping may combine several dated excerpts of
+        # the same company. Re-derive each denominator inside its own document
+        # boundary so one filing's capital cannot alter another filing's edge.
+        for scope, source_segments in scoped_segments.items():
+            scoped_capital = share_capital_parser.extract_share_capital_details(source_segments)
+            scoped_amount = share_capital_parser.decimal_to_float(scoped_capital.amount)
+            if scoped_amount is not None:
+                share_capital_by_scope[scope] = (scoped_amount, scoped_capital.currency)
+                capital_reference_by_scope[scope] = {
+                    "source_document_id": scoped_capital.source_document_id,
+                    "source_file": scoped_capital.source_file,
+                    "page": scoped_capital.page,
+                    "evidence_text": scoped_capital.evidence_text,
+                    "extraction_method": scoped_capital.extraction_method,
+                    "provenance_type": "share_capital_denominator",
+                }
+    capital_reference = (
+        {
+            "source_document_id": capital_result.source_document_id,
+            "source_file": capital_result.source_file,
+            "page": capital_result.page,
+            "evidence_text": capital_result.evidence_text,
+            "extraction_method": capital_result.extraction_method,
+            "provenance_type": "share_capital_denominator",
+        }
+        if capital_result.amount is not None and capital_result.evidence_text
+        else None
+    )
     capital_relationships = apply_share_capital_relationship_updates(
         filtered_relationships,
         normalized_entities,
         share_capital,
         contributions,
         structure_kind=structure_kind,
+        capital_currency=(
+            capital_result.currency
+            or (contribution_entries[0].currency if contribution_entries else None)
+        ),
+        share_capital_by_scope=share_capital_by_scope or None,
+        capital_reference=capital_reference,
+        capital_reference_by_scope=capital_reference_by_scope or None,
+        require_capital_provenance=any(
+            getattr(segment, "source_document_id", None) for segment in segments
+        ),
     )
     repaired_relationships, repaired_relationship_keys = repair_relationship_targets(
         normalized_entities,
@@ -2262,6 +2755,11 @@ def post_process_final_output(
             normalize_relationship_endpoint_name(relationship.to_entity_name),
             normalize_relationship_endpoint_name(relationship.from_entity_name),
             relationship.ownership_percent if relationship.ownership_percent is not None else -1.0,
+            relationship.amount if relationship.amount is not None else -1.0,
+            relationship.paid_amount if relationship.paid_amount is not None else -1.0,
+            relationship.currency or "",
+            relationship.amount_kind or "",
+            relationship.source_document_id or "",
         )
     )
     chart_target_name: str | None = None

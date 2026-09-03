@@ -28,8 +28,25 @@ JURISDICTIONS_CONFIG: dict[str, JurisdictionProfile] = {
         code="AT",
         name="Austria",
         legal_forms=("gmbh", "gesmbh", "ag", "kg", "og", "privatstiftung", "stiftung"),
-        registration_patterns=(r"\bFN\s*\d{1,8}\s*[a-z]?\b",),
-        role_terms=("geschäftsführer", "geschaeftsfuehrer", "vorstand", "aufsichtsrat", "gesellschafter", "stiftungsvorstand", "begünstigte", "beguenstigte"),
+        # An Austrian Firmenbuch number always ends in a check letter. Making
+        # the suffix mandatory prevents an OCR-corrupted all-digit token from
+        # being accepted as a valid identifier merely because it starts with
+        # the expected numeric stem.
+        registration_patterns=(r"\bFN\s*\d{1,8}\s*[a-z]\b",),
+        role_terms=(
+            "geschäftsführer",
+            "geschaeftsfuehrer",
+            "vorstand",
+            "aufsichtsrat",
+            "gesellschafter",
+            "masseverwalter",
+            "insolvenzverwalter",
+            "stellvertreter",
+            "revisionsstelle",
+            "stiftungsvorstand",
+            "begünstigte",
+            "beguenstigte",
+        ),
         document_terms=("firmenbuch", "firmenbuchauszug", "wiereg"),
     ),
     "DE": JurisdictionProfile(
@@ -98,7 +115,8 @@ OWNERSHIP_TERMS = (
 )
 
 PERSON_TITLE_PATTERN = re.compile(
-    r"^(?:(?:dr|mag|prof|mr|mrs|ms|mme|mlle|herr|frau|ing|dipl\.?-?ing|lic\.? iur\.?)\.?\s+)+",
+    r"^(?:(?:dr|mag(?:ister)?(?:\s+\(fachhochschule\))?|prof|mr|mrs|ms|mme|mlle|"
+    r"herr|frau|ing|dipl\.?-?ing|lic\.? iur\.?)\.?\s+)+",
     re.I,
 )
 
@@ -151,11 +169,40 @@ OCR_LEGAL_FORM_VARIANT_PATTERN = re.compile(
     re.I,
 )
 
+AUSTRIAN_REGISTRATION_NUMBER_PATTERN = re.compile(
+    r"\bFN\s*(?P<number>\d{1,8})\s*(?P<suffix>[a-z])\b",
+    re.I,
+)
+AUSTRIAN_REGISTRATION_NUMBER_FULL_PATTERN = re.compile(
+    r"^\s*FN\s*(?P<number>\d{1,8})\s*(?P<suffix>[a-z])\s*$",
+    re.I,
+)
+
+
+def normalize_austrian_registration_number(value: str | None) -> str | None:
+    """Return the canonical FN form only when number and suffix are complete."""
+
+    match = AUSTRIAN_REGISTRATION_NUMBER_FULL_PATTERN.fullmatch(value or "")
+    if not match:
+        return None
+    return f"FN {match.group('number')} {match.group('suffix').lower()}"
+
 
 def strip_person_titles(name: str | None) -> str:
     value = name or ""
     cleaned = PERSON_TITLE_PATTERN.sub("", value).strip(" ,")
     return cleaned
+
+
+def normalize_person_display_name(name: str | None) -> str:
+    """Normalize title-free all-caps register tokens for public display."""
+
+    stripped = strip_person_titles(name)
+    tokens = [
+        token.title() if len(token) > 1 and token.isupper() else token
+        for token in stripped.split()
+    ]
+    return " ".join(tokens).strip(" ,")
 
 
 def detect_legal_form(text: str | None) -> str | None:
@@ -196,7 +243,16 @@ def extract_registration_number_with_jurisdiction(text: str | None) -> tuple[str
         for pattern in profile.registration_patterns:
             match = re.search(pattern, compact, re.I)
             if match:
-                return re.sub(r"\s+", " ", match.group(0)).strip(), profile.name
+                matched_value = re.sub(r"\s+", " ", match.group(0)).strip()
+                if profile.code == "AT":
+                    # Normalize spacing/case only after the strict full-value
+                    # validation above. Never repair a digit into the required
+                    # suffix letter without unambiguous source evidence.
+                    normalized = normalize_austrian_registration_number(matched_value)
+                    if normalized is None:
+                        continue
+                    return normalized, profile.name
+                return matched_value, profile.name
     return None, None
 
 

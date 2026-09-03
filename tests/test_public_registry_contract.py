@@ -32,6 +32,21 @@ class PublicRegistryContractTests(unittest.TestCase):
         self.assertIn("RegistryCheckResult", registry_schema["$ref"])
         self.assertIn("JobStatusResponse", job_schema["$ref"])
 
+    def test_target_alias_provenance_is_typed_in_openapi(self):
+        schemas = self.openapi["components"]["schemas"]
+        target_schema = schemas["CorporateTargetContract"]
+        alias_reference = target_schema["properties"]["aliases"]["items"]["$ref"]
+        alias_schema = schemas[alias_reference.rsplit("/", 1)[-1]]
+        self.assertEqual(
+            set(alias_schema["properties"]),
+            {"name", "source_document_id"},
+        )
+        self.assertEqual(
+            set(alias_schema["required"]),
+            {"name", "source_document_id"},
+        )
+        self.assertFalse(alias_schema.get("additionalProperties", True))
+
     def test_automatic_fields_and_fact_layers_are_explicit(self):
         schemas = self.openapi["components"]["schemas"]
         registry = schemas["RegistryCheckResult"]
@@ -76,6 +91,9 @@ class PublicRegistryContractTests(unittest.TestCase):
         mixed_payload = serialized
         mixed_payload["result"]["document_result_type"] = "mixed"
         mixed_payload["result"].pop("registry_check")
+        mixed_payload["result"]["identity_result"] = {
+            "holders": [{"name": "Synthetic Holder"}]
+        }
         mixed = JobStatusResponse.model_validate(mixed_payload).model_dump(mode="json", exclude_none=True)
         mixed_statuses = {
             item["normalized_field"]: item["resolution_status"]

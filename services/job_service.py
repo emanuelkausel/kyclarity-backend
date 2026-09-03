@@ -25,6 +25,7 @@ from config.runtime import (
     RETENTION_INCLUDE_LEGACY_IDS,
     RETENTION_INCLUDE_SOURCE_FILE,
 )
+from domain.logging_utils import project_public_job_error
 from services.job_spool_service import job_spool_exists
 from services.runtime_state_store import get_runtime_state_store
 
@@ -59,6 +60,12 @@ ALLOWED_JOB_TRANSITIONS = {
     JOB_STATUS_TIMED_OUT: set(),
     JOB_STATUS_INTERRUPTED: set(),
 }
+
+# Persisted job results retain the shape of the public provenance contract
+# without retaining source filenames or verbatim evidence.  Stable sentinels
+# preserve tuple/reference equality and cannot reveal request-local content.
+RETAINED_PROVENANCE_SOURCE_FILE = "[source file withheld by retention policy]"
+RETAINED_PROVENANCE_EVIDENCE_TEXT = "[evidence withheld by retention policy]"
 
 
 def utc_now_iso() -> str:
@@ -128,18 +135,38 @@ def reconcile_incomplete_jobs() -> int:
 
 
 def sanitized_job_error_payload(error_payload: dict[str, Any] | None) -> dict[str, Any] | None:
-    if not error_payload:
-        return None
+    """Project stored errors onto the privacy-safe public job error contract."""
+
+    return project_public_job_error(error_payload) if error_payload else None
+
+
+def _project_job_result(result: dict[str, Any]) -> dict[str, Any]:
+    """Return only fields admitted by the current public extraction DTO."""
+
+    from api.response_schemas import project_public_extraction_result
+
+    return project_public_extraction_result(result)
+
+
+def _job_result_is_valid(result: dict[str, Any]) -> bool:
+    """Validate a result without retaining validation details or private values."""
+
+    try:
+        _project_job_result(result)
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
+def _incompatible_job_result_error() -> dict[str, Any]:
+    """Return a stable marker for historical results that no longer validate."""
+
     return {
-        "code": error_payload.get("code"),
-        "message": error_payload.get("message"),
-        "stage": error_payload.get("stage"),
-        "type": error_payload.get("type"),
-        "details": error_payload.get("details"),
-        "upstream_service": error_payload.get("upstream_service"),
-        "request_id": error_payload.get("request_id"),
-        "failure_category": error_payload.get("failure_category"),
-        "retryable": error_payload.get("retryable"),
+        "code": "incompatible_result",
+        "message": "Stored extraction result is incompatible with the current response schema.",
+        "stage": "response_serialization",
+        "type": "result_validation_error",
+        "retryable": False,
     }
 
 
@@ -149,7 +176,7 @@ def minimize_payload_for_retention(payload: dict[str, Any] | None) -> dict[str, 
     if not payload:
         return payload
 
-    def minimize(value: Any) -> Any:
+    def minimize(value: Any, *, path: tuple[str, ...] = ()) -> Any:
         if isinstance(value, dict):
             minimized: dict[str, Any] = {}
             for key, nested in value.items():
@@ -177,7 +204,10 @@ def minimize_payload_for_retention(payload: dict[str, Any] | None) -> dict[str, 
                             if isinstance(document, dict)
                         ],
                         "notes": nested.get("notes", []),
-                        "quality": minimize(nested.get("quality")),
+                        "quality": minimize(
+                            nested.get("quality"),
+                            path=(*path, key, "quality"),
+                        ),
                         "confidence": nested.get("confidence"),
                         "degraded_mode": nested.get("degraded_mode"),
                         "evidence_strength": nested.get("evidence_strength"),
@@ -186,16 +216,25 @@ def minimize_payload_for_retention(payload: dict[str, Any] | None) -> dict[str, 
                     }
                     continue
                 if key == "evidence_text" and not RETENTION_INCLUDE_EVIDENCE_TEXT:
-                    minimized[key] = None
+                    minimized[key] = RETAINED_PROVENANCE_EVIDENCE_TEXT
                 elif key == "source_file" and not RETENTION_INCLUDE_SOURCE_FILE:
+                    minimized[key] = RETAINED_PROVENANCE_SOURCE_FILE
+                elif (
+                    key == "entity_id"
+                    and not RETENTION_INCLUDE_LEGACY_IDS
+                    and (not path or path[-1] != "target_candidates")
+                ):
                     minimized[key] = None
-                elif key in {"legacy_id", "entity_id", "relationship_id"} and not RETENTION_INCLUDE_LEGACY_IDS:
+                # Only target-candidate ``entity_id`` values are stable public
+                # graph references. Other extractor IDs retain the historical
+                # privacy-minimizing behavior.
+                elif key in {"legacy_id", "relationship_id"} and not RETENTION_INCLUDE_LEGACY_IDS:
                     minimized[key] = None
                 else:
-                    minimized[key] = minimize(nested)
+                    minimized[key] = minimize(nested, path=(*path, key))
             return minimized
         if isinstance(value, list):
-            return [minimize(item) for item in value]
+            return [minimize(item, path=path) for item in value]
         return value
 
     return minimize(payload)
@@ -237,6 +276,8 @@ def job_is_compatible_with_current_runtime(job: ExtractionJob | None) -> bool:
 
 
 def serialize_job(job: ExtractionJob) -> dict[str, Any]:
+    from api.response_schemas import JobStatusResponse
+
     payload = {
         "job_id": job.job_id,
         "request_id": job.request_id,
@@ -255,13 +296,44 @@ def serialize_job(job: ExtractionJob) -> dict[str, Any]:
         "postprocess_version": job.postprocess_version,
         "git_sha": job.git_sha,
     }
+    projected_result: dict[str, Any] | None = None
+    incompatible_result = False
     if job.result is not None:
-        payload["result"] = job.result
-    if job.last_error is not None:
-        sanitized_error = sanitized_job_error_payload(job.last_error)
+        try:
+            projected_result = _project_job_result(job.result)
+        except (TypeError, ValueError):
+            incompatible_result = True
+
+    # Results are final artifacts and may only appear on completed jobs. Old
+    # contradictory rows are projected into a safe public state rather than
+    # leaking stale data or violating the current response contract.
+    if job.status == JOB_STATUS_COMPLETED and projected_result is not None:
+        payload["result"] = projected_result
+    elif job.status == JOB_STATUS_COMPLETED:
+        payload["status"] = JOB_STATUS_FAILED
+        incompatible_result = True
+
+    if job.last_error is not None or incompatible_result or (
+        payload["status"] == JOB_STATUS_FAILED and job.last_error is None
+    ):
+        sanitized_error = sanitized_job_error_payload(
+            _incompatible_job_result_error()
+            if incompatible_result
+            else job.last_error
+            or {
+                "code": "processing_error",
+                "stage": "pipeline",
+                "type": "processing_failure",
+                "retryable": False,
+            }
+        )
         payload["error"] = sanitized_error
         payload["last_error"] = sanitized_error
-    return payload
+    return JobStatusResponse.model_validate(payload).model_dump(
+        mode="json",
+        by_alias=True,
+        exclude_none=True,
+    )
 
 
 def job_from_payload(payload: dict[str, Any]) -> ExtractionJob:
@@ -350,14 +422,37 @@ def update_job(
     last_error: dict[str, Any] | None = None,
     retry_count: int | None = None,
 ) -> ExtractionJob:
+    # Validate and allowlist-project before mutating the in-memory job state.
+    # This makes persistence itself a public DTO boundary rather than relying
+    # on response serialization to remove unknown fields later.
+    projected_result: dict[str, Any] | None = None
+    if result is not None:
+        try:
+            projected_result = _project_job_result(result)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Invalid extraction job result payload.") from exc
+    prospective_status = status or job.status
+    effective_error = error if error is not None else last_error
+    if prospective_status == JOB_STATUS_COMPLETED and projected_result is None:
+        raise ValueError("Completed extraction jobs require a valid result payload.")
+    if prospective_status in ACTIVE_JOB_STATUSES and projected_result is not None:
+        raise ValueError("Active extraction jobs cannot store a final result payload.")
+    if (
+        prospective_status == JOB_STATUS_FAILED
+        and effective_error is None
+        and job.last_error is None
+    ):
+        raise ValueError("Failed extraction jobs require a safe error payload.")
     now_iso = utc_now_iso()
     if status:
         validate_job_transition(job.status, status)
         job.status = status
     job.updated_at = now_iso
-    if result is not None:
-        versioned_result = attach_job_result_version_metadata(result)
-        job.result = minimize_payload_for_retention(versioned_result)
+    if projected_result is not None:
+        versioned_result = attach_job_result_version_metadata(projected_result)
+        minimized_result = minimize_payload_for_retention(versioned_result)
+        # Store the validated dump, never the caller-owned/raw payload.
+        job.result = _project_job_result(minimized_result or {})
         metadata = build_job_result_version_metadata()
         job.result_version = metadata["result_version"]
         job.extractor_version = metadata["extractor_version"]
@@ -365,7 +460,6 @@ def update_job(
         job.pipeline_version = metadata["pipeline_version"]
         job.postprocess_version = metadata["postprocess_version"]
         job.git_sha = metadata["git_sha"]
-    effective_error = error if error is not None else last_error
     if effective_error is not None:
         job.last_error = sanitized_job_error_payload(effective_error)
     if retry_count is not None:

@@ -153,6 +153,14 @@
             "type": "company",
             "name": "Sample Trading GmbH & Co KG",
             "address": "Example Lane 5, 1040 Example City"
+          },
+          {
+            "type": "company",
+            "name": "Compass Verwaltungs GmbH"
+          },
+          {
+            "type": "person",
+            "name": "Morgan Reed"
           }
         ],
         "relationships": [

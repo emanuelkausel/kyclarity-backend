@@ -19,8 +19,9 @@ from services.registry.firmenakte_auto_verification import (
 from services.registry.firmenakte_client import FirmenakteClient
 from services.registry.firmenakte_integration import reconcile_firmenakte_snapshot
 from services.registry.firmenakte_mapper import map_firmenakte_response
-from services.registry.schemas import ExtractedCompanyData
+from services.registry.schemas import ExtractedCompanyData, RegistryCheckResult
 from services.registry.reconciliation import automatic_firmenakte_eligibility, maybe_attach_registry_check
+from services.runtime_state_store import RuntimeStateUnavailableError
 from config.runtime import registry_job_id_ctx
 
 
@@ -52,14 +53,20 @@ def client_for(handler):
 
 class AutomaticFirmenakteVerificationTests(unittest.TestCase):
     @staticmethod
-    def corporate_payload(*, jurisdiction: str = "AT", target_id: str | None = "company-1") -> dict:
-        return {
+    def corporate_payload(
+        *,
+        jurisdiction: str = "AT",
+        target_id: str | None = "company-1",
+        registration_number: str | None = None,
+        source_document_id: str | None = None,
+    ) -> dict:
+        payload = {
             "entities": [
                 {
                     "id": "company-1",
                     "type": "company",
                     "name": "Fictional Alpine GmbH",
-                    "registration_number": None,
+                    "registration_number": registration_number,
                     "jurisdiction": jurisdiction,
                     "address": "Wien",
                 }
@@ -74,6 +81,17 @@ class AutomaticFirmenakteVerificationTests(unittest.TestCase):
             "degraded_mode": False,
             "ubo_analysis": {"unresolved_ambiguities": []},
         }
+        if source_document_id is not None:
+            payload["entities"][0]["source_document_id"] = source_document_id
+            payload["documents"] = [{"source_document_id": source_document_id}]
+            payload["targets"] = [
+                {
+                    "target_entity_id": "company-1",
+                    "target_scope_id": "company-1",
+                    "source_document_ids": [source_document_id],
+                }
+            ]
+        return payload
 
     def test_invalid_fnr_unique_exact_search_resolves_without_mutating_evidence(self):
         requests: list[httpx.Request] = []
@@ -450,6 +468,28 @@ class AutomaticFirmenakteVerificationTests(unittest.TestCase):
             self.assertEqual(calls, 0)
             self.assertNotIn("registry_check", payload)
 
+    def test_auto_enabled_but_registry_check_disabled_makes_zero_requests(self):
+        calls = 0
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal calls
+            calls += 1
+            raise AssertionError("transport must not be called")
+
+        client, http_client = client_for(handler)
+        with patch("services.registry.reconciliation.ENABLE_AT_REGISTRY_AUTO_ENRICHMENT", True), patch(
+            "services.registry.reconciliation.ENABLE_AT_REGISTRY_CHECK", False
+        ), patch("services.registry.reconciliation.ENABLE_FIRMENAKTE_PROVIDER", True), patch(
+            "services.registry.reconciliation.AT_REGISTRY_PROVIDER", "firmenakte"
+        ):
+            payload = asyncio.run(
+                maybe_attach_registry_check(self.corporate_payload(), firmenakte_client=client)
+            )
+        asyncio.run(http_client.aclose())
+
+        self.assertEqual(calls, 0)
+        self.assertNotIn("registry_check", payload)
+
     def test_non_austrian_or_unresolved_target_makes_zero_requests(self):
         for payload in (self.corporate_payload(jurisdiction="DE"), self.corporate_payload(target_id=None)):
             calls = 0
@@ -581,6 +621,128 @@ class AutomaticFirmenakteVerificationTests(unittest.TestCase):
             asyncio.run(http_client.aclose())
         self.assertEqual(calls, 1)
         self.assertEqual(first["registry_check"], second["registry_check"])
+
+    def test_started_provider_exception_keeps_scope_count_and_cached_safe_result(self):
+        sensitive_marker = "PRIVATE-PROVIDER-MESSAGE-MUST-NOT-ESCAPE"
+        calls = 0
+        state: dict[str, object] = {}
+
+        class Store:
+            def get(self, key: str):
+                return state.get(key)
+
+            def set_with_ttl(self, key: str, value: object, ttl_seconds: float) -> None:
+                state[key] = value
+
+        class FailingClient:
+            async def lookup_company(self, registration_number: str):
+                nonlocal calls
+                calls += 1
+                raise RuntimeError(sensitive_marker)
+
+        payload = self.corporate_payload(
+            registration_number="FN 123456 a",
+            source_document_id="document-synthetic-1",
+        )
+        token = registry_job_id_ctx.set("synthetic-exception-job")
+        try:
+            with patch(
+                "services.registry.reconciliation.ENABLE_AT_REGISTRY_AUTO_ENRICHMENT", True
+            ), patch(
+                "services.registry.reconciliation.ENABLE_AT_REGISTRY_CHECK", True
+            ), patch(
+                "services.registry.reconciliation.ENABLE_FIRMENAKTE_PROVIDER", True
+            ), patch(
+                "services.registry.reconciliation.AT_REGISTRY_PROVIDER", "firmenakte"
+            ), patch(
+                "services.registry.reconciliation.get_runtime_state_store", return_value=Store()
+            ), patch(
+                "services.registry.firmenakte_auto_verification.log_event"
+            ) as failure_log:
+                first = asyncio.run(
+                    maybe_attach_registry_check(deepcopy(payload), firmenakte_client=FailingClient())
+                )
+                second = asyncio.run(
+                    maybe_attach_registry_check(deepcopy(payload), firmenakte_client=FailingClient())
+                )
+        finally:
+            registry_job_id_ctx.reset(token)
+
+        self.assertEqual(calls, 1)
+        result = first["registry_check"]
+        self.assertEqual(result, second["registry_check"])
+        self.assertTrue(result["automatic_verification_attempted"])
+        self.assertEqual(result["provider_request_count"], 1)
+        self.assertEqual(result["target_entity_id"], "company-1")
+        self.assertEqual(result["source_document_id"], "document-synthetic-1")
+        self.assertEqual(result["requested_target_entity_id"], "company-1")
+        self.assertEqual(result["requested_source_document_id"], "document-synthetic-1")
+        self.assertEqual(result["scope_binding_status"], "server_bound")
+        self.assertEqual(result["source_snapshot"]["failure_classification"], "provider_error")
+        self.assertEqual(result["resolution_reason"], "direct_lookup_unavailable")
+        self.assertNotIn(sensitive_marker, json.dumps(result))
+        self.assertNotIn(sensitive_marker, repr(failure_log.call_args_list))
+
+    def test_replay_after_completed_marker_write_failure_keeps_attempt_count(self):
+        sensitive_marker = "SYNTHETIC-PROVIDER-FAILURE-MUST-NOT-ESCAPE"
+        calls = 0
+        state: dict[str, object] = {}
+
+        class Store:
+            def get(self, key: str):
+                return state.get(key)
+
+            def set_with_ttl(self, key: str, value: object, ttl_seconds: float) -> None:
+                if isinstance(value, dict) and value.get("state") == "completed":
+                    raise RuntimeStateUnavailableError("synthetic completed write failure")
+                state[key] = value
+
+        class FailingClient:
+            async def lookup_company(self, registration_number: str):
+                nonlocal calls
+                calls += 1
+                raise RuntimeError(sensitive_marker)
+
+        payload = self.corporate_payload(
+            registration_number="FN 123456 a",
+            source_document_id="document-synthetic-1",
+        )
+        token = registry_job_id_ctx.set("synthetic-marker-write-failure-job")
+        try:
+            with patch(
+                "services.registry.reconciliation.ENABLE_AT_REGISTRY_AUTO_ENRICHMENT", True
+            ), patch(
+                "services.registry.reconciliation.ENABLE_AT_REGISTRY_CHECK", True
+            ), patch(
+                "services.registry.reconciliation.ENABLE_FIRMENAKTE_PROVIDER", True
+            ), patch(
+                "services.registry.reconciliation.AT_REGISTRY_PROVIDER", "firmenakte"
+            ), patch(
+                "services.registry.reconciliation.get_runtime_state_store", return_value=Store()
+            ), patch(
+                "services.registry.firmenakte_auto_verification.log_event"
+            ):
+                first = asyncio.run(
+                    maybe_attach_registry_check(deepcopy(payload), firmenakte_client=FailingClient())
+                )
+                replay = asyncio.run(
+                    maybe_attach_registry_check(deepcopy(payload), firmenakte_client=FailingClient())
+                )
+        finally:
+            registry_job_id_ctx.reset(token)
+
+        self.assertEqual(calls, 1)
+        self.assertTrue(first["registry_check"]["automatic_verification_attempted"])
+        self.assertEqual(first["registry_check"]["provider_request_count"], 1)
+        replay_result = replay["registry_check"]
+        self.assertTrue(replay_result["automatic_verification_attempted"])
+        self.assertEqual(replay_result["provider_request_count"], 1)
+        self.assertEqual(replay_result["resolution_reason"], "prior_attempt_outcome_unknown")
+        self.assertEqual(replay_result["target_entity_id"], "company-1")
+        self.assertEqual(replay_result["source_document_id"], "document-synthetic-1")
+        self.assertEqual(replay_result["scope_binding_status"], "server_bound")
+        RegistryCheckResult.model_validate(replay_result)
+        self.assertNotIn(sensitive_marker, json.dumps(replay_result))
 
 
 if __name__ == "__main__":

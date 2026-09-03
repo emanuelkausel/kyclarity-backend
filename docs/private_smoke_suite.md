@@ -68,38 +68,38 @@ Example:
   "version": "private_smoke_v1",
   "cases": [
     {
-      "case_id": "fmw_register_scan",
+      "case_id": "synthetic_register_scan",
       "category": "noisy_register_scan",
       "tier": "baseline",
       "why": "Catches OCR-driven company/person confusion and broken ownership endpoint resolution.",
       "description": "Scanned Austrian register excerpt",
       "fixtures": [
         {
-          "path": "documents/Firmenbuchauszug FMW.pdf",
+          "path": "documents/synthetic_register_scan.pdf",
           "content_type": "application/pdf"
         }
       ],
       "expectations": {
         "document_result_type": "corporate",
-        "target_entity": "Find My Werkstatt GmbH",
+        "target_entity": "Synthetic Workshop Operations GmbH",
         "entities": [
-          { "type": "company", "name": "Find My Werkstatt GmbH" },
-          { "type": "company", "name": "W1 Omnichannel Marketing GmbH" },
-          { "type": "company", "name": "pubbles FilmGesmbH" },
-          { "type": "person", "name": "Matthäus Offner" }
+          { "type": "company", "name": "Synthetic Workshop Operations GmbH" },
+          { "type": "company", "name": "Synthetic Alpha Holdings GmbH" },
+          { "type": "company", "name": "Synthetic Film Holdings GmbH" },
+          { "type": "person", "name": "Morgan Example" }
         ],
         "relationships": [
           {
             "type": "owns",
-            "from": "W1 Omnichannel Marketing GmbH",
-            "to": "Find My Werkstatt GmbH"
+            "from": "Synthetic Alpha Holdings GmbH",
+            "to": "Synthetic Workshop Operations GmbH"
           }
         ],
         "ubos": [
-          { "person_name": "Matthäus Offner", "is_fallback_ubo": false }
+          { "person_name": "Morgan Example", "is_fallback_ubo": false }
         ],
         "forbidden_entities": [
-          { "type": "person", "name": "W1 Omnichannel Marketing GmbH" }
+          { "type": "person", "name": "Synthetic Alpha Holdings GmbH" }
         ]
       }
     }

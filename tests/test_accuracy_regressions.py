@@ -99,7 +99,7 @@ class AccuracyRegressionTests(unittest.TestCase):
             "GESCHÄFTSFÜHRER/IN (handelsrechtlich) Jordan Example, geb. 30.06.1997 1 vertritt seit 18.01.2024 selbständig "
             "GESELLSCHAFTER/IN STAMMEINLAGE HIERAUF GELEISTET "
             "A W1 Marketing Gmbit EUR 12.000 "
-            "B pubbles FilmgesmbR EUR 12.000 "
+            "B Synthetic FilmgesmbR EUR 12.000 "
             "C Jordan Exampel, geb. 30.06.1997 EUR 12.000 "
             "Summen EUR 36.000"
         )
@@ -119,7 +119,7 @@ class AccuracyRegressionTests(unittest.TestCase):
         entity_types = {entity.name: entity.entity_type for entity in parsed.entities}
         self.assertEqual(entity_types["Sample Repair GmbH"], "company")
         self.assertTrue(any(name.startswith("W1 Marketing Gmb") for name in entity_types))
-        self.assertTrue(any(name.lower().startswith("pubbles filmgesmb") for name in entity_types))
+        self.assertTrue(any(name.lower().startswith("synthetic filmgesmb") for name in entity_types))
         self.assertTrue(all(entity_types[name] == "company" for name in entity_types if "Marketing Gmb" in name or "Filmgesmb" in name))
         self.assertEqual(entity_types["Jordan Example"], "person")
 
@@ -168,9 +168,9 @@ class AccuracyRegressionTests(unittest.TestCase):
                 {
                     "entity_id": "company",
                     "entity_type": "company",
-                    "name": "Find My Werkstatt. GmbH",
-                    "canonical_name": "Find My Werkstatt. GmbH",
-                    "evidence_text": "FN 619122z Find My Werkstatt. GmbH",
+                    "name": "Synthetic Workshop Operations. GmbH",
+                    "canonical_name": "Synthetic Workshop Operations. GmbH",
+                    "evidence_text": "FN 610001a Synthetic Workshop Operations. GmbH",
                     "confidence": "high",
                 }
             )
@@ -180,9 +180,9 @@ class AccuracyRegressionTests(unittest.TestCase):
                 {
                     "entity_id": "ocr-company",
                     "entity_type": "company",
-                    "name": "W1 Omnichannel Marketing Gmbi",
-                    "canonical_name": "W1 Omnichannel Marketing Gmbi",
-                    "evidence_text": "W1 Omnichannel Marketing Gmbi",
+                    "name": "Synthetic Alpha Holdings Gmbi",
+                    "canonical_name": "Synthetic Alpha Holdings Gmbi",
+                    "evidence_text": "Synthetic Alpha Holdings Gmbi",
                     "confidence": "high",
                 }
             )
@@ -192,18 +192,18 @@ class AccuracyRegressionTests(unittest.TestCase):
                 {
                     "entity_id": "person",
                     "entity_type": "person",
-                    "name": "Matthäus Offner, geb. 30.06.1997",
-                    "canonical_name": "Matthäus Offner, geb. 30.06.1997",
-                    "evidence_text": "FN 619122z Matthäus Offner, geb. 30.06.1997",
+                    "name": "Morgan Example, geb. 01.02.1980",
+                    "canonical_name": "Morgan Example, geb. 01.02.1980",
+                    "evidence_text": "FN 610001a Morgan Example, geb. 01.02.1980",
                     "confidence": "high",
                 }
             )
         )
 
-        self.assertEqual(company.name, "Find My Werkstatt GmbH")
-        self.assertEqual(company.canonical_name, "find my werkstatt gmbh")
-        self.assertEqual(ocr_company.name, "W1 Omnichannel Marketing GmbH")
-        self.assertEqual(ocr_company.canonical_name, "w1 omnichannel marketing gmbh")
+        self.assertEqual(company.name, "Synthetic Workshop Operations GmbH")
+        self.assertEqual(company.canonical_name, "synthetic workshop operations gmbh")
+        self.assertEqual(ocr_company.name, "Synthetic Alpha Holdings GmbH")
+        self.assertEqual(ocr_company.canonical_name, "synthetic alpha holdings gmbh")
         self.assertIsNone(person.registration_number)
 
     def test_reference_resolution_maps_ocr_company_relation_names_to_normalized_entity(self):
@@ -212,33 +212,33 @@ class AccuracyRegressionTests(unittest.TestCase):
                 {
                     "entity_id": "ocr-company",
                     "entity_type": "company",
-                    "name": "W1 Omnichannel Marketing GmbH",
-                    "canonical_name": "W1 Omnichannel Marketing GmbH",
-                    "evidence_text": "W1 Omnichannel Marketing GmbH",
+                    "name": "Synthetic Alpha Holdings GmbH",
+                    "canonical_name": "Synthetic Alpha Holdings GmbH",
+                    "evidence_text": "Synthetic Alpha Holdings GmbH",
                     "confidence": "high",
                 }
             )
         )
 
         resolved = resolve_entity_reference(
-            "W1 Omnichannel Marketing Gmbi",
+            "Synthetic Alpha Holdings Gmbi",
             alias_index=build_entity_alias_index([company]),
             preferred_types=("company",),
         )
 
         self.assertIsNotNone(resolved)
-        self.assertEqual(resolved.name, "W1 Omnichannel Marketing GmbH")
+        self.assertEqual(resolved.name, "Synthetic Alpha Holdings GmbH")
 
     def test_management_parser_strips_registry_markers_and_ignores_prose_lines(self):
         register_excerpt = """
-        FIRMA 1 Hubert Sponring GmbH
+        FIRMA 1 Synthetic Management GmbH
         VERTRETUNGSBEFUGNIS 1 Die Vertretungsbefugnis der Geschäftsführer wird mit Gesellschafterbeschluß geregelt.
         GESCHÄFTSFÜHRER/IN (handelsrechtlich)
-        B Martin Sponring, geb. 14.08.1965
+        B Morgan Example, geb. 01.02.1980
         13 vertritt seit 25.10.2007 selbständig
         GESELLSCHAFTER/IN STAMMEINLAGE HIERAUF GELEISTET
-        B Martin Sponring, geb. 14.08.1965 EUR 34.626,23
-        C Gertraud Sponring, geb. 11.03.1966 EUR 2.210,19
+        B Morgan Example, geb. 01.02.1980 EUR 34.626,23
+        C Riley Example, geb. 03.04.1982 EUR 2.210,19
         Summen EUR 36.836,42
         """
         plan = FileIngestionPlan(
@@ -279,20 +279,20 @@ class AccuracyRegressionTests(unittest.TestCase):
         )
 
         person_names = {entity.name for entity in final_output.entities if entity.entity_type == "person"}
-        self.assertIn("Martin Sponring", person_names)
-        self.assertNotIn("B Martin Sponring", person_names)
+        self.assertIn("Morgan Example", person_names)
+        self.assertNotIn("B Morgan Example", person_names)
         self.assertNotIn("wird mit", person_names)
 
         relationship_pairs = {(rel.from_entity_name, rel.relationship_type) for rel in final_output.relationships}
-        self.assertIn(("Martin Sponring", "managing_director_of"), relationship_pairs)
+        self.assertIn(("Morgan Example", "managing_director_of"), relationship_pairs)
         self.assertNotIn(("wird mit", "managing_director_of"), relationship_pairs)
 
     def test_management_parser_ignores_role_labels_and_bestellt_ist_fragments(self):
         register_excerpt = """
-        FIRMA 1 IMFARR Beteiligungs GmbH
+        FIRMA 1 Synthetic Insolvency Holdings GmbH
         GESCHÄFTSFÜHRER/IN (handelsrechtlich)
         MASSEVERWALTER/IN
-        Nemat Farrokhnia
+        Morgan Example
         GESCHÄFTSFÜHRER/IN (handelsrechtlich)
         bestellt ist
         GESELLSCHAFTER/IN
@@ -335,12 +335,16 @@ class AccuracyRegressionTests(unittest.TestCase):
         )
 
         person_names = {entity.name for entity in final_output.entities if entity.entity_type == "person"}
-        self.assertIn("Nemat Farrokhnia", person_names)
+        self.assertIn("Morgan Example", person_names)
         self.assertNotIn("MASSEVERWALTER/IN", person_names)
         self.assertNotIn("bestellt ist", person_names)
 
         relationship_pairs = {(rel.from_entity_name, rel.relationship_type) for rel in final_output.relationships}
-        self.assertIn(("Nemat Farrokhnia", "managing_director_of"), relationship_pairs)
+        # The closest explicit section heading controls the role.  Treating a
+        # name below MASSEVERWALTER/IN as a managing director would recreate
+        # the cross-block role leak this regression is intended to prevent.
+        self.assertIn(("Morgan Example", "insolvency_administrator_of"), relationship_pairs)
+        self.assertNotIn(("Morgan Example", "managing_director_of"), relationship_pairs)
         self.assertNotIn(("MASSEVERWALTER/IN", "managing_director_of"), relationship_pairs)
         self.assertNotIn(("bestellt ist", "managing_director_of"), relationship_pairs)
 

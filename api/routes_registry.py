@@ -33,6 +33,8 @@ async def check_austrian_registry_route(
             overall_status="insufficient_data",
             confidence_score=0.0,
             registry_check_available=False,
+            target_entity_id=request.requested_target_entity_id,
+            source_document_id=request.requested_source_document_id,
             notes=["Austrian registry checks are disabled."],
         ).model_dump(mode="json")
     if AT_REGISTRY_PROVIDER == "firmenakte":
@@ -41,13 +43,21 @@ async def check_austrian_registry_route(
                 overall_status="insufficient_data",
                 confidence_score=0.0,
                 registry_check_available=False,
+                target_entity_id=request.requested_target_entity_id,
+                source_document_id=request.requested_source_document_id,
                 notes=["The configured Austrian registry provider is disabled."],
             ).model_dump(mode="json")
         result = await run_firmenakte_registry_check(
             request.company,
             firmenakte_client,
             lookup_registration_number=request.lookup_registration_number,
+            target_entity_id=request.requested_target_entity_id,
+            source_document_id=request.requested_source_document_id,
         )
     else:
-        result = await run_austrian_registry_check(request.company)
+        result = await run_austrian_registry_check(
+            request.company,
+            target_entity_id=request.requested_target_entity_id,
+            source_document_id=request.requested_source_document_id,
+        )
     return result.model_dump(mode="json")

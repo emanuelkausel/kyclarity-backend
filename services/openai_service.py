@@ -25,7 +25,7 @@ from config.runtime import (
     UPSTREAM_CIRCUIT_OPEN_SECONDS,
     UPSTREAM_FAILURE_THRESHOLD,
 )
-from domain.logging_utils import log_event
+from domain.logging_utils import log_event, project_public_error
 from domain.privacy import sanitize_text_for_logs
 from services.cache_service import extract_base64_bytes_from_data_url
 from services.runtime_state_store import RuntimeStateUnavailableError, UpstreamHealthRecord, get_runtime_state_store
@@ -156,18 +156,17 @@ def calculate_retry_delay(attempt: int) -> float:
 
 
 def extract_upstream_error_details(exc: APIStatusError) -> tuple[int, str]:
-    status_code = getattr(exc, "status_code", None) or getattr(getattr(exc, "response", None), "status_code", 502)
-    error_body = ""
-    if getattr(exc, "response", None) is not None:
-        try:
-            error_body = exc.response.text
-        except Exception:
-            try:
-                error_body = str(exc.response.json())
-            except Exception:
-                error_body = ""
-    message = error_body or str(exc)
-    return status_code, sanitize_upstream_details(message)
+    """Return transport metadata without retaining a provider response body."""
+
+    status_code = getattr(exc, "status_code", None) or getattr(
+        getattr(exc, "response", None),
+        "status_code",
+        502,
+    )
+    # Providers may echo request/document fragments in their raw bodies. The
+    # status and typed SDK exception are sufficient for retry decisions, so the
+    # body is neither logged, persisted, nor copied into downstream errors.
+    return status_code, "Provider response body omitted."
 
 
 def enforce_multimodal_guardrails(
@@ -275,40 +274,46 @@ def as_upstream_health_payload(upstream_service: str) -> dict[str, Any]:
 
 def serialize_processing_error(exc: Exception, *, default_stage: str) -> dict[str, Any]:
     if isinstance(exc, UpstreamServiceError):
-        return {
-            "code": "upstream_error",
-            "message": str(exc.detail),
-            # Keep internal upstream stage names out of the public payload unless the
-            # caller explicitly wants to surface that boundary.
-            "stage": default_stage,
-            "type": exc.error_kind,
-            "upstream_service": exc.upstream_service,
-            "details": exc.details,
-            "upstream_status_code": exc.upstream_status_code,
-            "model": exc.model,
-            "retry_attempt": exc.retry_attempt,
-            "failure_category": exc.failure_category,
-            "retryable": exc.retryable,
-            "execution_mode": exc.execution_mode,
-            "timeout_profile": exc.timeout_profile,
-        }
+        return project_public_error(
+            {
+                "code": "upstream_error",
+                "message": "Upstream document processing failed.",
+                # Keep internal upstream stage names out of the public payload unless the
+                # caller explicitly wants to surface that boundary.
+                "stage": default_stage,
+                "type": exc.error_kind,
+                "upstream_service": exc.upstream_service,
+                "upstream_status_code": exc.upstream_status_code,
+                "model": exc.model,
+                "retry_attempt": exc.retry_attempt,
+                "failure_category": exc.failure_category,
+                "retryable": exc.retryable,
+                "execution_mode": exc.execution_mode,
+                "timeout_profile": exc.timeout_profile,
+            },
+            default_code="upstream_error",
+        )
     if isinstance(exc, HTTPException):
-        return {
+        return project_public_error(
+            {
+                "code": "processing_error",
+                "message": "Document processing failed.",
+                "stage": default_stage,
+                "type": "http_error",
+                "failure_category": FAILURE_CATEGORY_UNKNOWN,
+                "retryable": False,
+            }
+        )
+    return project_public_error(
+        {
             "code": "processing_error",
-            "message": str(exc.detail),
+            "message": "Document processing failed.",
             "stage": default_stage,
-            "type": "http_error",
+            "type": "processing_failure",
             "failure_category": FAILURE_CATEGORY_UNKNOWN,
             "retryable": False,
         }
-    return {
-        "code": "processing_error",
-        "message": "Document processing failed.",
-        "stage": default_stage,
-        "type": exc.__class__.__name__,
-        "failure_category": FAILURE_CATEGORY_UNKNOWN,
-        "retryable": False,
-    }
+    )
 
 
 def get_api_key() -> str:

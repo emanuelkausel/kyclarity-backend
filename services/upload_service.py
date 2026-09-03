@@ -42,7 +42,7 @@ async def read_upload_bytes(file: UploadFile) -> bytes:
             step="upload_read",
             status="failed",
             error_type=type(exc).__name__,
-            exc_info=True,
+            exc_info=False,
         )
         raise HTTPException(status_code=400, detail="Failed to read uploaded file.") from exc
     finally:

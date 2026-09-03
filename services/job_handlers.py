@@ -28,7 +28,7 @@ from config.runtime import (
     request_path_ctx,
     registry_job_id_ctx,
 )
-from domain.logging_utils import get_request_id_from_state, log_event, public_error_details
+from domain.logging_utils import get_request_id_from_state, log_event, project_public_job_error
 from domain.privacy import clear_uploaded_file_payloads
 from services.extraction_service import extract_payload_from_uploads
 from services.job_service import create_job as persist_new_job
@@ -83,32 +83,49 @@ def build_job_error_payload(exc: Exception) -> dict[str, Any]:
         error_payload.update(
             {
                 "code": "upstream_error",
-                "message": str(exc.detail),
+                "message": "Upstream document processing failed.",
                 "stage": "entity_extraction",
                 "type": exc.error_kind,
                 "upstream_service": exc.upstream_service,
+                "failure_category": exc.failure_category,
+                "retryable": exc.retryable,
             }
         )
-        error_payload["details"] = public_error_details(exc.details) or str(exc.detail)
     elif isinstance(exc, asyncio.TimeoutError):
         error_payload.update(
             {
                 "message": "Document processing timed out.",
                 "type": "timeout",
-                "details": "Background processing exceeded the allowed execution window.",
+                "failure_category": "timeout",
+                "retryable": False,
             }
         )
     elif isinstance(exc, HTTPException):
         error_payload.update(
             {
-                "message": str(exc.detail),
+                "message": (
+                    "Document processing timed out."
+                    if exc.status_code == 504
+                    else "Document processing failed."
+                ),
                 "type": "upstream_timeout" if exc.status_code == 504 else "http_error",
-                "details": str(exc.detail),
+                "failure_category": "timeout" if exc.status_code == 504 else "unknown_failure",
+                "retryable": False,
             }
         )
     else:
-        error_payload.update({"type": exc.__class__.__name__, "details": str(exc)})
-    return error_payload
+        error_payload.update(
+            {
+                "type": "processing_failure",
+                "failure_category": "unknown_failure",
+                "retryable": False,
+            }
+        )
+    return project_public_job_error(
+        error_payload,
+        default_code="processing_error",
+        request_id=request_id_ctx.get(),
+    )
 
 
 async def process_extraction_job(job_id: str, file_payloads: list[UploadedFilePayload], request_id: str) -> None:
@@ -137,14 +154,17 @@ async def process_extraction_job(job_id: str, file_payloads: list[UploadedFilePa
         log_event(logging.INFO, f"Job {job_id} completed", step="job", status="completed")
     except asyncio.TimeoutError:
         error_payload = {
+            "code": "processing_error",
+            "message": "Document processing timed out.",
             "stage": "pipeline",
             "upstream_service": "pipeline",
             "type": "timeout",
-            "details": f"Job exceeded {JOB_PROCESSING_TIMEOUT_SECONDS} seconds.",
+            "failure_category": "timeout",
+            "retryable": False,
             "request_id": request_id,
         }
         update_job(job, status="timed_out", last_error=error_payload)
-        log_event(logging.ERROR, f"Job {job_id} timed out", step="job", status="failed", details=error_payload["details"])
+        log_event(logging.ERROR, f"Job {job_id} timed out", step="job", status="failed")
     except Exception as exc:
         error_payload = build_job_error_payload(exc)
         terminal_status = "timed_out" if isinstance(exc, HTTPException) and exc.status_code == 504 else "failed"
@@ -155,8 +175,12 @@ async def process_extraction_job(job_id: str, file_payloads: list[UploadedFilePa
             step="job",
             status="failed",
             error_type=type(exc).__name__,
-            details=error_payload["details"],
-            exc_info=True,
+            # Error text belongs only in the explicitly configured public
+            # response projection, never in the structured log record.
+            details=None,
+            # Exception text can contain document material or provider secrets
+            # that generic regex redaction cannot prove safe.
+            exc_info=False,
         )
     finally:
         from services.auth_service import release_concurrent_job_slot

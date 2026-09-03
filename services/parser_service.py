@@ -12,9 +12,12 @@ import uuid
 from typing import Any
 
 from config.jurisdictions import (
+    AUSTRIAN_REGISTRATION_NUMBER_PATTERN,
     detect_legal_form,
     extract_registration_number_with_jurisdiction,
     infer_jurisdiction,
+    normalize_austrian_registration_number,
+    normalize_person_display_name,
     strip_person_titles,
 )
 from config.runtime import DocumentSegment, ParsedMoneyAmount
@@ -26,6 +29,7 @@ from domain.normalization import (
     transliterate_text,
 )
 from parsers import share_capital as share_capital_parser
+from parsers.corporate_sections import explicit_company_claim_is_bound_to_subject
 from schemas import Entity, FinalUBOResult, Relationship
 
 
@@ -190,6 +194,34 @@ def strip_person_birth_details(name: str) -> str:
 def extract_registration_number(text: str) -> str | None:
     registration_number, _ = extract_registration_number_with_jurisdiction(text)
     return registration_number
+
+
+def _austrian_registration_evidence_is_malformed(text: str | None) -> bool:
+    """Detect an FN-like token that lacks the mandatory final check letter."""
+
+    compact = normalize_whitespace(text or "")
+    if not re.search(r"\bFN\s*\d", compact, re.I):
+        return False
+    return AUSTRIAN_REGISTRATION_NUMBER_PATTERN.search(compact) is None
+
+
+def _extract_subject_registration_details(text: str | None) -> tuple[str | None, bool]:
+    """Read the subject FN only from the register header before ``FIRMA``.
+
+    Austrian extracts can contain many historical and shareholder FNs after
+    the subject block. If the header FN is malformed, falling through to the
+    first later valid number would silently assign another company's identity
+    to the subject.
+    """
+
+    raw = text or ""
+    firma_match = re.search(r"(?:^|\n)\s*(?:\d+\s+)?FIRMA\b", raw, re.I)
+    if firma_match is None:
+        firma_match = re.search(r"\bFIRMA\b", raw, re.I)
+    header_scope = raw[: firma_match.start()] if firma_match else raw[:800]
+    registration = extract_registration_number(header_scope)
+    malformed = _austrian_registration_evidence_is_malformed(header_scope)
+    return registration, malformed
 
 
 def _parse_identity_date(value: str) -> str | None:
@@ -456,6 +488,8 @@ def parse_identity_document_entities(segments: list[DocumentSegment]) -> list[En
     primary_segment = next((segment for segment in segments if segment.text), None)
     source_file = primary_segment.source_file if primary_segment else None
     page = primary_segment.page if primary_segment else None
+    source_document_id = getattr(primary_segment, "source_document_id", None)
+    extraction_method = getattr(primary_segment, "extraction_method", None) or "deterministic_parser"
     evidence_text = full_text[:1200]
 
     entities = [
@@ -464,6 +498,8 @@ def parse_identity_document_entities(segments: list[DocumentSegment]) -> list[En
             evidence_text=evidence_text,
             source_file=source_file,
             page=page,
+            source_document_id=source_document_id,
+            extraction_method=extraction_method,
             entity_type="person",
             jurisdiction=jurisdiction,
         )
@@ -474,6 +510,8 @@ def parse_identity_document_entities(segments: list[DocumentSegment]) -> list[En
         evidence_text=evidence_text,
         source_file=source_file,
         page=page,
+        source_document_id=source_document_id,
+        extraction_method=extraction_method,
         entity_type="document",
         registration_number=document_number,
         jurisdiction=jurisdiction,
@@ -524,6 +562,9 @@ def build_parser_entity(
     registration_number: str | None = None,
     address: str | None = None,
     jurisdiction: str | None = None,
+    confidence: str = "high",
+    source_document_id: str | None = None,
+    extraction_method: str | None = "deterministic_parser",
 ) -> Entity:
     resolved_type = entity_type or infer_entity_type_from_name(name)
     normalized_name = normalize_whitespace(name)
@@ -531,7 +572,19 @@ def build_parser_entity(
         normalized_name = normalize_company_display_name(normalized_name)
         canonical_name = canonicalize_name(normalized_name)
     else:
-        normalized_name = strip_person_birth_details(strip_person_titles(normalized_name)) or normalized_name
+        title_free_name = strip_person_birth_details(strip_person_titles(normalized_name))
+        identity_source = bool(
+            re.search(
+                r"\b(?:passport|reisepass|personalausweis|identity\s+card|pass[-\s]?nr)\b|P<[A-Z]{3}",
+                evidence_text or "",
+                re.I,
+            )
+        )
+        normalized_name = (
+            title_free_name
+            if identity_source
+            else normalize_person_display_name(title_free_name)
+        ) or normalized_name
         canonical_name = canonicalize_name(strip_person_birth_details(strip_person_titles(normalized_name)))
 
     # Person lines in register excerpts routinely sit next to the filing number
@@ -542,9 +595,32 @@ def build_parser_entity(
         registration = registration_number
     else:
         registration = registration_number or extract_registration_number(evidence_text)
+        if registration and re.match(r"^\s*FN\b", registration, re.I):
+            normalized_registration = normalize_austrian_registration_number(registration)
+            if normalized_registration is None:
+                # Keep the company candidate, but do not expose malformed OCR
+                # as a valid identifier or as a high-confidence entity fact.
+                registration = None
+                confidence = "low" if confidence == "high" else confidence
+            else:
+                registration = normalized_registration
+        elif registration is None and _austrian_registration_evidence_is_malformed(evidence_text):
+            confidence = "low" if confidence == "high" else confidence
     legal_form = detect_legal_form(name) if resolved_type == "company" else None
     if jurisdiction is None:
         jurisdiction = infer_jurisdiction(registration, name, evidence_text) or ("AT" if legal_form else None)
+    evidence_references = []
+    if page is None or page >= 1:
+        evidence_references.append(
+            {
+                "source_document_id": source_document_id,
+                "source_file": source_file,
+                "page": page,
+                "evidence_text": evidence_text[:800],
+                "extraction_method": extraction_method,
+                "provenance_type": "deterministic_parser",
+            }
+        )
     return Entity.model_validate(
         {
             "entity_id": f"parser-{uuid.uuid4()}",
@@ -555,9 +631,12 @@ def build_parser_entity(
             "registration_number": registration,
             "address": normalize_whitespace(address) if address else None,
             "source_file": source_file,
+            "source_document_id": source_document_id,
             "page": page,
             "evidence_text": evidence_text,
-            "confidence": "high",
+            "extraction_method": extraction_method,
+            "evidence_references": evidence_references,
+            "confidence": confidence,
         }
     )
 
@@ -572,7 +651,26 @@ def build_parser_relationship(
     page: int | None,
     ownership_percent: float | None = None,
     confidence: str = "high",
+    source_document_id: str | None = None,
+    amount: float | None = None,
+    paid_amount: float | None = None,
+    currency: str | None = None,
+    amount_kind: str | None = None,
+    extraction_method: str | None = "deterministic_parser",
+    provenance_type: str = "deterministic_parser",
 ) -> Relationship:
+    evidence_references = []
+    if page is None or page >= 1:
+        evidence_references.append(
+            {
+                "source_document_id": source_document_id,
+                "source_file": source_file,
+                "page": page,
+                "evidence_text": evidence_text[:800],
+                "extraction_method": extraction_method,
+                "provenance_type": provenance_type,
+            }
+        )
     return Relationship.model_validate(
         {
             "relationship_id": f"parser-rel-{uuid.uuid4()}",
@@ -581,9 +679,16 @@ def build_parser_relationship(
             "relationship_type": relationship_type,
             "ownership_percent": ownership_percent,
             "ownership_basis": "direct" if ownership_percent is not None else "unknown",
+            "amount": amount,
+            "paid_amount": paid_amount,
+            "currency": currency,
+            "amount_kind": amount_kind,
             "source_file": source_file,
+            "source_document_id": source_document_id,
             "page": page,
             "evidence_text": evidence_text,
+            "extraction_method": extraction_method,
+            "evidence_references": evidence_references,
             "confidence": confidence,
         }
     )
@@ -595,9 +700,18 @@ def strip_registry_enumerator(text: str, *, allow_alpha_marker: bool = False) ->
     compact = normalize_whitespace(text)
     if not compact:
         return ""
+    compact = re.sub(r"^[|;:©\s]+", "", compact)
     compact = re.sub(r"^\d{1,2}[.)]?\s+", "", compact)
     if allow_alpha_marker:
-        compact = re.sub(r"^[A-Z]\s+", "", compact)
+        # A row marker can be duplicated by OCR (for example ``Cc``).  The
+        # backreference accepts only the same repeated letter, so ordinary
+        # two-letter given names are not stripped.
+        compact = re.sub(
+            r"^(?P<label>[A-Z])(?P=label)?[.)]?\s+",
+            "",
+            compact,
+            flags=re.I,
+        )
     return normalize_whitespace(compact)
 
 
@@ -638,6 +752,60 @@ MANAGEMENT_NAME_NOISE_PATTERNS = (
     r"\bmasseverwalter(?:/in|in)?\b",
     r"\binsolvenzverwalter(?:/in|in)?\b",
     r"\bliquidator(?:/in|in)?\b",
+    r"\b(?:im interesse der gesellschaft|gesellschaftszweck|gelegen erachtet)\b",
+    r"\b(?:eroeffnung|konkursverfahren|sanierungsverfahren|aufgeloest)\b",
+)
+
+REGISTER_ROLE_SECTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "managing_director",
+        re.compile(
+            r"^(?:geschäftsführer|geschaeftsfuehrer)(?:/in)?(?:\s*\([^)]*\))?(?=\s|:|\||$)(?P<tail>.*)$",
+            re.I,
+        ),
+    ),
+    (
+        "managing_director",
+        re.compile(r"^(?:managing\s+directors?|directors?|vorstand|board\s+members?)(?=\s|:|\||$)(?P<tail>.*)$", re.I),
+    ),
+    (
+        "insolvency_administrator",
+        re.compile(r"^(?:masseverwalter|insolvenzverwalter)(?:/in)?(?=\s|:|\||$)(?P<tail>.*)$", re.I),
+    ),
+    (
+        "deputy_insolvency_administrator",
+        re.compile(
+            r"^stellvertreter(?:/in)?(?:\s+des\s+(?:masse|insolvenz)verwalters)?(?=\s|:|\||$)(?P<tail>.*)$",
+            re.I,
+        ),
+    ),
+    (
+        "auditor",
+        re.compile(r"^(?:revisionsstelle|abschlussprüfer|abschlusspruefer)(?:/in)?(?=\s|:|\||$)(?P<tail>.*)$", re.I),
+    ),
+)
+REGISTER_ROLE_INLINE_PATTERN = re.compile(
+    r"^(?P<name>.+?)\s+(?P<label>geschäftsführer|geschaeftsfuehrer|masseverwalter|insolvenzverwalter|"
+    r"revisionsstelle|abschlussprüfer|abschlusspruefer)(?:/in)?"
+    r"(?:\s+(?:einzelunterschrift|kollektivunterschrift.*))?$",
+    re.I,
+)
+REGISTER_ROLE_STOP_PATTERN = re.compile(
+    r"^(?:firma|rechtsform|sitz(?:\s+in)?|geschaeftsanschrift|geschaeftszweig|gesellschafter(?:/in)?|"
+    r"stammkapital|kapital|personen|vollzugsuebersicht|information\s+der|business\s+register|"
+    r"vertretungsbefugnis|prokurist(?:/in)?|aufsichtsrat|liquidator(?:/in)?|insolvenz|aufloesung|"
+    r"zweck|bemerkungen|stichtag|eroeffnung\s+des|aenderung\s+der\s+bezeichnung|die\s+gesellschaft\s+ist)\b",
+    re.I,
+)
+REGISTER_ROLE_CONTINUATION_PATTERN = re.compile(
+    r"^(?:\d+\s+)?(?:vertritt|seit|stellvertreter(?:/in)?|einzelunterschrift|kollektivunterschrift)\b",
+    re.I,
+)
+REGISTER_PERSON_PROSE_PATTERN = re.compile(
+    r"\b(?:gesellschaftszweck|im\s+interesse\s+der\s+gesellschaft|gelegen\s+erachtet|"
+    r"vertretungsbefugnis|gesellschafterbeschluss|eingetragen|eintragung|antrag|verfahren|"
+    r"wird|werden|erfolgt|bestellt\s+ist|aufgeloest|aufgelöst)\b",
+    re.I,
 )
 
 
@@ -648,16 +816,116 @@ def _looks_like_management_name_noise(text: str) -> bool:
     return any(re.search(pattern, compact, re.I) for pattern in MANAGEMENT_NAME_NOISE_PATTERNS)
 
 
+def is_plausible_register_person_name(text: str | None) -> bool:
+    """Accept short name-shaped values while rejecting clauses and role prose."""
+
+    candidate = strip_registry_enumerator(normalize_whitespace(text or ""), allow_alpha_marker=True)
+    candidate = strip_person_birth_details(strip_person_titles(candidate))
+    candidate = re.sub(r"\s+\d{1,2}$", "", candidate).strip(" ,;:-.")
+    if not candidate or len(candidate) > 100 or detect_legal_form(candidate):
+        return False
+    transliterated = transliterate_text(candidate)
+    if _looks_like_management_name_noise(candidate) or REGISTER_PERSON_PROSE_PATTERN.search(transliterated):
+        return False
+    tokens = re.findall(r"[A-Za-zÀ-ÿ][A-Za-zÀ-ÿ'’.-]*", candidate)
+    if not 2 <= len(tokens) <= 6:
+        return False
+    if any(len(token.strip(".'’")) < 2 for token in tokens):
+        return False
+    return True
+
+
+def _strip_role_line_marker(text: str) -> str:
+    compact = normalize_whitespace(text)
+    compact = re.sub(r"^\d{1,2}\s+", "", compact)
+    return normalize_whitespace(compact)
+
+
+def _match_register_role_header(text: str) -> tuple[str, str] | None:
+    candidate = _strip_role_line_marker(text)
+    for role, pattern in REGISTER_ROLE_SECTION_PATTERNS:
+        match = pattern.match(candidate)
+        if match:
+            return role, normalize_whitespace(match.group("tail").lstrip(" :|-"))
+    return None
+
+
+def _clean_register_role_name(text: str, *, role: str) -> str:
+    candidate = strip_registry_enumerator(text, allow_alpha_marker=True)
+    candidate = re.sub(r"\s+\d{1,2}\s+(?:vertritt|seit)\b.*$", "", candidate, flags=re.I)
+    candidate = re.sub(r",\s*(?:StA|Staatsangehörigkeit)\s*:.*$", "", candidate, flags=re.I)
+    candidate = strip_person_birth_details(candidate)
+    candidate = re.sub(r"\s+\d{1,2}$", "", candidate)
+    if role != "auditor" or not detect_legal_form(candidate):
+        candidate = strip_person_titles(candidate)
+    return normalize_whitespace(candidate.strip(" ,;:-."))
+
+
+def _is_plausible_register_role_name(name: str, role: str) -> bool:
+    if role != "auditor":
+        return is_plausible_register_person_name(name)
+    if REGISTER_PERSON_PROSE_PATTERN.search(transliterate_text(name)):
+        return False
+    tokens = re.findall(r"[A-Za-zÀ-ÿ][A-Za-zÀ-ÿ'’.-]*", name)
+    return 2 <= len(tokens) <= 12
+
+
+def _inline_register_role(text: str) -> tuple[str, str] | None:
+    candidate = _strip_role_line_marker(text)
+    match = REGISTER_ROLE_INLINE_PATTERN.match(candidate)
+    if not match:
+        return None
+    label = transliterate_text(match.group("label"))
+    if label in {"masseverwalter", "insolvenzverwalter"}:
+        role = "insolvency_administrator"
+    elif label in {"revisionsstelle", "abschlusspruefer"}:
+        role = "auditor"
+    else:
+        role = "managing_director"
+    name = _clean_register_role_name(match.group("name"), role=role)
+    return (name, role) if _is_plausible_register_role_name(name, role) else None
+
+
 def parse_register_subject_entity(segments: list[DocumentSegment]) -> Entity | None:
     # Formation deeds and notarised incorporation records often begin with a
     # long intro naming the notary, venue, and third-party host company before
     # the actual "Die Firma der Gesellschaft lautet ..." clause appears. Scan
     # for those explicit company-introducing phrases before falling back to the
     # generic register heuristics.
+    def build_subject(
+        segment: DocumentSegment,
+        company_name: str,
+        evidence_text: str,
+        *,
+        confidence: str = "high",
+    ) -> Entity:
+        registration_number, malformed_registration = _extract_subject_registration_details(segment.text)
+        return build_parser_entity(
+            name=company_name,
+            evidence_text=evidence_text,
+            source_file=segment.source_file,
+            page=segment.page,
+            entity_type="company",
+            registration_number=registration_number,
+            jurisdiction=infer_jurisdiction(segment.text, company_name, evidence_text),
+            confidence="low" if malformed_registration else confidence,
+            source_document_id=getattr(segment, "source_document_id", None),
+            extraction_method=getattr(segment, "extraction_method", None) or "deterministic_parser",
+        )
+
     for segment in segments:
         lines = [normalize_whitespace(line) for line in segment.text.splitlines() if normalize_whitespace(line)]
         for index, line in enumerate(lines):
             normalized_line = transliterate_text(line)
+            labelled_cell_match = re.match(
+                rf"^(?:\d+\s+)?firma\s*(?:\||:)\s*(?P<name>[^|:]{{2,160}}?{COMPANY_NAME_SUFFIX_PATTERN})\s*(?:\||$)",
+                line,
+                re.I,
+            )
+            if labelled_cell_match:
+                company_name = strip_registry_enumerator(labelled_cell_match.group("name")).strip(" |")
+                if _looks_like_company_name_candidate(company_name):
+                    return build_subject(segment, company_name, line)
             if re.search(
                 r"\b(?:firma der gesellschaft lautet|die firma der gesellschaft lautet|firma lautet|name der gesellschaft lautet)\b",
                 normalized_line,
@@ -682,15 +950,7 @@ def parse_register_subject_entity(segments: list[DocumentSegment]) -> Entity | N
                         company_name = strip_registry_enumerator(match.group(0))
                         if not _looks_like_company_name_candidate(company_name):
                             continue
-                        return build_parser_entity(
-                            name=company_name,
-                            evidence_text=f"{line}\n{candidate}",
-                            source_file=segment.source_file,
-                            page=segment.page,
-                            entity_type="company",
-                            registration_number=extract_registration_number(segment.text),
-                            jurisdiction=infer_jurisdiction(segment.text, company_name, candidate),
-                        )
+                        return build_subject(segment, company_name, f"{line}\n{candidate}")
         compact_text = normalize_whitespace(segment.text)
         if compact_text:
             # Flattened register tables commonly delimit the subject row with
@@ -704,15 +964,7 @@ def parse_register_subject_entity(segments: list[DocumentSegment]) -> Entity | N
             if pipe_delimited_company:
                 company_name = strip_registry_enumerator(pipe_delimited_company.group("name"))
                 if _looks_like_company_name_candidate(company_name):
-                    return build_parser_entity(
-                        name=company_name,
-                        evidence_text=pipe_delimited_company.group(0),
-                        source_file=segment.source_file,
-                        page=segment.page,
-                        entity_type="company",
-                        registration_number=extract_registration_number(segment.text),
-                        jurisdiction=infer_jurisdiction(segment.text, company_name, pipe_delimited_company.group(0)),
-                    )
+                    return build_subject(segment, company_name, pipe_delimited_company.group(0))
             inline_labeled_firma_match = re.search(
                 rf"\bfirma\s+\d+\s+(?P<name>(?:[A-ZÄÖÜ][\w().,&/-]*\s+){{0,6}}{COMPANY_NAME_SUFFIX_PATTERN})\b",
                 compact_text,
@@ -721,15 +973,7 @@ def parse_register_subject_entity(segments: list[DocumentSegment]) -> Entity | N
             if inline_labeled_firma_match:
                 company_name = strip_registry_enumerator(inline_labeled_firma_match.group("name"))
                 if _looks_like_company_name_candidate(company_name):
-                    return build_parser_entity(
-                        name=company_name,
-                        evidence_text=inline_labeled_firma_match.group(0),
-                        source_file=segment.source_file,
-                        page=segment.page,
-                        entity_type="company",
-                        registration_number=extract_registration_number(segment.text),
-                        jurisdiction=infer_jurisdiction(segment.text, company_name, inline_labeled_firma_match.group(0)),
-                    )
+                    return build_subject(segment, company_name, inline_labeled_firma_match.group(0))
             inline_firma_match = re.search(
                 # OCR-heavy register pages frequently flatten "FIRMA <name> KAPITAL"
                 # into one line without a clean line break or table marker. Accept
@@ -744,15 +988,7 @@ def parse_register_subject_entity(segments: list[DocumentSegment]) -> Entity | N
             if inline_firma_match:
                 company_name = strip_registry_enumerator(inline_firma_match.group("name"))
                 if _looks_like_company_name_candidate(company_name):
-                    return build_parser_entity(
-                        name=company_name,
-                        evidence_text=inline_firma_match.group(0),
-                        source_file=segment.source_file,
-                        page=segment.page,
-                        entity_type="company",
-                        registration_number=extract_registration_number(segment.text),
-                        jurisdiction=infer_jurisdiction(segment.text, company_name, inline_firma_match.group(0)),
-                    )
+                    return build_subject(segment, company_name, inline_firma_match.group(0))
         for index, line in enumerate(lines):
             if re.match(r"^(?:\d+\s+)?firma\b", line, re.I):
                 for candidate in lines[index + 1 : index + 4]:
@@ -764,27 +1000,13 @@ def parse_register_subject_entity(segments: list[DocumentSegment]) -> Entity | N
                         break
                     cleaned_candidate = strip_registry_enumerator(candidate)
                     if detect_legal_form(cleaned_candidate) or len(cleaned_candidate.split()) >= 2:
-                        return build_parser_entity(
-                            name=cleaned_candidate,
-                            evidence_text=f"{line}\n{candidate}",
-                            source_file=segment.source_file,
-                            page=segment.page,
-                            entity_type="company",
-                            registration_number=extract_registration_number(segment.text),
-                            jurisdiction=infer_jurisdiction(segment.text, cleaned_candidate, candidate),
-                        )
+                        return build_subject(segment, cleaned_candidate, f"{line}\n{candidate}")
         for line in lines[:5]:
             cleaned_line = strip_registry_enumerator(line)
             if _looks_like_company_name_candidate(cleaned_line):
-                return build_parser_entity(
-                    name=cleaned_line,
-                    evidence_text=line,
-                    source_file=segment.source_file,
-                    page=segment.page,
-                    entity_type="company",
-                    registration_number=extract_registration_number(segment.text),
-                    jurisdiction=infer_jurisdiction(segment.text, cleaned_line, line),
-                )
+                # A legal-form-shaped line near the top is useful fallback
+                # evidence, but lacks the explicit FIRMA boundary used above.
+                return build_subject(segment, cleaned_line, line, confidence="medium")
     return None
 
 
@@ -802,7 +1024,7 @@ def parse_register_address(segments: list[DocumentSegment]) -> tuple[str | None,
                 for candidate in lines[index + 1 : index + 4]:
                     normalized_candidate = transliterate_text(candidate)
                     if re.match(
-                        r"^(?:\d+\s+)?(gesellschafter|kapital|vertretungsbefugnis|geschaeftsfuehrer|verwaltungsrat|rechtsform|sitz|geschaeftszweig|geschaftszweig|handelsregister|firmenbuch)\b",
+                        r"^(?:\d+\s+)?(gesellschafter|kapital|vertretungsbefugnis|geschaeftsfuehrer|verwaltungsrat|rechtsform|sitz|geschaeftszweig|geschaftszweig|handelsregister|firmenbuch|insolvenz|aufloesung|masseverwalter|kommanditist|komplementaer|unbeschraenkt\s+haftende)\b",
                         normalized_candidate,
                         re.I,
                     ):
@@ -816,56 +1038,259 @@ def parse_register_address(segments: list[DocumentSegment]) -> tuple[str | None,
     return None, None, None
 
 
+def parse_register_role_assignments(segments: list[DocumentSegment]) -> list[dict[str, Any]]:
+    """Parse bounded Austrian register role sections with page provenance.
+
+    A role applies only until another explicit role/section header. This state
+    boundary is essential for insolvency extracts where managing director,
+    administrator, deputy, and shareholder blocks are consecutive.
+    """
+
+    recovered: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, str | None]] = set()
+
+    for segment in segments:
+        # OCR may flatten an entire register page into one line. Reintroduce
+        # only explicit uppercase section boundaries; lower-case role mentions
+        # inside purpose clauses must not start a person block.
+        bounded_text = re.sub(
+            r"\s+(?=(?:GESCHÄFTSFÜHRER|GESCHAEFTSFUEHRER|MASSEVERWALTER|INSOLVENZVERWALTER|"
+            r"STELLVERTRETER|REVISIONSSTELLE|ABSCHLUSSPRÜFER|ABSCHLUSSPRUEFER|GESELLSCHAFTER|"
+            r"RECHTSFORM|GESCHÄFTSANSCHRIFT|GESCHAEFTSANSCHRIFT|VERTRETUNGSBEFUGNIS|ZWECK)\b)",
+            "\n",
+            segment.text,
+        )
+        lines = [normalize_whitespace(line) for line in bounded_text.splitlines() if normalize_whitespace(line)]
+        current_role: str | None = None
+        pending_name: str | None = None
+        pending_role: str | None = None
+        pending_lines: list[str] = []
+        pending_confidence = "medium"
+
+        def flush_pending() -> None:
+            nonlocal pending_name, pending_role, pending_lines, pending_confidence
+            if pending_name and pending_role:
+                key = (canonicalize_name(pending_name), pending_role, segment.source_file)
+                if key not in seen:
+                    recovered.append(
+                        {
+                            "name": pending_name,
+                            "role": pending_role,
+                            "source_file": segment.source_file,
+                            "source_document_id": getattr(segment, "source_document_id", None),
+                            "page": segment.page,
+                            "evidence_text": "\n".join(pending_lines)[:800],
+                            "confidence": pending_confidence,
+                        }
+                    )
+                    seen.add(key)
+            pending_name = None
+            pending_role = None
+            pending_lines = []
+            pending_confidence = "medium"
+
+        def start_pending(name: str, role: str, evidence_line: str, *, confidence: str) -> None:
+            nonlocal pending_name, pending_role, pending_lines, pending_confidence
+            flush_pending()
+            pending_name = name
+            pending_role = role
+            pending_lines = [evidence_line]
+            pending_confidence = confidence
+
+        for line in lines:
+            header = _match_register_role_header(line)
+            if header:
+                header_role, tail = header
+                # In Austrian insolvency registers ``Stellvertreter/in`` is a
+                # modifier on the immediately preceding administrator row.
+                if (
+                    header_role == "deputy_insolvency_administrator"
+                    and pending_name
+                    and re.match(r"^\d{1,2}\s+", line)
+                ):
+                    pending_role = header_role
+                    pending_lines.append(line)
+                    continue
+                flush_pending()
+                current_role = header_role
+                if tail:
+                    inline_name = _clean_register_role_name(tail, role=header_role)
+                    if _is_plausible_register_role_name(inline_name, header_role):
+                        start_pending(inline_name, header_role, line, confidence="high")
+                continue
+
+            inline_assignment = _inline_register_role(line)
+            if inline_assignment:
+                inline_name, inline_role = inline_assignment
+                start_pending(inline_name, inline_role, line, confidence="high")
+                flush_pending()
+                current_role = None
+                continue
+
+            normalized_line = transliterate_text(_strip_role_line_marker(line))
+            if REGISTER_ROLE_STOP_PATTERN.match(normalized_line):
+                flush_pending()
+                current_role = None
+                continue
+            if current_role is None:
+                continue
+            if REGISTER_ROLE_CONTINUATION_PATTERN.match(normalized_line):
+                if pending_name:
+                    if re.match(r"^(?:\d+\s+)?stellvertreter(?:/in)?\b", normalized_line, re.I):
+                        pending_role = "deputy_insolvency_administrator"
+                    pending_lines.append(line)
+                continue
+
+            candidate_name = _clean_register_role_name(line, role=current_role)
+            if not _is_plausible_register_role_name(candidate_name, current_role):
+                continue
+            # Austrian register rows normally carry an alphabetic row marker.
+            # Bare names remain useful, but are weaker than a name anchored by
+            # both the role heading and that structured row marker.
+            confidence = "high" if re.match(r"^(?:\d{1,2}\s+)?[A-Z]\s+", line) else "medium"
+            start_pending(candidate_name, current_role, line, confidence=confidence)
+
+        flush_pending()
+
+    return recovered
+
+
 def parse_management_names(segments: list[DocumentSegment]) -> list[tuple[str, str, int | None]]:
-    recovered: list[tuple[str, str, int | None]] = []
-    seen: set[str] = set()
+    """Compatibility wrapper exposing only true managing-director assignments."""
+
+    return [
+        (assignment["name"], assignment["evidence_text"], assignment["page"])
+        for assignment in parse_register_role_assignments(segments)
+        if assignment["role"] == "managing_director"
+    ]
+
+
+def parse_registered_seat(segments: list[DocumentSegment]) -> dict[str, Any] | None:
+    """Extract the legal seat separately from any full business address."""
+
     for segment in segments:
         lines = [normalize_whitespace(line) for line in segment.text.splitlines() if normalize_whitespace(line)]
-        in_management_block = False
-        for line in lines:
-            normalized_line = transliterate_text(line)
-            inline_match = re.search(
-                r"\b(?:geschaeftsfuehrer|gesch[aä]ftsf[üu]hrer|director|vorstand|board member)\b"
-                r".{0,32}?\b(?P<name>[A-ZÄÖÜ][A-Za-zÄÖÜäöüß.-]+(?:\s+[A-ZÄÖÜ][A-Za-zÄÖÜäöüß.-]+)+)"
-                r"(?:,\s*geb\.?\s*\d{2}\.\d{2}\.\d{4})?",
+        for index, line in enumerate(lines):
+            formation_match = re.search(
+                r"\bder\s+sitz\s+der\s+gesellschaft\s+ist\s+(?P<seat>[^.;|]{2,100})",
                 line,
                 re.I,
             )
-            if inline_match:
-                inline_name = strip_registry_enumerator(
-                    strip_person_birth_details(normalize_whitespace(inline_match.group("name"))),
-                    allow_alpha_marker=True,
+            if formation_match:
+                seat = re.split(r"-{3,}", formation_match.group("seat"), maxsplit=1)[0].strip(" ,-:")
+                if seat:
+                    return {
+                        "seat": normalize_whitespace(seat),
+                        "source_file": segment.source_file,
+                        "source_document_id": getattr(segment, "source_document_id", None),
+                        "page": segment.page,
+                        "evidence_text": line[:500],
+                        "confidence": "high",
+                    }
+
+            stripped_line = _strip_role_line_marker(line)
+            heading_match = re.match(r"^sitz(?:\s+in)?(?:\s*[:|]\s*)?(?P<tail>.*)$", stripped_line, re.I)
+            if not heading_match:
+                continue
+            candidates = [heading_match.group("tail"), *lines[index + 1 : index + 3]]
+            for candidate in candidates:
+                # Pipe-delimited register exports preserve the cell boundary;
+                # it is not part of the seat value itself.
+                cleaned = strip_registry_enumerator(candidate.split("|", 1)[0]).strip(" |")
+                cleaned = re.sub(r"^politisch(?:e|er|en)\s+gemeinde\s+", "", cleaned, flags=re.I)
+                if not cleaned:
+                    continue
+                if REGISTER_ROLE_STOP_PATTERN.match(transliterate_text(cleaned)):
+                    break
+                return {
+                    "seat": normalize_whitespace(cleaned.strip(" ,-:;.")),
+                    "source_file": segment.source_file,
+                    "source_document_id": getattr(segment, "source_document_id", None),
+                    "page": segment.page,
+                    "evidence_text": "\n".join([line, candidate])[:500],
+                    "confidence": "high",
+                }
+    return None
+
+
+COMPANY_STATUS_PATTERNS: tuple[tuple[str, str, re.Pattern[str]], ...] = (
+    (
+        "insolvency",
+        "restructuring_without_self_administration",
+        re.compile(r"eroeffnung\s+des\s+sanierungsverfahrens.{0,120}?ohne\s+eigenverwaltung", re.I),
+    ),
+    (
+        "insolvency",
+        "bankruptcy",
+        re.compile(
+            r"(?:aenderung\s+der\s+bezeichnung\s+von\s+sanierungs(?:verfahren|-).{0,80}?konkursverfahren|"
+            r"eroeffnung\s+des\s+konkursverfahrens)",
+            re.I,
+        ),
+    ),
+    (
+        "company_lifecycle",
+        "dissolved",
+        re.compile(r"gesellschaft\s+ist.{0,120}?aufgeloest", re.I),
+    ),
+)
+COMPANY_STATUS_ANCHOR_PATTERNS: dict[str, re.Pattern[str]] = {
+    "restructuring_without_self_administration": re.compile(r"eroeffnung\s+des\s+sanierungsverfahrens", re.I),
+    "bankruptcy": re.compile(
+        r"(?:aenderung\s+der\s+bezeichnung|^(?:\d+\s+)?eroeffnung\s+des\s+konkursverfahrens)",
+        re.I,
+    ),
+    "dissolved": re.compile(r"gesellschaft\s+ist", re.I),
+}
+
+
+def parse_company_status_details(
+    segments: list[DocumentSegment],
+    *,
+    subject_name: str | None = None,
+) -> list[dict[str, Any]]:
+    """Recover explicit insolvency/dissolution statements without inference."""
+
+    recovered: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, str | None]] = set()
+    for segment in segments:
+        lines = [normalize_whitespace(line) for line in segment.text.splitlines() if normalize_whitespace(line)]
+        for index, line in enumerate(lines):
+            normalized_line = transliterate_text(line)
+            for status_type, status, pattern in COMPANY_STATUS_PATTERNS:
+                document_key = getattr(segment, "source_document_id", None) or segment.source_file
+                key = (status_type, status, document_key)
+                if key in seen or not COMPANY_STATUS_ANCHOR_PATTERNS[status].search(normalized_line):
+                    continue
+                evidence_lines = [line]
+                normalized_evidence = normalized_line
+                if not pattern.search(normalized_evidence):
+                    # Permit a narrowly wrapped statement, but only after its
+                    # role-specific opening phrase was anchored on this line.
+                    evidence_lines = lines[index : index + 3]
+                    normalized_evidence = transliterate_text(normalize_whitespace(" ".join(evidence_lines)))
+                    if not pattern.search(normalized_evidence):
+                        continue
+                evidence_text = normalize_whitespace(" ".join(evidence_lines))
+                if subject_name and not explicit_company_claim_is_bound_to_subject(
+                    evidence_text,
+                    subject_name,
+                ):
+                    continue
+                date_match = re.search(r"\b\d{1,2}\.\d{1,2}\.\d{4}\b", evidence_text)
+                recovered.append(
+                    {
+                        "status_type": status_type,
+                        "status": status,
+                        "event_date": date_match.group(0) if date_match else None,
+                        "source_file": segment.source_file,
+                        "source_document_id": getattr(segment, "source_document_id", None),
+                        "page": segment.page,
+                        "evidence_text": evidence_text[:800],
+                        "confidence": "high",
+                    }
                 )
-                if _looks_like_management_name_noise(inline_name):
-                    inline_name = ""
-                normalized = canonicalize_name(strip_person_birth_details(strip_person_titles(inline_name)))
-                if normalized and normalized not in seen:
-                    recovered.append((inline_name, line, segment.page))
-                    seen.add(normalized)
-            if re.match(
-                r"^(?:\d+\s+)?(geschaeftsfuehrer|gesch[aä]ftsf[üu]hrer|director|vorstand|board member)\b",
-                normalized_line,
-                re.I,
-            ):
-                in_management_block = True
-                continue
-            if in_management_block and re.match(
-                r"^(?:\d+\s+)?(gesellschafter|kapital|rechtsform|sitz|geschaeftsanschrift|gesch[aä]ftsanschrift|handelsregister|firmenbuch|fn\b|uid\b)",
-                normalized_line,
-                re.I,
-            ):
-                in_management_block = False
-                continue
-            if not in_management_block or not looks_like_shareholder_name_line(line):
-                continue
-            cleaned_line = strip_registry_enumerator(line, allow_alpha_marker=True)
-            if _looks_like_management_name_noise(cleaned_line):
-                continue
-            normalized = canonicalize_name(strip_person_birth_details(strip_person_titles(cleaned_line)))
-            if normalized in seen:
-                continue
-            recovered.append((cleaned_line, line, segment.page))
-            seen.add(normalized)
+                seen.add(key)
     return recovered
 
 
@@ -1003,18 +1428,53 @@ def recover_contributions_from_extracted_evidence(
     if not shareholder_relationships:
         return []
 
-    snippets: list[tuple[str, str | None, int | None]] = []
+    def source_scope(value: Any) -> tuple[str, str] | None:
+        document_id = getattr(value, "source_document_id", None)
+        source_file = getattr(value, "source_file", None)
+        if isinstance(value, dict):
+            document_id = value.get("source_document_id")
+            source_file = value.get("source_file")
+        if document_id:
+            return ("document", str(document_id))
+        if source_file:
+            return ("file", str(source_file))
+        return None
+
+    def same_source(first: Any, second: Any) -> bool:
+        first_scope = source_scope(first)
+        second_scope = source_scope(second)
+        return first_scope is not None and first_scope == second_scope
+
+    relationship_scopes = {
+        scope for relationship in shareholder_relationships if (scope := source_scope(relationship)) is not None
+    }
+    snippets: list[tuple[str, dict[str, Any]]] = []
     for relationship in shareholder_relationships:
         for snippet in split_parser_fallback_snippets(relationship.evidence_text):
-            snippets.append((snippet, relationship.source_file, relationship.page))
-    for ambiguity in ambiguities:
-        for snippet in split_parser_fallback_snippets(ambiguity):
-            snippets.append((snippet, None, None))
+            snippets.append(
+                (
+                    snippet,
+                    {
+                        "source_document_id": relationship.source_document_id,
+                        "source_file": relationship.source_file,
+                        "page": relationship.page,
+                        "extraction_method": relationship.extraction_method,
+                    },
+                )
+            )
+    # Free-form ambiguity strings have no transport identity. They are safe as
+    # a fallback only when this result contains at most one source document.
+    if len(relationship_scopes) <= 1:
+        for ambiguity in ambiguities:
+            for snippet in split_parser_fallback_snippets(ambiguity):
+                snippets.append((snippet, {}))
 
-    recovered: dict[str, dict[str, Any]] = {}
+    recovered: dict[tuple[tuple[str, str] | None, str], dict[str, Any]] = {}
     for relationship in shareholder_relationships:
-        rel_key = canonicalize_name(relationship.from_entity_name)
-        for snippet, source_file, page in snippets:
+        rel_key = (source_scope(relationship), canonicalize_name(relationship.from_entity_name))
+        for snippet, snippet_context in snippets:
+            if snippet_context and not same_source(relationship, snippet_context):
+                continue
             if not _matches_relationship_name(snippet, relationship.from_entity_name):
                 continue
             if not _has_explicit_money_context(snippet):
@@ -1029,8 +1489,12 @@ def recover_contributions_from_extracted_evidence(
                 "currency": parsed_amount.currency,
                 "ownership_percent": normalize_ownership_percent(snippet),
                 "evidence_text": snippet,
-                "page": relationship.page if relationship.page is not None else page,
-                "source_file": relationship.source_file or source_file,
+                "page": relationship.page if relationship.page is not None else snippet_context.get("page"),
+                "source_file": relationship.source_file or snippet_context.get("source_file"),
+                "source_document_id": relationship.source_document_id
+                or snippet_context.get("source_document_id"),
+                "extraction_method": relationship.extraction_method
+                or snippet_context.get("extraction_method"),
                 "source_kind": "llm_evidence_fallback",
                 "decision_trace": ["matched_relationship_name_to_evidence_amount"],
             }
@@ -1054,7 +1518,7 @@ def recover_contributions_from_extracted_evidence(
         r"(?:each|je)\b",
         re.I,
     )
-    for ambiguity in ambiguities:
+    for ambiguity in ambiguities if len(relationship_scopes) <= 1 else []:
         for snippet in split_parser_fallback_snippets(ambiguity):
             match = each_pattern.search(snippet)
             if match:
@@ -1068,7 +1532,7 @@ def recover_contributions_from_extracted_evidence(
                     relationship = marker_map.get(label)
                     if not relationship:
                         continue
-                    rel_key = canonicalize_name(relationship.from_entity_name)
+                    rel_key = (source_scope(relationship), canonicalize_name(relationship.from_entity_name))
                     recovered.setdefault(
                         rel_key,
                         {
@@ -1079,6 +1543,8 @@ def recover_contributions_from_extracted_evidence(
                             "evidence_text": snippet,
                             "page": relationship.page,
                             "source_file": relationship.source_file,
+                            "source_document_id": relationship.source_document_id,
+                            "extraction_method": relationship.extraction_method,
                             "source_kind": "llm_evidence_fallback",
                             "decision_trace": [f"matched_shareholder_marker:{label}"],
                         },
@@ -1092,7 +1558,7 @@ def recover_contributions_from_extracted_evidence(
             if parsed_amount is None:
                 continue
             for relationship in shareholder_relationships:
-                rel_key = canonicalize_name(relationship.from_entity_name)
+                rel_key = (source_scope(relationship), canonicalize_name(relationship.from_entity_name))
                 recovered.setdefault(
                     rel_key,
                     {
@@ -1103,6 +1569,8 @@ def recover_contributions_from_extracted_evidence(
                         "evidence_text": snippet,
                         "page": relationship.page,
                         "source_file": relationship.source_file,
+                        "source_document_id": relationship.source_document_id,
+                        "extraction_method": relationship.extraction_method,
                         "source_kind": "llm_evidence_fallback",
                         "decision_trace": ["matched_generic_equal_contribution_note"],
                     },

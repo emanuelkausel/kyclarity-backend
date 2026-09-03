@@ -8,12 +8,17 @@ downstream UBO logic does not depend on model guesses.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import re
 from typing import Any, Protocol, Sequence
 
-from config.jurisdictions import CAPITAL_LABEL_PATTERNS, OWNERSHIP_TERMS, strip_person_titles
+from config.jurisdictions import (
+    CAPITAL_LABEL_PATTERNS,
+    OWNERSHIP_TERMS,
+    detect_legal_form,
+    strip_person_titles,
+)
 
 CONTRIBUTION_HEADER_PATTERNS = (
     r"gesellschafter/?in.*stammeinlage",
@@ -29,11 +34,11 @@ CONTRIBUTION_HEADER_PATTERNS = (
 )
 
 TOTAL_LINE_PATTERNS = (
-    r"^summen?:",
-    r"^sum(?:me)?:",
-    r"^gesamt(?:summe)?:",
-    r"^total(?:e)?:",
-    r"^totale:",
+    r"^[|;:\s]*summen?\b\s*:?",
+    r"^[|;:\s]*sum(?:me)?\b\s*:?",
+    r"^[|;:\s]*gesamt(?:summe)?\b\s*:?",
+    r"^[|;:\s]*total(?:e)?\b\s*:?",
+    r"^[|;:\s]*totale\b\s*:?",
 )
 
 ADMINISTRATIVE_LINE_PATTERNS = (
@@ -47,6 +52,10 @@ ADMINISTRATIVE_LINE_PATTERNS = (
     r"\beuid:\b",
     r"\bidentnummer:\b",
     r"\bzum\s+\d{1,2}[./-]\d{1,2}[./-]\d{2,4}\b",
+    r"^[|;:\s]*gerichtsgeb[uü]hr\b",
+    r"^[|;:\s]*firmenbuch\s+abgefragt\b",
+    r"^[|;:\s]*personen\b",
+    r"^[|;:\s]*vollzugs(?:[uü]bersicht|uebersicht)\b",
 )
 
 OWNERSHIP_CONTEXT_PATTERNS = (
@@ -109,6 +118,13 @@ class ShareCapitalExtraction:
     evidence_text: str | None
     source_kind: str | None
     decision_trace: tuple[str, ...]
+    # Currency is kept alongside the amount so later reconciliation cannot
+    # compare (for example) a CHF contribution table with an EUR capital line.
+    currency: str | None = None
+    source_document_id: str | None = None
+    source_file: str | None = None
+    page: int | None = None
+    extraction_method: str | None = None
 
 
 @dataclass(frozen=True)
@@ -124,6 +140,21 @@ class RawShareholderEntry:
     source_file: str | None
     source_kind: str
     decision_trace: tuple[str, ...]
+    # Paid-up capital is a distinct fact from the subscribed contribution.
+    # Keep it optional and last so existing positional construction remains
+    # compatible while ownership calculations continue to use ``amount``.
+    paid_amount: Decimal | None = None
+    source_document_id: str | None = None
+    extraction_method: str | None = None
+
+
+@dataclass(frozen=True)
+class ParsedContributionAmounts:
+    """Subscribed and paid-up amounts recovered from one structured row."""
+
+    subscribed_amount: ParsedMoneyAmount | None
+    paid_amount: ParsedMoneyAmount | None
+    decision_trace: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -133,6 +164,37 @@ class SharePercentageDecision:
     percent: Decimal
     source_kind: str
     decision_trace: tuple[str, ...]
+
+
+MONEY_RECONCILIATION_TOLERANCE = Decimal("0.01")
+SOLE_SHAREHOLDER_PATTERN = re.compile(
+    r"\b(?:allein(?:ige[rsnm]?|gesellschafter(?:in)?)|sole\s+shareholder|wholly\s+owned|100\s*(?:%|percent|prozent))\b",
+    re.I,
+)
+LOW_TRUST_AMOUNT_TRACE_MARKERS = {
+    "single_line_ocr_register_grid",
+    "inline_row_bare_amount",
+    "fallback_candidate_selection",
+}
+
+SUBSCRIBED_AMOUNT_LABEL_REGEX = re.compile(
+    r"\b(?:stammeinlage(?:\s+von)?|subscribed\s+(?:capital|contribution)|capital\s+subscribed)\b",
+    re.I,
+)
+PAID_AMOUNT_LABEL_REGEX = re.compile(
+    r"\b(?:hierauf\s+geleistet|paid(?:[\s-]+up)?\s+capital|capital\s+paid|amount\s+paid)\b",
+    re.I,
+)
+# A currency-prefixed cell is the narrowest reliable signal for recovering
+# two adjacent table values after PDF/OCR extraction has removed borders.
+MONEY_NUMBER_TOKEN_PATTERN = (
+    r"(?:"
+    r"[0-9]{1,3}(?:[.\s'’][0-9]{3})+,[0-9]{2}"
+    r"|[0-9]{1,3}(?:[,\s'’][0-9]{3})+\.[0-9]{2}"
+    r"|[0-9]{1,3}(?:[.,\s'’][0-9]{3})+"
+    r"|[0-9]+(?:[.,][0-9]{2})?"
+    r")"
+)
 
 
 def normalize_whitespace(text: str) -> str:
@@ -161,7 +223,13 @@ def strip_person_birth_details(name: str) -> str:
 
 
 def normalize_shareholder_name_candidate(text: str) -> str:
-    cleaned = re.sub(r"^[A-Z]\s+", "", text or "")
+    raw = text or ""
+    row_marker = re.match(
+        r"^[|;:\s]*(?:©|(?P<label>[A-Z])(?P=label)?)[.)]?\s+",
+        raw,
+        re.I,
+    )
+    cleaned = raw[row_marker.end() :] if row_marker else raw
     cleaned = re.sub(r"\(.*?\)", "", cleaned)
     cleaned = re.sub(r"\.{2,}\s*(?:[A-Z]{3}|[€$£])?\s*[0-9][0-9\s.'’,]*(?:[.,]\d{2})?\s*$", "", cleaned)
     cleaned = GENERIC_CURRENCY_PATTERN.sub("", cleaned)
@@ -172,8 +240,27 @@ def normalize_shareholder_name_candidate(text: str) -> str:
     # back onto the canonical company entities.
     cleaned = re.sub(r"\bgmb(?:it|1t|lt|rt)\b", "GmbH", cleaned, flags=re.I)
     cleaned = re.sub(r"gesmb(?:r|n|m)\b", "GesmbH", cleaned, flags=re.I)
-    cleaned = re.sub(r"\bwi(?=\s+omnichannel\b)", "W1", cleaned, flags=re.I)
+    cleaned = re.sub(
+        r"(?i)(?P<stem>[A-Za-zÀ-ÖØ-öø-ÿ])gesmbh\b",
+        lambda match: f"{match.group('stem')}GesmbH",
+        cleaned,
+    )
+    # A narrow OCR ambiguity occurs in short enumerated brand tokens: a digit
+    # one is frequently emitted as a lower-case ``i``.  Apply the alternative
+    # only to a row-labelled, two-character token in an explicit legal-entity
+    # name; ordinary prose and unlabelled company names are never rewritten.
+    if row_marker and detect_legal_form(cleaned):
+        cleaned = re.sub(
+            r"^(?P<prefix>[A-Z])i(?=\s+[A-ZÀ-ÖØ-Þ])",
+            lambda match: f"{match.group('prefix').upper()}1",
+            cleaned,
+            flags=re.I,
+        )
     cleaned = re.sub(r"\bholdng(?=\s+gmbh\b)", "Holding", cleaned, flags=re.I)
+    # LLM evidence fallbacks sometimes place the column label between the
+    # holder name and amount. Once the amount is removed, do not retain that
+    # label as part of the legal name or endpoint key.
+    cleaned = re.sub(r"\s+\b(?:stammeinlage|hierauf\s+geleistet|capital\s+contribution)\b\s*$", "", cleaned, flags=re.I)
     cleaned = strip_person_titles(cleaned)
     cleaned = strip_person_birth_details(cleaned)
     return normalize_whitespace(cleaned.strip(" .,-:;|"))
@@ -197,6 +284,16 @@ def is_plausible_shareholder_name(name: str | None) -> bool:
         return False
     tokens = [token for token in re.split(r"\s+", lowered) if token]
     alpha_tokens = [token for token in tokens if re.search(r"[a-zà-ÿ]", token)]
+    has_legal_form = bool(detect_legal_form(cleaned))
+    if not has_legal_form:
+        # OCR dotted leaders often collapse into long runs of tiny pseudo-words
+        # (for example repeated c/e/r fragments) beside a valid money cell.
+        # Natural-person shareholder names rarely need more than six tokens
+        # after titles and birth details have already been stripped.
+        if len(alpha_tokens) > 6:
+            return False
+        if alpha_tokens and max(len(token) for token in alpha_tokens) < 4:
+            return False
     if len(alpha_tokens) >= 2:
         return True
     if len(alpha_tokens) == 1:
@@ -405,18 +502,126 @@ def parse_money_amount(value: str | None) -> ParsedMoneyAmount | None:
     return select_best_money_amount(value)
 
 
-def parse_contribution_line_amount(value: str | None) -> ParsedMoneyAmount | None:
-    """Prefer the terminal money amount on a contribution row.
+def _currency_bound_money_cells(value: str) -> list[ParsedMoneyAmount]:
+    """Return ordered, explicitly currency-bound table cells.
 
-    Register lines often contain person metadata such as dates of birth before
-    the actual contribution amount. For shareholder rows we therefore prefer a
-    currency-bound amount at the end of the line instead of the globally best
-    numeric candidate.
+    Each cell must repeat its currency marker. This deliberately excludes
+    ambiguous OCR such as ``EUR 10.000 5.000`` where the removed table borders
+    no longer prove which value belongs to which column.
+    """
+
+    cells: list[ParsedMoneyAmount] = []
+    pattern = re.compile(
+        rf"(?:"
+        rf"(?<![A-Za-z])(?P<prefix_currency>{SUPPORTED_CURRENCY_PATTERN})(?![A-Za-z])\s*"
+        rf"(?P<prefix_amount>{MONEY_NUMBER_TOKEN_PATTERN})(?![0-9.,'’])"
+        rf"|"
+        rf"(?<![0-9.,'’])(?P<suffix_amount>{MONEY_NUMBER_TOKEN_PATTERN})\s*"
+        rf"(?P<suffix_currency>{SUPPORTED_CURRENCY_PATTERN})(?![A-Za-z])"
+        rf")",
+        re.I,
+    )
+    for match in pattern.finditer(value):
+        raw_amount = match.group("prefix_amount") or match.group("suffix_amount")
+        currency_token = match.group("prefix_currency") or match.group("suffix_currency")
+        numeric = _parse_localized_decimal(raw_amount)
+        if numeric is None:
+            continue
+        currency = CURRENCY_SYMBOL_TO_CODE.get(currency_token, currency_token.upper())
+        raw_text = normalize_whitespace(match.group(0))
+        cells.append(
+            ParsedMoneyAmount(
+                amount=numeric,
+                currency=currency,
+                raw_text=raw_text,
+                source_kind="document_explicit",
+                decision_trace=("structured_currency_cell", f"raw:{raw_text}"),
+            )
+        )
+    return cells
+
+
+def _paid_amount_is_compatible(
+    subscribed_amount: ParsedMoneyAmount,
+    paid_amount: ParsedMoneyAmount,
+) -> bool:
+    """Validate only invariants that a subscribed/paid row must satisfy."""
+
+    if (
+        subscribed_amount.currency
+        and paid_amount.currency
+        and subscribed_amount.currency.upper() != paid_amount.currency.upper()
+    ):
+        return False
+    return paid_amount.amount <= subscribed_amount.amount + MONEY_RECONCILIATION_TOLERANCE
+
+
+def parse_contribution_line_amounts(
+    value: str | None,
+    *,
+    subscribed_then_paid_columns: bool = False,
+) -> ParsedContributionAmounts:
+    """Parse subscribed and paid-up values without conflating the two.
+
+    Two amounts are accepted only when their labels establish their meaning or
+    when a previously parsed table header establishes subscribed-before-paid
+    column order and each value is an explicit currency-prefixed cell. A lone
+    terminal amount retains the previous parser behavior.
     """
 
     text = normalize_whitespace(value or "")
     if not text:
-        return None
+        return ParsedContributionAmounts(None, None, ())
+
+    subscribed_label = SUBSCRIBED_AMOUNT_LABEL_REGEX.search(text)
+    paid_label = PAID_AMOUNT_LABEL_REGEX.search(text)
+    if subscribed_label and paid_label and subscribed_label.end() <= paid_label.start():
+        subscribed = select_best_money_amount(text[subscribed_label.end() : paid_label.start()])
+        paid = select_best_money_amount(text[paid_label.end() :])
+        if subscribed is not None:
+            if paid is not None and _paid_amount_is_compatible(subscribed, paid):
+                return ParsedContributionAmounts(
+                    subscribed,
+                    paid,
+                    ("labeled_subscribed_then_paid_amounts",),
+                )
+            return ParsedContributionAmounts(
+                subscribed,
+                None,
+                (
+                    "labeled_subscribed_amount",
+                    "rejected_incompatible_paid_amount" if paid is not None else "paid_amount_not_found",
+                ),
+            )
+
+    explicit_cells = _currency_bound_money_cells(text)
+    if subscribed_then_paid_columns:
+        if len(explicit_cells) == 1:
+            return ParsedContributionAmounts(
+                explicit_cells[0],
+                None,
+                ("ordered_subscribed_column",),
+            )
+        if len(explicit_cells) == 2:
+            subscribed, paid = explicit_cells
+            if _paid_amount_is_compatible(subscribed, paid):
+                return ParsedContributionAmounts(
+                    subscribed,
+                    paid,
+                    ("ordered_subscribed_then_paid_columns",),
+                )
+            return ParsedContributionAmounts(
+                subscribed,
+                None,
+                ("ordered_subscribed_column", "rejected_incompatible_paid_amount"),
+            )
+        if len(explicit_cells) > 2:
+            return ParsedContributionAmounts(None, None, ("ambiguous_money_cell_count",))
+    elif len(explicit_cells) > 1:
+        # Without labels or a trusted header, selecting either of two money
+        # cells would risk treating paid-up capital as the subscribed amount.
+        return ParsedContributionAmounts(None, None, ("ambiguous_unlabeled_money_cells",))
+
     terminal_patterns = (
         rf"(({SUPPORTED_CURRENCY_PATTERN})\s*[0-9][0-9\s.'’,]*(?:[.,]\d{{2}})?)\s*$",
         rf"([0-9][0-9\s.'’,]*(?:[.,]\d{{2}})?\s*({SUPPORTED_CURRENCY_PATTERN}))\s*$",
@@ -427,8 +632,14 @@ def parse_contribution_line_amount(value: str | None) -> ParsedMoneyAmount | Non
             continue
         parsed = select_best_money_amount(match.group(1))
         if parsed is not None:
-            return parsed
-    return None
+            return ParsedContributionAmounts(parsed, None, ("terminal_contribution_amount",))
+    return ParsedContributionAmounts(None, None, ())
+
+
+def parse_contribution_line_amount(value: str | None) -> ParsedMoneyAmount | None:
+    """Return the subscribed amount from a contribution row, if established."""
+
+    return parse_contribution_line_amounts(value).subscribed_amount
 
 
 def _capital_scope_candidates(text: str) -> list[str]:
@@ -530,7 +741,7 @@ def _extract_first_row_amount(row_text: str) -> ParsedMoneyAmount | None:
     return None
 
 
-def _truncate_inline_name(value: str) -> str:
+def _truncate_inline_name(value: str, *, row_label: str | None = None) -> str:
     """Trim OCR noise after the actual shareholder name inside one row chunk."""
 
     compact = normalize_whitespace(value)
@@ -549,7 +760,24 @@ def _truncate_inline_name(value: str) -> str:
     # first amount (for example "u Ben EOR"). Strip only very short tail
     # tokens so we keep real company stems intact.
     compact = re.sub(r"(?:\s+[A-Za-z]{1,3}){1,3}\s*$", "", compact)
-    return normalize_shareholder_name_candidate(compact)
+    # Preserve an already parsed row label only as normalization context. The
+    # normalizer removes it again, but can then safely resolve bounded OCR
+    # ambiguity in a short alpha-numeric brand token.
+    return normalize_shareholder_name_candidate(
+        f"{row_label} {compact}" if row_label else compact
+    )
+
+
+def _has_subscribed_then_paid_columns(value: str) -> bool:
+    """Recognize an explicit left-to-right subscribed/paid table header."""
+
+    subscribed_label = SUBSCRIBED_AMOUNT_LABEL_REGEX.search(value)
+    paid_label = PAID_AMOUNT_LABEL_REGEX.search(value)
+    return bool(
+        subscribed_label
+        and paid_label
+        and subscribed_label.end() <= paid_label.start()
+    )
 
 
 def _extract_inline_contribution_rows(segment: SegmentLike) -> list[RawShareholderEntry]:
@@ -570,6 +798,8 @@ def _extract_inline_contribution_rows(segment: SegmentLike) -> list[RawSharehold
         else:
             return []
 
+    header_window = compact[header_match.start() : header_match.end() + 120]
+    subscribed_then_paid_columns = _has_subscribed_then_paid_columns(header_window)
     section = compact[header_match.end() :]
     stop = re.search(r"\b(?:summen?|personen|vollzugsübersicht|vollzugsuebersicht|information der)\b", section, re.I)
     if stop:
@@ -584,10 +814,17 @@ def _extract_inline_contribution_rows(segment: SegmentLike) -> list[RawSharehold
         body = normalize_whitespace(match.group("body"))
         if not body:
             continue
-        amount_match = _extract_first_row_amount(body)
+        parsed_amounts = parse_contribution_line_amounts(
+            body,
+            subscribed_then_paid_columns=subscribed_then_paid_columns,
+        )
+        amount_match = parsed_amounts.subscribed_amount or _extract_first_row_amount(body)
         if amount_match is None:
             continue
-        name_candidate = _truncate_inline_name(body[: body.find(amount_match.raw_text)] if amount_match.raw_text in body else body)
+        name_candidate = _truncate_inline_name(
+            body[: body.find(amount_match.raw_text)] if amount_match.raw_text in body else body,
+            row_label=match.group("label"),
+        )
         if not is_valid_shareholder_candidate(name_candidate, body):
             continue
         rows.append(
@@ -600,7 +837,14 @@ def _extract_inline_contribution_rows(segment: SegmentLike) -> list[RawSharehold
                 page=segment.page,
                 source_file=segment.source_file,
                 source_kind="document_explicit",
-                decision_trace=("single_line_ocr_contribution_block", *amount_match.decision_trace),
+                decision_trace=(
+                    "single_line_ocr_contribution_block",
+                    *parsed_amounts.decision_trace,
+                    *amount_match.decision_trace,
+                ),
+                paid_amount=parsed_amounts.paid_amount.amount if parsed_amounts.paid_amount else None,
+                source_document_id=getattr(segment, "source_document_id", None),
+                extraction_method=getattr(segment, "extraction_method", None),
             )
         )
     if rows:
@@ -633,8 +877,14 @@ def _extract_inline_contribution_rows(segment: SegmentLike) -> list[RawSharehold
                 evidence_text=normalize_whitespace(match.group(0)),
                 page=segment.page,
                 source_file=segment.source_file,
-                source_kind="document_explicit",
+                # A flattened grid has lost the column boundaries needed to
+                # distinguish capital, row numbers and contributions. Keep it
+                # as a candidate, but require reconciliation before deriving a
+                # percentage from it.
+                source_kind="ocr_grid_candidate",
                 decision_trace=("single_line_ocr_register_grid", *contribution_amount.decision_trace),
+                source_document_id=getattr(segment, "source_document_id", None),
+                extraction_method=getattr(segment, "extraction_method", None),
             )
         )
     return rows
@@ -646,6 +896,7 @@ def extract_share_capital_details(segments: Sequence[SegmentLike]) -> ShareCapit
     best_match: ParsedMoneyAmount | None = None
     best_evidence: str | None = None
     best_trace: tuple[str, ...] = ()
+    best_segment: SegmentLike | None = None
     for segment in segments:
         lines = [normalize_whitespace(line) for line in segment.text.splitlines() if normalize_whitespace(line)]
         for snippet in _capital_scope_candidates(segment.text):
@@ -656,6 +907,11 @@ def extract_share_capital_details(segments: Sequence[SegmentLike]) -> ShareCapit
                     evidence_text=snippet,
                     source_kind="document_explicit",
                     decision_trace=("capital_label_scoped_window", *parsed.decision_trace),
+                    currency=parsed.currency,
+                    source_document_id=getattr(segment, "source_document_id", None),
+                    source_file=segment.source_file,
+                    page=segment.page,
+                    extraction_method=getattr(segment, "extraction_method", None),
                 )
         for index, line in enumerate(lines):
             if looks_like_capital_line(line):
@@ -667,6 +923,11 @@ def extract_share_capital_details(segments: Sequence[SegmentLike]) -> ShareCapit
                         evidence_text=normalize_whitespace(window),
                         source_kind="document_explicit",
                         decision_trace=(f"capital_label_match:{line}", *parsed.decision_trace),
+                        currency=parsed.currency,
+                        source_document_id=getattr(segment, "source_document_id", None),
+                        source_file=segment.source_file,
+                        page=segment.page,
+                        extraction_method=getattr(segment, "extraction_method", None),
                     )
             if is_total_line(line):
                 parsed = select_best_money_amount(line)
@@ -674,11 +935,17 @@ def extract_share_capital_details(segments: Sequence[SegmentLike]) -> ShareCapit
                     best_match = parsed
                     best_evidence = normalize_whitespace(line)
                     best_trace = ("total_line_fallback", *parsed.decision_trace)
+                    best_segment = segment
     return ShareCapitalExtraction(
         amount=best_match.amount if best_match else None,
         evidence_text=best_evidence,
         source_kind="fallback_sum_line" if best_match else None,
         decision_trace=best_trace,
+        currency=best_match.currency if best_match else None,
+        source_document_id=getattr(best_segment, "source_document_id", None) if best_segment else None,
+        source_file=best_segment.source_file if best_segment else None,
+        page=best_segment.page if best_segment else None,
+        extraction_method=getattr(best_segment, "extraction_method", None) if best_segment else None,
     )
 
 
@@ -687,58 +954,87 @@ def extract_shareholder_contributions_details(segments: Sequence[SegmentLike]) -
 
     contributions: list[RawShareholderEntry] = []
     header_seen = False
+    subscribed_then_paid_columns = False
     current_holder: dict[str, Any] | None = None
+    previous_document_scope: tuple[str | None, str | None] | None = None
     for segment in segments:
+        document_scope = (
+            getattr(segment, "source_document_id", None),
+            segment.source_file,
+        )
+        if previous_document_scope is not None and document_scope != previous_document_scope:
+            # Stateful row reconstruction may span pages, but never files. A
+            # dangling holder name from one upload must not consume an amount
+            # from the next document in the dossier.
+            header_seen = False
+            subscribed_then_paid_columns = False
+            current_holder = None
+        previous_document_scope = document_scope
         lines = [normalize_whitespace(line) for line in segment.text.splitlines() if normalize_whitespace(line)]
         for line in lines:
+            if is_administrative_line(line):
+                # Once the register leaves the contribution table, later fees
+                # and historical rows must not consume a dangling holder.
+                header_seen = False
+                subscribed_then_paid_columns = False
+                current_holder = None
+                continue
             if looks_like_contribution_header(line):
                 header_seen = True
+                subscribed_then_paid_columns = _has_subscribed_then_paid_columns(line)
                 current_holder = None
                 continue
             if looks_like_capital_line(line):
                 continue
             if is_total_line(line):
+                header_seen = False
+                subscribed_then_paid_columns = False
                 current_holder = None
                 continue
-            parsed_amount = parse_contribution_line_amount(line)
+            parsed_amounts = parse_contribution_line_amounts(
+                line,
+                subscribed_then_paid_columns=subscribed_then_paid_columns,
+            )
+            parsed_amount = parsed_amounts.subscribed_amount
             normalized_name = normalize_shareholder_name_candidate(line)
+            explicit_row_marker = bool(
+                re.match(
+                    r"^[|;:\s]*(?:©|(?P<label>[A-Z])(?P=label)?)[.)]?\s+",
+                    line,
+                    re.I,
+                )
+            )
             if looks_like_shareholder_name_line(line):
                 # OCR frequently drops the contribution header but still keeps
                 # row labels such as "A"/"B"/"C". Preserve that holder state so
                 # the following amount line can still be attached deterministically.
-                if header_seen or re.match(r"^[A-Z]\s+", line):
+                if is_valid_shareholder_candidate(normalized_name, line) and (
+                    explicit_row_marker or header_seen
+                ):
                     current_holder = {
                         "name": normalized_name,
                         "evidence_text": line,
                         "page": segment.page,
                         "source_file": segment.source_file,
+                        "source_document_id": getattr(segment, "source_document_id", None),
+                        "extraction_method": getattr(segment, "extraction_method", None),
                     }
                 if not header_seen and parsed_amount is None:
                     continue
             if not header_seen and current_holder is None and not has_ownership_context(line):
                 continue
-            if parsed_amount is not None and is_valid_shareholder_candidate(normalized_name, line):
-                contributions.append(
-                    RawShareholderEntry(
-                        name=normalized_name,
-                        amount=parsed_amount.amount,
-                        currency=parsed_amount.currency,
-                        ownership_percent=extract_inline_percentage(line),
-                        evidence_text=line,
-                        page=segment.page,
-                        source_file=segment.source_file,
-                        source_kind="document_explicit",
-                        decision_trace=("inline_name_and_amount", *parsed_amount.decision_trace),
-                    )
-                )
-                current_holder = None
-                continue
-            if parsed_amount is None:
-                continue
-            cleaned = re.sub(r"([A-Z]{3}|[€$£])?\s*[0-9][0-9\s.'’,]*(?:[.,]\d{2})?\s*([A-Z]{3}|[€$£])?", "", line, flags=re.I)
-            cleaned = re.sub(r"\bhierauf geleistet\b.*$", "", cleaned, flags=re.I)
-            cleaned = normalize_whitespace(cleaned.strip(" |-:;"))
-            if current_holder and not cleaned:
+            if (
+                parsed_amount is not None
+                and current_holder
+                and current_holder.get("contribution_index") is None
+                and not explicit_row_marker
+            ):
+                # In scanned contribution grids the holder is often on one
+                # line and the subscribed/paid cells on the next. Decorative
+                # leader text on that amount line is not a new shareholder.
+                # Once a subscribed cell has already been emitted, let the
+                # ordered-cell branch below consume the next money-only line
+                # as the paid amount instead of creating a duplicate holder.
                 evidence = normalize_whitespace(f"{current_holder['evidence_text']} {line}")
                 if is_valid_shareholder_candidate(current_holder["name"], evidence):
                     contributions.append(
@@ -751,9 +1047,122 @@ def extract_shareholder_contributions_details(segments: Sequence[SegmentLike]) -
                             page=current_holder["page"],
                             source_file=current_holder["source_file"],
                             source_kind="document_explicit",
-                            decision_trace=("stateful_name_then_amount", *parsed_amount.decision_trace),
+                            decision_trace=(
+                                "stateful_name_then_amount",
+                                *parsed_amounts.decision_trace,
+                                *parsed_amount.decision_trace,
+                            ),
+                            paid_amount=(
+                                parsed_amounts.paid_amount.amount
+                                if parsed_amounts.paid_amount
+                                else None
+                            ),
+                            source_document_id=current_holder.get("source_document_id"),
+                            extraction_method=current_holder.get("extraction_method"),
                         )
                     )
+                    if subscribed_then_paid_columns and parsed_amounts.paid_amount is None:
+                        current_holder["contribution_index"] = len(contributions) - 1
+                    else:
+                        current_holder = None
+                continue
+            if parsed_amount is not None and is_valid_shareholder_candidate(normalized_name, line):
+                contributions.append(
+                    RawShareholderEntry(
+                        name=normalized_name,
+                        amount=parsed_amount.amount,
+                        currency=parsed_amount.currency,
+                        ownership_percent=extract_inline_percentage(line),
+                        evidence_text=line,
+                        page=segment.page,
+                        source_file=segment.source_file,
+                        source_kind="document_explicit",
+                        decision_trace=(
+                            "inline_name_and_amount",
+                            *parsed_amounts.decision_trace,
+                            *parsed_amount.decision_trace,
+                        ),
+                        paid_amount=parsed_amounts.paid_amount.amount if parsed_amounts.paid_amount else None,
+                        source_document_id=getattr(segment, "source_document_id", None),
+                        extraction_method=getattr(segment, "extraction_method", None),
+                    )
+                )
+                if subscribed_then_paid_columns and parsed_amounts.paid_amount is None:
+                    # Some native PDF tables emit the subscribed and paid
+                    # cells on consecutive physical lines. Retain a pointer to
+                    # the just-created row so one following money-only line can
+                    # complete it without becoming a second contribution.
+                    current_holder = {
+                        "name": normalized_name,
+                        "evidence_text": line,
+                        "page": segment.page,
+                        "source_file": segment.source_file,
+                        "source_document_id": getattr(segment, "source_document_id", None),
+                        "extraction_method": getattr(segment, "extraction_method", None),
+                        "contribution_index": len(contributions) - 1,
+                    }
+                else:
+                    current_holder = None
+                continue
+            if parsed_amount is None:
+                continue
+            cleaned = re.sub(r"([A-Z]{3}|[€$£])?\s*[0-9][0-9\s.'’,]*(?:[.,]\d{2})?\s*([A-Z]{3}|[€$£])?", "", line, flags=re.I)
+            cleaned = re.sub(r"\bhierauf geleistet\b.*$", "", cleaned, flags=re.I)
+            cleaned = normalize_whitespace(cleaned.strip(" |-:;"))
+            if current_holder and not cleaned:
+                pending_index = current_holder.get("contribution_index")
+                if subscribed_then_paid_columns and pending_index is not None:
+                    subscribed_entry = contributions[pending_index]
+                    currency_compatible = not (
+                        subscribed_entry.currency
+                        and parsed_amount.currency
+                        and subscribed_entry.currency.upper() != parsed_amount.currency.upper()
+                    )
+                    paid_is_bounded = (
+                        parsed_amount.amount
+                        <= subscribed_entry.amount + MONEY_RECONCILIATION_TOLERANCE
+                    )
+                    if currency_compatible and paid_is_bounded:
+                        contributions[pending_index] = replace(
+                            subscribed_entry,
+                            paid_amount=parsed_amount.amount,
+                            evidence_text=normalize_whitespace(
+                                f"{subscribed_entry.evidence_text} {line}"
+                            ),
+                            decision_trace=(
+                                *subscribed_entry.decision_trace,
+                                "paid_amount_from_following_ordered_cell",
+                                *parsed_amount.decision_trace,
+                            ),
+                        )
+                    current_holder = None
+                    continue
+                evidence = normalize_whitespace(f"{current_holder['evidence_text']} {line}")
+                if is_valid_shareholder_candidate(current_holder["name"], evidence):
+                    contributions.append(
+                        RawShareholderEntry(
+                            name=current_holder["name"],
+                            amount=parsed_amount.amount,
+                            currency=parsed_amount.currency,
+                            ownership_percent=extract_inline_percentage(line),
+                            evidence_text=evidence,
+                            page=current_holder["page"],
+                            source_file=current_holder["source_file"],
+                            source_kind="document_explicit",
+                            decision_trace=(
+                                "stateful_name_then_amount",
+                                *parsed_amounts.decision_trace,
+                                *parsed_amount.decision_trace,
+                            ),
+                            paid_amount=parsed_amounts.paid_amount.amount if parsed_amounts.paid_amount else None,
+                            source_document_id=current_holder.get("source_document_id"),
+                            extraction_method=current_holder.get("extraction_method"),
+                        )
+                    )
+                    if subscribed_then_paid_columns and parsed_amounts.paid_amount is None:
+                        current_holder["contribution_index"] = len(contributions) - 1
+                    else:
+                        current_holder = None
                 continue
             if not cleaned:
                 continue
@@ -770,7 +1179,14 @@ def extract_shareholder_contributions_details(segments: Sequence[SegmentLike]) -
                     page=segment.page,
                     source_file=segment.source_file,
                     source_kind="document_explicit",
-                    decision_trace=("inline_name_and_amount", *parsed_amount.decision_trace),
+                    decision_trace=(
+                        "inline_name_and_amount",
+                        *parsed_amounts.decision_trace,
+                        *parsed_amount.decision_trace,
+                    ),
+                    paid_amount=parsed_amounts.paid_amount.amount if parsed_amounts.paid_amount else None,
+                    source_document_id=getattr(segment, "source_document_id", None),
+                    extraction_method=getattr(segment, "extraction_method", None),
                 )
             )
     if contributions:
@@ -804,11 +1220,29 @@ def coerce_contribution_entries(contributions: Sequence[RawShareholderEntry | di
     normalized: list[RawShareholderEntry] = []
     for contribution in contributions:
         if isinstance(contribution, RawShareholderEntry):
+            if (
+                contribution.paid_amount is not None
+                and contribution.paid_amount
+                > contribution.amount + MONEY_RECONCILIATION_TOLERANCE
+            ):
+                contribution = replace(
+                    contribution,
+                    paid_amount=None,
+                    decision_trace=(
+                        *contribution.decision_trace,
+                        "rejected_incompatible_paid_amount",
+                    ),
+                )
             normalized.append(contribution)
             continue
         amount = _coerce_decimal(contribution.get("amount"))
         if amount is None:
             continue
+        paid_amount = _coerce_decimal(contribution.get("paid_amount"))
+        decision_trace = tuple(contribution.get("decision_trace", ()) or ())
+        if paid_amount is not None and paid_amount > amount + MONEY_RECONCILIATION_TOLERANCE:
+            paid_amount = None
+            decision_trace = (*decision_trace, "rejected_incompatible_paid_amount")
         normalized.append(
             RawShareholderEntry(
                 name=contribution["name"],
@@ -819,15 +1253,134 @@ def coerce_contribution_entries(contributions: Sequence[RawShareholderEntry | di
                 page=contribution.get("page"),
                 source_file=contribution.get("source_file"),
                 source_kind=contribution.get("source_kind", "document_explicit"),
-                decision_trace=tuple(contribution.get("decision_trace", ()) or ()),
+                decision_trace=decision_trace,
+                paid_amount=paid_amount,
+                source_document_id=contribution.get("source_document_id"),
+                extraction_method=contribution.get("extraction_method"),
             )
         )
+    return normalized
+
+
+def _contribution_key(name: str | None) -> str:
+    """Build a stable key without depending on the broader entity resolver."""
+
+    return re.sub(r"\s+", " ", re.sub(r"[^\w\s]", " ", name or "")).strip().lower()
+
+
+def _coalesce_contribution_entries(
+    contributions: Sequence[RawShareholderEntry | dict[str, Any]],
+) -> list[RawShareholderEntry] | None:
+    """Collapse exact duplicate rows and reject contradictory duplicates.
+
+    OCR and LLM fallbacks can surface the same shareholder row more than once.
+    Counting an exact duplicate twice would manufacture an over-capitalized
+    ownership graph, while selecting between different amounts would silently
+    choose a fact that the document did not establish. The latter therefore
+    fails closed for the complete decision set.
+    """
+
+    coalesced: dict[str, RawShareholderEntry] = {}
+    for contribution in coerce_contribution_entries(contributions):
+        key = _contribution_key(contribution.name)
+        if not key or contribution.amount <= 0:
+            return None
+        current = coalesced.get(key)
+        if current is None:
+            coalesced[key] = contribution
+            continue
+        if current.amount != contribution.amount:
+            return None
+        if current.currency and contribution.currency and current.currency.upper() != contribution.currency.upper():
+            return None
+        if (
+            current.ownership_percent is not None
+            and contribution.ownership_percent is not None
+            and current.ownership_percent != contribution.ownership_percent
+        ):
+            return None
+        if (
+            current.paid_amount is not None
+            and contribution.paid_amount is not None
+            and current.paid_amount != contribution.paid_amount
+        ):
+            return None
+
+        # The rows assert the same economic values. Preserve complementary
+        # metadata without adding the duplicate amount to the capital total.
+        coalesced[key] = replace(
+            current,
+            currency=current.currency or contribution.currency,
+            ownership_percent=current.ownership_percent
+            if current.ownership_percent is not None
+            else contribution.ownership_percent,
+            evidence_text=current.evidence_text or contribution.evidence_text,
+            page=current.page if current.page is not None else contribution.page,
+            source_file=current.source_file or contribution.source_file,
+            decision_trace=tuple(dict.fromkeys((*current.decision_trace, *contribution.decision_trace))),
+            paid_amount=current.paid_amount if current.paid_amount is not None else contribution.paid_amount,
+            source_document_id=current.source_document_id or contribution.source_document_id,
+            extraction_method=current.extraction_method or contribution.extraction_method,
+        )
+    return list(coalesced.values())
+
+
+def _requires_complete_reconciliation(contribution: RawShareholderEntry) -> bool:
+    """Return whether an amount is too structurally weak for partial derivation."""
+
+    trace = set(contribution.decision_trace)
+    if (
+        contribution.source_kind in {"ocr_grid_candidate", "fallback_candidate_selection"}
+        or trace & LOW_TRUST_AMOUNT_TRACE_MARKERS
+    ):
+        return True
+    return bool(SOLE_SHAREHOLDER_PATTERN.search(contribution.evidence_text or ""))
+
+
+def _validated_contributions_for_percentages(
+    share_capital: Decimal,
+    contributions: Sequence[RawShareholderEntry | dict[str, Any]],
+    *,
+    capital_currency: str | None = None,
+) -> list[RawShareholderEntry]:
+    """Validate monetary consistency before ownership percentages are emitted.
+
+    Complete, structured tables must reconcile to capital exactly (within one
+    cent). A partial high-quality row can still prove its own ratio, but weak
+    OCR-grid candidates and explicit sole-shareholder rows cannot: accepting a
+    truncated `1000` against capital `10000` would create a false 10% edge with
+    no trustworthy column evidence.
+    """
+
+    normalized = _coalesce_contribution_entries(contributions)
+    if not normalized:
+        return []
+
+    known_currencies = {entry.currency.upper() for entry in normalized if entry.currency}
+    if len(known_currencies) > 1:
+        return []
+    normalized_capital_currency = (capital_currency or "").strip().upper()
+    if normalized_capital_currency and known_currencies and known_currencies != {normalized_capital_currency}:
+        return []
+    if any(entry.amount > share_capital + MONEY_RECONCILIATION_TOLERANCE for entry in normalized):
+        return []
+
+    contribution_total = sum((entry.amount for entry in normalized), Decimal("0"))
+    difference = share_capital - contribution_total
+    if difference < -MONEY_RECONCILIATION_TOLERANCE:
+        return []
+    if abs(difference) <= MONEY_RECONCILIATION_TOLERANCE:
+        return normalized
+    if any(_requires_complete_reconciliation(entry) for entry in normalized):
+        return []
     return normalized
 
 
 def compute_share_percentage_decisions(
     share_capital: Decimal | float | int | None,
     contributions: Sequence[RawShareholderEntry | dict[str, Any]],
+    *,
+    capital_currency: str | None = None,
 ) -> dict[str, SharePercentageDecision]:
     """Prefer plausible document percentages, otherwise compute them from capital."""
 
@@ -835,9 +1388,17 @@ def compute_share_percentage_decisions(
     if capital is None or capital <= 0:
         return {}
 
+    validated_contributions = _validated_contributions_for_percentages(
+        capital,
+        contributions,
+        capital_currency=capital_currency,
+    )
+    if not validated_contributions:
+        return {}
+
     decisions: dict[str, SharePercentageDecision] = {}
-    for contribution in coerce_contribution_entries(contributions):
-        key = re.sub(r"\s+", " ", re.sub(r"[^\w\s]", " ", contribution.name or "")).strip().lower()
+    for contribution in validated_contributions:
+        key = _contribution_key(contribution.name)
         derived = ((contribution.amount / capital) * Decimal("100")).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
         explicit = contribution.ownership_percent
         if explicit is not None:
@@ -866,11 +1427,14 @@ def contribution_to_public_dict(entry: RawShareholderEntry) -> dict[str, Any]:
     return {
         "name": entry.name,
         "amount": decimal_to_float(entry.amount),
+        "paid_amount": decimal_to_float(entry.paid_amount),
         "currency": entry.currency,
         "ownership_percent": decimal_to_float(entry.ownership_percent),
         "evidence_text": entry.evidence_text,
         "page": entry.page,
         "source_file": entry.source_file,
+        "source_document_id": entry.source_document_id,
+        "extraction_method": entry.extraction_method,
         "source_kind": entry.source_kind,
         "decision_trace": list(entry.decision_trace),
     }

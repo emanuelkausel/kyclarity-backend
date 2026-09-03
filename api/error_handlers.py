@@ -13,29 +13,48 @@ async def http_exception_handler(request: Request, exc: HTTPException):
     """Convert HTTP/service failures into one privacy-safe public error shape."""
 
     request_id = get_request_id_from_state(request)
-    detail = exc.detail if isinstance(exc.detail, str) else "Request failed."
     status_code = exc.status_code
+    if isinstance(exc, UpstreamServiceError):
+        detail = "Upstream document processing failed."
+    elif status_code >= 500:
+        detail = "Internal server error."
+    else:
+        detail = exc.detail if isinstance(exc.detail, str) else "Request failed."
     extra_error_fields = None
     if isinstance(exc, UpstreamServiceError):
         extra_error_fields = {
             "stage": exc.stage,
             "upstream_service": exc.upstream_service,
             "type": exc.error_kind,
-            "details": exc.details,
             "upstream_status_code": exc.upstream_status_code,
             "model": exc.model,
             "retry_attempt": exc.retry_attempt,
         }
+    log_details = None
+    if isinstance(exc, UpstreamServiceError):
+        log_details = {
+            key: value
+            for key, value in {
+                "stage": exc.stage,
+                "type": exc.error_kind,
+                "failure_category": exc.failure_category,
+                "retryable": exc.retryable,
+                "upstream_status_code": exc.upstream_status_code,
+                "retry_attempt": exc.retry_attempt,
+            }.items()
+            if value is not None
+        }
     log_event(
         logging.WARNING if status_code < 500 else logging.ERROR,
-        detail,
+        "Upstream request failed" if isinstance(exc, UpstreamServiceError) else "HTTP request failed",
         step="http_exception",
         status="failed",
         request=request,
         error_type=type(exc).__name__,
         upstream_service=getattr(exc, "upstream_service", None),
         response_status=status_code,
-        details=getattr(exc, "details", None),
+        details=log_details,
+        exc_info=False,
     )
     return build_error_response(
         status_code,
@@ -50,14 +69,18 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
     """Hide raw request bodies while still reporting validation failures."""
 
     request_id = get_request_id_from_state(request)
-    sanitized_errors = [{"loc": err.get("loc"), "msg": err.get("msg"), "type": err.get("type")} for err in exc.errors()]
+    error_types = sorted(
+        {str(err.get("type")) for err in exc.errors() if err.get("type")}
+    )
     log_event(
         logging.WARNING,
-        f"Validation failed: {sanitized_errors}",
+        "Request validation failed",
         step="validation",
         status="failed",
         request=request,
         error_type=type(exc).__name__,
+        details={"error_count": len(exc.errors()), "error_types": error_types},
+        exc_info=False,
     )
     return build_error_response(422, error_code_for_status(422), "Invalid request payload.", request_id)
 
@@ -73,7 +96,7 @@ async def unhandled_exception_handler(request: Request, exc: Exception):
         status="failed",
         request=request,
         error_type=type(exc).__name__,
-        exc_info=True,
+        exc_info=False,
     )
     return build_error_response(500, "internal_server_error", "Internal server error.", request_id)
 

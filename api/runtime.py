@@ -8,6 +8,7 @@ plumbing.
 from __future__ import annotations
 
 import logging
+import re
 import time
 import uuid
 
@@ -19,6 +20,9 @@ from services.auth_service import validate_auth_configuration
 from services.job_service import purge_expired_jobs, reconcile_incomplete_jobs
 from services.openai_service import is_production_environment
 from services.runtime_state_store import RuntimeStateUnavailableError, get_runtime_state_store
+
+
+_PUBLIC_REQUEST_ID = re.compile(r"[A-Za-z0-9_.:\-]{1,160}\Z")
 
 
 def validate_runtime_configuration() -> None:
@@ -60,7 +64,12 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request, call_next):
         if request.url.path not in {"/health", "/"}:
             purge_expired_jobs()
-        request_id = request.headers.get(REQUEST_ID_HEADER) or str(uuid.uuid4())
+        presented_request_id = request.headers.get(REQUEST_ID_HEADER)
+        request_id = (
+            presented_request_id
+            if presented_request_id and _PUBLIC_REQUEST_ID.fullmatch(presented_request_id)
+            else str(uuid.uuid4())
+        )
         request.state.request_id = request_id
 
         request_token = request_id_ctx.set(request_id)

@@ -8,13 +8,41 @@ chains, fallback handling, and audit notes.
 from __future__ import annotations
 
 from collections import defaultdict
+import re
 from typing import Any
 
 from domain.deduplication import normalize_relationship
-from domain.normalization import canonicalize_name, company_core_name, confidence_rank
+from domain.normalization import canonicalize_name, company_core_name
 from domain.reference_resolution import build_entity_alias_index, resolve_entity_reference
 from domain.target_resolution import resolve_target_entity
 from schemas import Entity, Relationship, UBOAnalysis
+
+
+CONFIDENCE_ORDER = {"low": 0, "medium": 1, "high": 2}
+HISTORICAL_RELATIONSHIP_PATTERN = re.compile(
+    r"\b(?:histor(?:ical|ic|isch)|former|previous|deleted|removed|ceased|terminated|"
+    r"no\s+longer|ehemalig(?:e[rsnm]?)?|fr[uü]her(?:e[rsnm]?)?|gel[oö]scht|geloescht|"
+    r"ausgeschieden|beendet|aufgehoben)\b",
+    re.I,
+)
+
+
+def _weakest_confidence(*values: str | None) -> str:
+    """Return the weakest available fact confidence, defaulting safely low."""
+
+    normalized = [value for value in values if value in CONFIDENCE_ORDER]
+    return min(normalized, key=lambda value: CONFIDENCE_ORDER[value]) if normalized else "low"
+
+
+def _is_explicitly_historical_relationship(relationship: Relationship) -> bool:
+    """Recognize an edge that its own evidence explicitly marks as non-current."""
+
+    evidence_parts = [relationship.evidence_text or ""]
+    evidence_parts.extend(
+        reference.evidence_text or ""
+        for reference in relationship.evidence_references
+    )
+    return any(HISTORICAL_RELATIONSHIP_PATTERN.search(value) for value in evidence_parts if value)
 
 
 def add_fn_ambiguity_notes(entities: list[Entity], ambiguities: list[str]) -> list[str]:
@@ -78,45 +106,166 @@ def build_ubo_analysis(
             }
         )
 
-    entity_by_name = {entity.name: entity for entity in entities}
     alias_index = build_entity_alias_index(entities)
-    incoming_ownership: dict[str, list[Relationship]] = defaultdict(list)
-    outgoing_role_edges: dict[str, list[Relationship]] = defaultdict(list)
-    for relationship in relationships:
-        normalized = normalize_relationship(relationship)
-        if normalized.relationship_type == "owns" and normalized.ownership_percent is not None:
-            incoming_ownership[normalized.to_entity_name].append(normalized)
-        else:
-            outgoing_role_edges[normalized.from_entity_name].append(normalized)
+    analysis_ambiguities = list(ambiguities)
+    normalized_relationships = [normalize_relationship(relationship) for relationship in relationships]
+    historical_general_partner_relationships = [
+        relationship
+        for relationship in normalized_relationships
+        if relationship.relationship_type == "general_partner_of"
+        and _is_explicitly_historical_relationship(relationship)
+    ]
+    if historical_general_partner_relationships:
+        # Deleted role rows remain useful audit facts in the public graph, but
+        # they cannot establish present control or trigger a management fallback.
+        analysis_ambiguities.append("control:historical_general_partner_edge_excluded")
+    active_relationships = [
+        relationship
+        for relationship in normalized_relationships
+        if relationship not in historical_general_partner_relationships
+    ]
+    ownership_relationships = [
+        relationship
+        for relationship in active_relationships
+        if relationship.relationship_type == "owns" and relationship.ownership_percent is not None
+    ]
+    unknown_incoming_ownership: dict[str, list[Relationship]] = defaultdict(list)
+    for relationship in active_relationships:
+        if relationship.relationship_type == "owns" and relationship.ownership_percent is None:
+            unknown_incoming_ownership[canonicalize_name(relationship.to_entity_name)].append(relationship)
 
-    target_entity = resolve_target_entity(entities, relationships)
+    # Some extractors emit both an effective indirect summary and every legal
+    # link that proves it. The summary is useful when it is the only available
+    # fact, but traversing it alongside the explicit chain counts the same
+    # interest twice.
+    explicit_outgoing: dict[str, list[Relationship]] = defaultdict(list)
+    for relationship in ownership_relationships:
+        if relationship.ownership_basis != "indirect":
+            explicit_outgoing[canonicalize_name(relationship.from_entity_name)].append(relationship)
+
+    def explicit_multi_hop_exposures(summary: Relationship) -> list[float]:
+        """Return effective percentages for every simple explicit summary path."""
+
+        source_key = canonicalize_name(summary.from_entity_name)
+        target_key = canonicalize_name(summary.to_entity_name)
+
+        def walk(
+            node_key: str,
+            effective_percent: float,
+            depth: int,
+            visited: set[str],
+        ) -> list[float]:
+            if node_key in visited:
+                return []
+            visited = visited | {node_key}
+            exposures: list[float] = []
+            for edge in explicit_outgoing.get(node_key, []):
+                next_key = canonicalize_name(edge.to_entity_name)
+                next_depth = depth + 1
+                next_percent = (effective_percent * float(edge.ownership_percent)) / 100
+                if next_key == target_key:
+                    # A direct edge is a separate legal interest, not the chain
+                    # summarized by an ``indirect`` edge.
+                    if next_depth >= 2:
+                        exposures.append(next_percent)
+                    continue
+                exposures.extend(walk(next_key, next_percent, next_depth, visited))
+            return exposures
+
+        return walk(source_key, 100.0, 0, set())
+
+    traversable_ownership: list[Relationship] = []
+    conflicting_summary_source_keys: set[str] = set()
+    for relationship in ownership_relationships:
+        if relationship.ownership_basis != "indirect":
+            traversable_ownership.append(relationship)
+            continue
+
+        explicit_exposures = explicit_multi_hop_exposures(relationship)
+        if not explicit_exposures:
+            traversable_ownership.append(relationship)
+            continue
+
+        # A matching summary is redundant and must not be traversed alongside
+        # its legal chain. A conflicting summary makes that entire source
+        # exposure unsafe: retain neither numeric interpretation in the UBO
+        # conclusion and surface a deterministic ambiguity instead.
+        explicit_total = sum(explicit_exposures)
+        if abs(explicit_total - float(relationship.ownership_percent)) > 0.05:
+            summary_source_key = canonicalize_name(relationship.from_entity_name)
+            conflicting_summary_source_keys.add(summary_source_key)
+            summary_source = resolve_entity_reference(
+                relationship.from_entity_name,
+                alias_index=alias_index,
+                preferred_types=("person", "company", "foundation", "trust"),
+            )
+            if summary_source is not None:
+                conflicting_summary_source_keys.add(canonicalize_name(summary_source.name))
+            analysis_ambiguities.append(
+                "ownership:indirect_summary_explicit_chain_conflict"
+            )
+
+    incoming_ownership: dict[str, list[Relationship]] = defaultdict(list)
+    for relationship in traversable_ownership:
+        incoming_ownership[canonicalize_name(relationship.to_entity_name)].append(relationship)
+
+    # Historical role evidence can still identify which partnership a filing
+    # describes and prevents its former corporate GP from looking like the
+    # terminal operating target. It is excluded only from current-control
+    # reasoning below.
+    target_entity = resolve_target_entity(entities, normalized_relationships)
     # A wholly owned corporate general partner can otherwise look like the
     # ownership target. The partnership role destination is stronger structural
     # evidence about the entity whose control is being analysed.
-    partnership_targets = [
-        resolve_entity_reference(
-            normalize_relationship(relationship).to_entity_name,
-            alias_index=alias_index,
-            preferred_types=("company",),
-        )
-        for relationship in relationships
-        if normalize_relationship(relationship).relationship_type == "general_partner_of"
+    partnership_relationships = [
+        relationship
+        for relationship in active_relationships
+        if relationship.relationship_type == "general_partner_of"
     ]
-    resolved_partnership_targets = [candidate for candidate in partnership_targets if candidate is not None]
+    resolved_partnership_pairs = [
+        (
+            relationship,
+            resolve_entity_reference(
+                relationship.to_entity_name,
+                alias_index=alias_index,
+                preferred_types=("company",),
+            ),
+        )
+        for relationship in partnership_relationships
+    ]
+    resolved_partnership_targets = [
+        candidate
+        for _relationship, candidate in resolved_partnership_pairs
+        if candidate is not None
+    ]
     if len({candidate.name for candidate in resolved_partnership_targets}) == 1:
-        target_entity = resolved_partnership_targets[0]
+        partnership_target = resolved_partnership_targets[0]
+        partnership_target_key = canonicalize_name(partnership_target.name)
+        resolved_target_key = canonicalize_name(target_entity.name) if target_entity is not None else None
+        if target_entity is None or resolved_target_key == partnership_target_key:
+            target_entity = partnership_target
     chains: list[dict[str, Any]] = []
     ownership_totals: defaultdict[str, float] = defaultdict(float)
     ownership_chain_strings: defaultdict[str, list[str]] = defaultdict(list)
+    ownership_chain_confidences: defaultdict[str, list[str]] = defaultdict(list)
     foundation_chain_strings: defaultdict[str, list[str]] = defaultdict(list)
     control_chain_strings: defaultdict[str, list[str]] = defaultdict(list)
-    foundation_exposure: dict[str, float | None] = {}
+    foundation_path_exposures: defaultdict[str, dict[tuple[str, ...], float]] = defaultdict(dict)
+    foundation_names: dict[str, str] = {}
+    ambiguous_foundation_keys: set[str] = set()
 
-    def walk_ownership(target_name: str, current_percent: float | None, path: list[str], visited: set[str]) -> None:
-        if target_name in visited:
+    def walk_ownership(
+        target_name: str,
+        current_percent: float | None,
+        path: list[str],
+        visited: set[str],
+        path_confidence: str | None = None,
+    ) -> None:
+        target_key = canonicalize_name(target_name)
+        if target_key in visited:
             return
-        visited = visited | {target_name}
-        for relationship in incoming_ownership.get(target_name, []):
+        visited = visited | {target_key}
+        for relationship in incoming_ownership.get(target_key, []):
             owner_name = relationship.from_entity_name
             owner_entity = resolve_entity_reference(
                 owner_name,
@@ -125,6 +274,16 @@ def build_ubo_analysis(
             )
             if not owner_entity:
                 continue
+            if canonicalize_name(owner_entity.name) in conflicting_summary_source_keys:
+                # The explicit path and its extracted effective summary disagree.
+                # Continuing through this source would publish one arbitrary
+                # numeric interpretation as if the conflict did not exist.
+                continue
+            edge_confidence = _weakest_confidence(
+                path_confidence or "high",
+                relationship.confidence,
+                owner_entity.confidence,
+            )
             effective_percent = (
                 relationship.ownership_percent
                 if current_percent is None
@@ -145,14 +304,74 @@ def build_ubo_analysis(
                 )
                 ownership_totals[person_name] += effective_percent
                 ownership_chain_strings[person_name].append(" -> ".join(next_path))
+                ownership_chain_confidences[person_name].append(edge_confidence)
             else:
                 if owner_entity.entity_type in {"foundation", "trust"}:
-                    existing = foundation_exposure.get(owner_name)
-                    foundation_exposure[owner_name] = effective_percent if existing is None else max(existing, effective_percent)
-                walk_ownership(owner_name, effective_percent, next_path, visited)
+                    foundation_key = canonicalize_name(owner_entity.name)
+                    foundation_names[foundation_key] = owner_entity.name
+                    path_key = tuple(canonicalize_name(part) for part in next_path)
+                    previous_exposure = foundation_path_exposures[foundation_key].get(path_key)
+                    if previous_exposure is None:
+                        foundation_path_exposures[foundation_key][path_key] = effective_percent
+                    elif abs(previous_exposure - effective_percent) > 0.05:
+                        # Two values for the same legal path are contradictory,
+                        # unlike distinct paths whose exposures can be summed.
+                        ambiguous_foundation_keys.add(foundation_key)
+                        analysis_ambiguities.append(
+                            "foundation:conflicting_duplicate_path_exposure"
+                        )
+                walk_ownership(
+                    owner_entity.name,
+                    effective_percent,
+                    next_path,
+                    visited,
+                    edge_confidence,
+                )
 
-    if target_entity:
+    def target_has_reachable_ownership_cycle(target_name: str) -> bool:
+        completed: set[str] = set()
+        active: set[str] = set()
+
+        def walk(target_key: str) -> bool:
+            if target_key in active:
+                return True
+            if target_key in completed:
+                return False
+            active.add(target_key)
+            for relationship in incoming_ownership.get(target_key, []):
+                owner_entity = resolve_entity_reference(
+                    relationship.from_entity_name,
+                    alias_index=alias_index,
+                    preferred_types=("person", "company", "foundation", "trust"),
+                )
+                if owner_entity is None or owner_entity.entity_type == "person":
+                    continue
+                if walk(canonicalize_name(owner_entity.name)):
+                    return True
+            active.remove(target_key)
+            completed.add(target_key)
+            return False
+
+        return walk(canonicalize_name(target_name))
+
+    ownership_cycle_detected = bool(
+        target_entity and target_has_reachable_ownership_cycle(target_entity.name)
+    )
+    if ownership_cycle_detected:
+        analysis_ambiguities.append("ownership:reachable_cycle_numeric_analysis_suppressed")
+    elif target_entity:
         walk_ownership(target_entity.name, None, [target_entity.name], set())
+
+    foundation_exposure: dict[str, float] = {}
+    for foundation_key, path_exposures in foundation_path_exposures.items():
+        total_exposure = round(sum(path_exposures.values()), 4)
+        if total_exposure > 100.0001:
+            ambiguous_foundation_keys.add(foundation_key)
+            analysis_ambiguities.append("foundation:path_exposure_exceeds_100")
+            continue
+        if foundation_key in ambiguous_foundation_keys:
+            continue
+        foundation_exposure[foundation_names[foundation_key]] = total_exposure
 
     ownership_ubos: list[dict[str, Any]] = []
     for person_name, total_percent in sorted(ownership_totals.items()):
@@ -163,7 +382,11 @@ def build_ubo_analysis(
             if all(len(chain.split(" -> ")) == 2 for chain in ownership_chain_strings[person_name])
             else "indirect_ownership"
         )
-        confidence = "high" if share_capital is not None and not ambiguities else ("medium" if not ambiguities else "low")
+        policy_confidence = "high" if share_capital is not None and not analysis_ambiguities else ("medium" if not analysis_ambiguities else "low")
+        confidence = _weakest_confidence(
+            policy_confidence,
+            *ownership_chain_confidences[person_name],
+        )
         ownership_ubos.append(
             make_ubo_item(
                 person_name=person_name,
@@ -188,7 +411,7 @@ def build_ubo_analysis(
     for foundation_name, exposure in foundation_exposure.items():
         if exposure is None or exposure >= 25:
             relevant_foundations.add(foundation_name)
-    for foundation_name in relevant_foundations:
+    for foundation_name in sorted(relevant_foundations, key=canonicalize_name):
         for relationship in relationships:
             normalized = normalize_relationship(relationship)
             if normalized.relationship_type not in foundation_role_types:
@@ -225,17 +448,29 @@ def build_ubo_analysis(
                     percent=None,
                     control_basis="foundation_control",
                     chains=[chain_str],
-                    confidence="medium" if ambiguities else "high",
+                    confidence=_weakest_confidence(
+                        "medium" if analysis_ambiguities else "high",
+                        normalized.confidence,
+                        person.confidence,
+                    ),
                 )
             )
 
     control_ubos: list[dict[str, Any]] = []
     control_role_types = {"controls", "general_partner_of"}
-    for relationship in relationships:
-        normalized = normalize_relationship(relationship)
+    active_control_relationships = [
+        relationship
+        for relationship in active_relationships
+        if relationship.relationship_type in control_role_types
+    ]
+    for normalized in active_control_relationships:
         if normalized.relationship_type not in control_role_types:
             continue
-        person = entity_by_name.get(normalized.from_entity_name)
+        person = resolve_entity_reference(
+            normalized.from_entity_name,
+            alias_index=alias_index,
+            preferred_types=("person",),
+        )
         if not person or person.entity_type != "person":
             continue
         if target_entity and canonicalize_name(normalized.to_entity_name) != canonicalize_name(target_entity.name):
@@ -256,49 +491,150 @@ def build_ubo_analysis(
                 percent=None,
                 control_basis="other_control",
                 chains=[chain_str],
-                confidence="low" if ambiguities else "medium",
+                confidence=_weakest_confidence(
+                    "low" if analysis_ambiguities else "medium",
+                    normalized.confidence,
+                    person.confidence,
+                ),
             )
         )
 
+    def corporate_controller_paths(
+        controller: Entity,
+    ) -> tuple[dict[str, list[tuple[float, list[str], str]]], str | None]:
+        """Resolve natural-person ownership through a corporate controller.
+
+        Each recursion branch owns its visited set so independent legal paths
+        aggregate, while a reachable cycle or unresolved percentage makes the
+        complete corporate-control conclusion unsafe rather than selecting an
+        arbitrary partial path.
+        """
+
+        person_paths: defaultdict[str, list[tuple[float, list[str], str]]] = defaultdict(list)
+        seen_path_values: dict[tuple[str, ...], float] = {}
+        unsafe_reason: str | None = None
+
+        def walk(
+            company: Entity,
+            current_percent: float,
+            path: list[str],
+            active: set[str],
+            path_confidence: str,
+        ) -> None:
+            nonlocal unsafe_reason
+            company_key = canonicalize_name(company.name)
+            if company_key in active:
+                unsafe_reason = "control:corporate_general_partner_cycle"
+                return
+            active = active | {company_key}
+            if unknown_incoming_ownership.get(company_key):
+                unsafe_reason = unsafe_reason or "control:corporate_general_partner_percentage_unknown"
+            # Reuse the summary-aware ownership graph so an extracted indirect
+            # summary is not traversed alongside the explicit legal chain.
+            incoming = incoming_ownership.get(company_key, [])
+            for owner_rel in incoming:
+                owner_entity = resolve_entity_reference(
+                    owner_rel.from_entity_name,
+                    alias_index=alias_index,
+                    preferred_types=("person", "company", "foundation", "trust"),
+                )
+                if owner_entity is None:
+                    unsafe_reason = unsafe_reason or "control:corporate_general_partner_owner_unresolved"
+                    continue
+                if canonicalize_name(owner_entity.name) in conflicting_summary_source_keys:
+                    unsafe_reason = unsafe_reason or "control:corporate_general_partner_ownership_conflict"
+                    continue
+                effective_percent = round(
+                    current_percent * float(owner_rel.ownership_percent) / 100,
+                    4,
+                )
+                next_path = [owner_entity.name, *path]
+                next_confidence = _weakest_confidence(
+                    path_confidence,
+                    owner_rel.confidence,
+                    owner_entity.confidence,
+                )
+                if owner_entity.entity_type == "person":
+                    path_key = tuple(canonicalize_name(part) for part in next_path)
+                    previous = seen_path_values.get(path_key)
+                    if previous is not None and abs(previous - effective_percent) > 0.05:
+                        unsafe_reason = unsafe_reason or "control:corporate_general_partner_path_conflict"
+                        continue
+                    if previous is None:
+                        seen_path_values[path_key] = effective_percent
+                        person_paths[owner_entity.name].append(
+                            (effective_percent, next_path, next_confidence)
+                        )
+                    continue
+                walk(
+                    owner_entity,
+                    effective_percent,
+                    next_path,
+                    active,
+                    next_confidence,
+                )
+
+        walk(controller, 100.0, [controller.name], set(), controller.confidence)
+        return dict(person_paths), unsafe_reason
+
     if target_entity:
-        for relationship in relationships:
-            normalized = normalize_relationship(relationship)
-            if normalized.relationship_type not in control_role_types:
-                continue
-            controller_entity = entity_by_name.get(normalized.from_entity_name)
+        for normalized in active_control_relationships:
+            controller_entity = resolve_entity_reference(
+                normalized.from_entity_name,
+                alias_index=alias_index,
+                preferred_types=("company",),
+            )
             if not controller_entity or controller_entity.entity_type != "company":
                 continue
             if canonicalize_name(normalized.to_entity_name) != canonicalize_name(target_entity.name):
                 continue
-            for owner_rel in incoming_ownership.get(controller_entity.name, []):
-                owner_person = entity_by_name.get(owner_rel.from_entity_name)
-                if not owner_person or owner_person.entity_type != "person":
+            person_paths, unsafe_reason = corporate_controller_paths(controller_entity)
+            if unsafe_reason:
+                analysis_ambiguities.append(unsafe_reason)
+                continue
+            for person_name, paths in person_paths.items():
+                total_percent = round(sum(item[0] for item in paths), 4)
+                if total_percent > 100.0001:
+                    analysis_ambiguities.append(
+                        "control:corporate_general_partner_exposure_exceeds_100"
+                    )
                     continue
-                if owner_rel.ownership_percent is None or owner_rel.ownership_percent < 25:
+                if total_percent < 25:
                     continue
-                chain_str = f"{owner_person.name} -> {controller_entity.name} -> {target_entity.name}"
-                control_chain_strings[owner_person.name].append(chain_str)
-                chains.append(
-                    {
-                        "ubo_name": owner_person.name,
-                        "path": [owner_person.name, controller_entity.name, target_entity.name],
-                        "effective_ownership_percent": owner_rel.ownership_percent,
-                        "basis": "control_only",
-                    }
-                )
+                chain_strings: list[str] = []
+                path_confidences: list[str] = []
+                for effective_percent, path, path_confidence in paths:
+                    full_path = [*path, target_entity.name]
+                    chain_str = " -> ".join(full_path)
+                    chain_strings.append(chain_str)
+                    path_confidences.append(path_confidence)
+                    control_chain_strings[person_name].append(chain_str)
+                    chains.append(
+                        {
+                            "ubo_name": person_name,
+                            "path": full_path,
+                            "effective_ownership_percent": effective_percent,
+                            "basis": "control_only",
+                        }
+                    )
                 control_ubos.append(
                     make_ubo_item(
-                        person_name=owner_person.name,
+                        person_name=person_name,
                         percent=None,
                         control_basis="other_control",
-                        chains=[chain_str],
-                        confidence="low" if ambiguities else "medium",
+                        chains=chain_strings,
+                        confidence=_weakest_confidence(
+                            "low" if analysis_ambiguities else "medium",
+                            normalized.confidence,
+                            controller_entity.confidence,
+                            *path_confidences,
+                        ),
                     )
                 )
 
     seen_ubo_keys = {canonicalize_name(item["person_name"]) for item in ownership_ubos + foundation_ubos + control_ubos}
     fallback_ubos: list[dict[str, Any]] = []
-    if not seen_ubo_keys and target_entity and not ambiguities:
+    if not seen_ubo_keys and target_entity and not analysis_ambiguities:
         for relationship in relationships:
             normalized = normalize_relationship(relationship)
             if normalized.relationship_type != "managing_director_of":
@@ -336,7 +672,14 @@ def build_ubo_analysis(
     for item in all_ubo_items:
         key = canonicalize_name(item["person_name"])
         if key not in deduped_ubo_items:
-            deduped_ubo_items[key] = item
+            # The categorized lists are part of the public result as well.
+            # Aggregate into an independent object so adding another basis to
+            # ``ubo_list`` cannot retroactively alter an ownership/control item.
+            deduped_ubo_items[key] = {
+                **item,
+                "chains": list(item.get("chains") or []),
+                "control_basis": list(item.get("control_basis") or []),
+            }
             continue
         current = deduped_ubo_items[key]
         current["chains"] = sorted(set(current["chains"] + item["chains"]))
@@ -344,14 +687,21 @@ def build_ubo_analysis(
             current["total_effective_ownership_percent"] = item["total_effective_ownership_percent"]
         current["is_fallback_ubo"] = current["is_fallback_ubo"] and item["is_fallback_ubo"]
         current["control_basis"] = sorted(set(current["control_basis"] + item["control_basis"]))
-        if confidence_rank(item["confidence"]) > confidence_rank(current["confidence"]):
-            current["confidence"] = item["confidence"]
+        # One person can qualify through several independent bases. The merged
+        # item still exposes any ownership percentage, so a stronger control
+        # assertion must not make that weaker numeric fact look more reliable.
+        current["confidence"] = _weakest_confidence(
+            current.get("confidence"),
+            item.get("confidence"),
+        )
 
     notes: list[str] = []
     if share_capital is None:
         notes.append("Stammkapital konnte nicht sicher erkannt werden; Prozentwerte bleiben teilweise null.")
     elif capital_evidence:
-        notes.append(f"Stammkapital erkannt: {capital_evidence}")
+        # The supporting excerpt is exposed only through response fields that
+        # honor the evidence-disclosure policy; notes must not bypass it.
+        notes.append("Stammkapital erkannt.")
     if foundation_ubos:
         notes.append("Foundation-related UBOs classified under WiEReG foundation control rules.")
     if fallback_ubos:
@@ -359,17 +709,36 @@ def build_ubo_analysis(
             "Senior managing official fallback applied because no ownership or control UBO could be established."
         )
 
-    unresolved = add_fn_ambiguity_notes(entities, ambiguities)
+    unresolved = add_fn_ambiguity_notes(entities, analysis_ambiguities)
+
+    def ubo_sort_key(item: dict[str, Any]) -> tuple[Any, ...]:
+        return (
+            canonicalize_name(item.get("person_name") or ""),
+            item.get("total_effective_ownership_percent") is None,
+            item.get("total_effective_ownership_percent") or 0,
+            tuple(item.get("control_basis") or []),
+        )
+
+    ordered_chains = sorted(
+        chains,
+        key=lambda chain: (
+            canonicalize_name(chain.get("ubo_name") or ""),
+            tuple(canonicalize_name(part) for part in (chain.get("path") or [])),
+            chain.get("basis") or "",
+            chain.get("effective_ownership_percent") is None,
+            chain.get("effective_ownership_percent") or 0,
+        ),
+    )
     return UBOAnalysis.model_validate(
         {
             "target_entity": target_entity.name if target_entity else None,
             "methodology_version": "python-ubo-engine-v2",
-            "ubo_list": list(deduped_ubo_items.values()),
-            "ownership_ubos": ownership_ubos,
-            "foundation_ubos": foundation_ubos,
-            "control_ubos": control_ubos,
-            "fallback_ubos": fallback_ubos,
-            "chains": chains,
+            "ubo_list": sorted(deduped_ubo_items.values(), key=ubo_sort_key),
+            "ownership_ubos": sorted(ownership_ubos, key=ubo_sort_key),
+            "foundation_ubos": sorted(foundation_ubos, key=ubo_sort_key),
+            "control_ubos": sorted(control_ubos, key=ubo_sort_key),
+            "fallback_ubos": sorted(fallback_ubos, key=ubo_sort_key),
+            "chains": ordered_chains,
             "notes": sorted(set(note for note in notes if note)),
             "unresolved_ambiguities": unresolved,
         }

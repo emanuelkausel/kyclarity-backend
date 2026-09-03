@@ -82,6 +82,16 @@ def entity_resolution_aliases(entity: Entity) -> set[str]:
         aliases.add(normalize_company_suffixes(canonicalize_name(entity.canonical_name)))
         if entity.evidence_text:
             aliases.add(normalize_company_suffixes(canonicalize_name(entity.evidence_text)))
+        for reference in entity.evidence_references:
+            # Exact-register rename consolidation retains both source
+            # assertions. Their narrowly quoted former legal names remain
+            # legitimate aliases even though the merged entity exposes one
+            # deterministic display name.
+            reference_evidence = (reference.evidence_text or "").strip()
+            if not reference_evidence:
+                continue
+            aliases.add(normalize_company_suffixes(canonicalize_name(reference_evidence)))
+            aliases.update(company_matching_aliases(reference_evidence))
         if entity.registration_number:
             aliases.add(canonicalize_name(entity.registration_number))
         aliases.update(_company_short_form_aliases(entity))

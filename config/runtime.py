@@ -79,7 +79,7 @@ OPENAI_MAX_TOTAL_PAYLOAD_BYTES = int(os.getenv("OPENAI_MAX_TOTAL_PAYLOAD_BYTES",
 MAX_UPLOAD_SIZE_BYTES = int(os.getenv("MAX_UPLOAD_SIZE_BYTES", str(10 * 1024 * 1024)))
 REQUEST_ID_HEADER = "X-Request-ID"
 FORCE_REPROCESS_HEADER = "X-Force-Reprocess"
-CURRENT_RESULT_VERSION = os.getenv("CURRENT_RESULT_VERSION", "2026-04-chart-v3").strip() or "2026-04-chart-v3"
+CURRENT_RESULT_VERSION = os.getenv("CURRENT_RESULT_VERSION", "2026-09-multi-target-v1").strip() or "2026-09-multi-target-v1"
 CURRENT_EXTRACTOR_VERSION = os.getenv("CURRENT_EXTRACTOR_VERSION", CURRENT_RESULT_VERSION).strip() or CURRENT_RESULT_VERSION
 CURRENT_RESPONSE_SCHEMA_VERSION = os.getenv("CURRENT_RESPONSE_SCHEMA_VERSION", CURRENT_RESULT_VERSION).strip() or CURRENT_RESULT_VERSION
 CURRENT_PIPELINE_VERSION = os.getenv("CURRENT_PIPELINE_VERSION", CURRENT_RESULT_VERSION).strip() or CURRENT_RESULT_VERSION
@@ -315,6 +315,10 @@ Allowed relationship types:
 - managing_director_of
 - limited_partner_of
 - general_partner_of
+- insolvency_administrator_of
+- deputy_insolvency_administrator_of
+- auditor_of
+- authorized_representative_of
 - foundation_board_member_of
 - founder_of_foundation
 - beneficiary_of_foundation
@@ -322,6 +326,8 @@ Allowed relationship types:
 - controls
 - other_role
 - registered_at
+- registered_address
+- registered_seat
 - mentioned_in
 - merged_with
 - absorbed_entity_of
@@ -335,6 +341,9 @@ Ownership extraction guidance:
 - If a relationship is present in a table or list, still extract it.
 - When possible, evidence_text for a relationship should include both the owner name, owned entity, and the percentage.
 - If the source shows a role without an explicit percentage, use the matching role relationship type and keep ownership_percent null.
+- Keep managing directors, insolvency administrators, their deputies, auditors, and authorized representatives as distinct role types.
+- A limited partner's liability amount (Haftsumme) is an amount, not an ownership percentage.
+- Treat a legal seat as registered_seat and a complete service/business address as registered_address; do not infer one from the other.
 - For diagrams: company boxes are legal entities, person boxes are natural persons, arrows/lines imply relationships, and labels such as GF, Kommanditist, Stiftungsvorstand, Begünstigter, Stifter, Aufsichtsrat must be mapped to the closest supported relationship type.
 - Recognize international legal forms such as GmbH, AG, KG, OG, OHG, e.K., Verein, Privatstiftung, Stiftung, S.à r.l., S.A., S.C.A., SPF, Fondation, Anstalt.
 - Recognize registration numbers such as FN, HRB, HRA, CHE, RCS, and FL references when visible.
@@ -349,6 +358,11 @@ For entities, return objects with:
 - jurisdiction: string or null
 - registration_number: string or null
 - address: string or null
+- registered_seat: string or null
+- registered_address: string or null
+- status: string or null
+- status_details: object or null; when present use only events, observed_statuses, status_conflict, and status_resolution. Each event may contain status_type, status, event_date, source_document_id=null, source_file=null, page, evidence_text, and confidence.
+- source_document_id: null (assigned locally after extraction)
 - source_file: string or null
 - page: integer or null
 - evidence_text: string
@@ -361,6 +375,11 @@ For relationships, return objects with:
 - relationship_type: one of the allowed relationship types
 - ownership_percent: number or null
 - ownership_basis: one of direct, indirect, unknown
+- amount: number or null
+- paid_amount: number or null
+- currency: string or null
+- amount_kind: string or null
+- source_document_id: null (assigned locally after extraction)
 - source_file: string or null
 - page: integer or null
 - evidence_text: string
@@ -474,6 +493,8 @@ class DocumentSegment:
     source_file: str | None
     page: int | None
     text: str
+    source_document_id: str | None = None
+    extraction_method: str | None = None
 
 
 @dataclass
@@ -483,6 +504,8 @@ class DocumentChunk:
     source_file: str | None
     page: int | None
     text: str
+    source_document_id: str | None = None
+    extraction_method: str | None = None
 
 
 @dataclass
@@ -493,6 +516,7 @@ class VisualDocumentPage:
     page: int | None
     mime_type: str
     data_url: str
+    source_document_id: str | None = None
 
 
 @dataclass
@@ -506,6 +530,10 @@ class FileIngestionPlan:
     strategy_hint: str | None = None
     document_class: str = "generic_unstructured_document"
     decision_trace: list[str] = field(default_factory=list)
+    # Appended after existing defaults so positional callers retain their
+    # established argument mapping during the provenance migration.
+    source_document_id: str | None = None
+    extraction_method: str | None = None
 
 
 @dataclass

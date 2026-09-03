@@ -46,7 +46,42 @@ from services.parser_service import (
     extract_identity_visible_name_candidates_from_text,
     extract_ownership_row_hints,
     has_register_ownership_markers,
+    parse_register_subject_entity,
 )
+
+
+_COMPLETE_AUSTRIAN_FN = re.compile(r"\bFN\s*\d{1,8}\s*[a-z]\b", re.I)
+_MALFORMED_AUSTRIAN_FN = re.compile(r"\bFN\s*\d{7,8}\b", re.I)
+_AUSTRIAN_REGISTER_MARKER = re.compile(
+    r"\b(?:firmenbuch|gesch[aä]ftsf[uü]hrer(?:/in)?|gesellschafter(?:/in)?|stammeinlage)\b",
+    re.I,
+)
+_LIECHTENSTEIN_REGISTER_MARKER = re.compile(
+    r"(?:\bFL[-\s]?\d|\bliechtenstein\b|\bhandelsregister(?:auszug)?\b)",
+    re.I,
+)
+_REGISTER_OCR_FALLBACK_DPI = 240
+
+
+def _register_ocr_quality_score(text: str) -> tuple[int, int, int]:
+    """Rank local OCR variants by complete identity and table structure."""
+
+    normalized = normalize_layout_text(text)
+    structural_lines = sum(
+        1
+        for line in normalized.splitlines()
+        if _AUSTRIAN_REGISTER_MARKER.search(line)
+        or re.search(
+            r"\b(?:angaben\s+zur\s+verwaltung|revisionsstelle|repr[aä]sentanz|zustelladresse)\b",
+            line,
+            re.I,
+        )
+    )
+    complete_identity = int(
+        bool(_COMPLETE_AUSTRIAN_FN.search(normalized))
+        or bool(re.search(r"\bFL[-\s]?\d{1,8}(?:\.\d{3}\.\d{3}-\d)?\b", normalized, re.I))
+    )
+    return complete_identity, structural_lines, len(normalized.splitlines())
 
 
 def detect_input_kind(filename: str, content_type: str) -> str:
@@ -59,6 +94,19 @@ def detect_input_kind(filename: str, content_type: str) -> str:
     if content_type.startswith("image/") or ext in {".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff", ".bmp"}:
         return "image"
     return "text"
+
+
+def normalize_layout_text(text: str) -> str:
+    """Normalize OCR text without destroying row and section boundaries.
+
+    Tesseract returns meaningful newlines for register rows and headings.  The
+    generic whitespace normalizer intentionally flattens those newlines, which
+    is useful for names but unsafe for tables.  Keep one compact line per OCR
+    line and collapse only repeated blank rows here.
+    """
+
+    lines = [normalize_whitespace(line) for line in (text or "").splitlines()]
+    return "\n".join(line for line in lines if line)
 
 
 def extract_text_with_pdfplumber(pdf_bytes: bytes) -> list[str]:
@@ -102,7 +150,7 @@ def extract_text_with_ocr(
                 step="extract_ocr",
                 status="fallback",
                 error_type="OCRRenderError",
-                exc_info=True,
+                exc_info=False,
             )
             continue
         if not images:
@@ -113,6 +161,104 @@ def extract_text_with_ocr(
                 lang=lang,
                 identity_hint=identity_hint,
             )
+
+            # A common scan failure turns the Austrian check letter into a
+            # seventh digit.  Re-render only that affected register page at a
+            # higher local resolution; this is deterministic, provider-free,
+            # and avoids multiplying OCR cost for ordinary pages.
+            needs_austrian_retry = bool(
+                not identity_hint
+                and dpi < _REGISTER_OCR_FALLBACK_DPI
+                and _MALFORMED_AUSTRIAN_FN.search(text)
+                and not _COMPLETE_AUSTRIAN_FN.search(text)
+                and _AUSTRIAN_REGISTER_MARKER.search(text)
+            )
+            needs_liechtenstein_retry = bool(
+                not identity_hint
+                and dpi < _REGISTER_OCR_FALLBACK_DPI
+                and _LIECHTENSTEIN_REGISTER_MARKER.search(text)
+            )
+            if needs_austrian_retry or needs_liechtenstein_retry:
+                try:
+                    fallback_images = convert_from_bytes(
+                        pdf_bytes,
+                        dpi=_REGISTER_OCR_FALLBACK_DPI,
+                        first_page=page_number,
+                        last_page=page_number,
+                    )
+                    fallback_candidates = []
+                    if fallback_images:
+                        fallback_candidates = [
+                            pytesseract.image_to_string(
+                                fallback_images[0].convert("RGB"),
+                                lang=lang,
+                            ),
+                            pytesseract.image_to_string(
+                                fallback_images[0].convert("RGB"),
+                                lang=lang,
+                                config="--psm 4",
+                            ),
+                        ]
+                    normalized_candidates = [
+                        normalize_layout_text(candidate)
+                        for candidate in fallback_candidates
+                        if normalize_layout_text(candidate)
+                    ]
+                    if needs_austrian_retry:
+                        normalized_candidates = [
+                            candidate
+                            for candidate in normalized_candidates
+                            if _COMPLETE_AUSTRIAN_FN.search(candidate)
+                        ]
+                    if normalized_candidates:
+                        if needs_liechtenstein_retry and len(normalized_candidates) >= 2:
+                            high_resolution_table = normalized_candidates[1]
+                            # PSM 4 is materially better at preserving the LI
+                            # shareholder grid, while the low-resolution pass
+                            # can retain an explicit administration row that it
+                            # drops. Fuse only bounded role-bearing rows; never
+                            # append the second full OCR transcription because
+                            # conflicting money cells would become duplicate
+                            # economic assertions.
+                            base_lines = normalize_layout_text(text).splitlines()
+                            subject_rows: list[str] = []
+                            for index, line in enumerate(base_lines):
+                                if re.search(r"\bFL[-\s]?\d", line, re.I):
+                                    subject_rows.append(line)
+                                if re.search(r"\bfirma\b", line, re.I) and re.search(
+                                    r"\bsitz\b", line, re.I
+                                ):
+                                    subject_rows.append(line)
+                                    if index + 1 < len(base_lines):
+                                        subject_rows.append(base_lines[index + 1])
+                            explicit_role_rows = [
+                                line
+                                for line in base_lines
+                                if re.search(
+                                    r"\b(?:gesch[aä]ftsf[uü]hrer|revisionsstelle|abschlusspr[uü]fer)\b",
+                                    line,
+                                    re.I,
+                                )
+                                and not re.search(r"\b(?:zweck|interesse\s+der\s+gesellschaft)\b", line, re.I)
+                            ]
+                            text = normalize_layout_text(
+                                "\n".join(
+                                    [*subject_rows, high_resolution_table, *explicit_role_rows]
+                                )
+                            )
+                        else:
+                            text = max(normalized_candidates, key=_register_ocr_quality_score)
+                except Exception:
+                    # The original low-resolution OCR remains usable evidence;
+                    # a best-effort local retry must never erase it.
+                    log_event(
+                        logging.WARNING,
+                        f"High-resolution OCR retry failed for PDF page {page_number}",
+                        step="extract_ocr",
+                        status="fallback",
+                        error_type="OCRRetryError",
+                        exc_info=False,
+                    )
         except Exception:
             log_event(
                 logging.WARNING,
@@ -120,10 +266,10 @@ def extract_text_with_ocr(
                 step="extract_ocr",
                 status="fallback",
                 error_type="OCRExtractionError",
-                exc_info=True,
+                exc_info=False,
             )
             continue
-        normalized = normalize_whitespace(text)
+        normalized = normalize_layout_text(text)
         if not normalized:
             continue
         ocr_segments.append(
@@ -186,12 +332,12 @@ def _extract_image_ocr_text(
     identity_hint: bool = False,
 ) -> str:
     base_text = pytesseract.image_to_string(image.convert("RGB"), lang=lang)
-    normalized = normalize_whitespace(base_text)
+    normalized = normalize_layout_text(base_text)
     if not identity_hint:
         return normalized
     anchor = _extract_identity_anchor_text_from_image(image, lang=lang)
     if anchor and anchor not in normalized:
-        return normalize_whitespace(f"{anchor}\n{normalized}")
+        return normalize_layout_text(f"{anchor}\n{normalized}")
     return normalized or anchor
 
 
@@ -308,7 +454,7 @@ def extract_text_from_identity_image(raw: bytes, filename: str, *, lang: str = "
             step="extract_image",
             status="fallback",
             error_type="ImageExtractionError",
-            exc_info=True,
+            exc_info=False,
         )
         return []
     if not normalized:
@@ -336,8 +482,8 @@ def merge_pdf_text_segments(
         if current is None:
             merged_by_page[ocr_segment.page] = ocr_segment
             continue
-        current_text = normalize_whitespace(current.text)
-        ocr_text = normalize_whitespace(ocr_segment.text)
+        current_text = normalize_layout_text(current.text)
+        ocr_text = normalize_layout_text(ocr_segment.text)
         if not ocr_text:
             continue
         if not current_text:
@@ -357,7 +503,7 @@ def merge_pdf_text_segments(
             merged_by_page[ocr_segment.page] = DocumentSegment(
                 source_file=current.source_file,
                 page=current.page,
-                text=normalize_whitespace(f"{current_text}\n{ocr_text}"),
+                text=normalize_layout_text(f"{current_text}\n{ocr_text}"),
             )
     return sorted(
         merged_by_page.values(),
@@ -390,7 +536,7 @@ def extract_text_from_generic_bytes(raw: bytes, filename: str, content_type: str
                 step="extract_docx",
                 status="fallback",
                 error_type="DocumentExtractionError",
-                exc_info=True,
+                exc_info=False,
             )
             try:
                 with zipfile.ZipFile(io.BytesIO(raw)) as archive:
@@ -412,7 +558,7 @@ def extract_text_from_generic_bytes(raw: bytes, filename: str, content_type: str
                     step="extract_docx",
                     status="failed",
                     error_type="DocumentExtractionError",
-                    exc_info=True,
+                    exc_info=False,
                 )
 
     if ext == ".pptx" or content_type == "application/vnd.openxmlformats-officedocument.presentationml.presentation":
@@ -433,7 +579,7 @@ def extract_text_from_generic_bytes(raw: bytes, filename: str, content_type: str
                 step="extract_pptx",
                 status="failed",
                 error_type="PresentationExtractionError",
-                exc_info=True,
+                exc_info=False,
             )
 
     if content_type.startswith("image/") or ext in {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".bmp"}:
@@ -447,7 +593,7 @@ def extract_text_from_generic_bytes(raw: bytes, filename: str, content_type: str
                 step="extract_image",
                 status="failed",
                 error_type="ImageExtractionError",
-                exc_info=True,
+                exc_info=False,
             )
 
     try:
@@ -462,7 +608,10 @@ def extract_text_from_text_file(raw: bytes, filename: str, content_type: str) ->
     text = extract_text_from_generic_bytes(raw, filename, content_type).strip()
     if not text:
         return []
-    return [DocumentSegment(source_file=filename or None, page=None, text=text)]
+    # A text upload is one logical page.  Recording that page keeps provenance
+    # complete for deterministic fixtures and text exports without inventing a
+    # physical PDF page boundary.
+    return [DocumentSegment(source_file=filename or None, page=1, text=text)]
 
 
 def _image_resampling_filter() -> int:
@@ -547,7 +696,7 @@ def build_visual_page_from_image(raw: bytes, filename: str) -> VisualDocumentPag
             step="image_validate",
             status="failed",
             error_type=type(exc).__name__,
-            exc_info=True,
+            exc_info=False,
         )
         raise HTTPException(status_code=400, detail="Uploaded image is invalid or corrupted.") from exc
     return VisualDocumentPage(source_file=filename or None, page=1, mime_type=mime_type, data_url=data_url)
@@ -707,7 +856,7 @@ def render_pdf_pages_to_images(
                 step="pdf_render",
                 status="failed",
                 error_type=type(exc).__name__,
-                exc_info=True,
+                exc_info=False,
             )
             raise HTTPException(status_code=400, detail="Uploaded PDF is invalid or could not be rendered.") from exc
         if not images:
@@ -762,6 +911,72 @@ def inspect_pdf_character(raw: bytes, filename: str) -> PdfInspectionResult:
 
 def collect_document_text(segments: list[DocumentSegment]) -> str:
     return "\n".join(segment.text for segment in segments if segment.text).strip()
+
+
+def collect_document_subject_scope(segments: list[DocumentSegment], *, max_chars: int = 1800) -> str:
+    """Return the document header scope used for current-subject classification.
+
+    Historical transformations later in a register excerpt may mention entities
+    with a different legal form.  Classification must follow the current
+    document subject, so only the first physical page/header participates in
+    legal-form routing.  The complete text remains available to fact parsers.
+    """
+
+    populated = [segment for segment in segments if segment.text and segment.text.strip()]
+    if not populated:
+        return ""
+    first_page = next((segment.page for segment in populated if segment.page is not None), None)
+    header_segments = [segment for segment in populated if first_page is None or segment.page == first_page]
+    return "\n".join(segment.text for segment in header_segments)[:max_chars]
+
+
+CURRENT_SUBJECT_PARTNERSHIP_PATTERN = re.compile(
+    r"\b(?:gmbh\s*&\s*co\s*kg|kommanditgesellschaft|offene\s+gesellschaft|"
+    r"offene\s+handelsgesellschaft|kg|og|ohg|limited\s+partnership)\b",
+    re.I,
+)
+REGISTER_LEGAL_FORM_VALUE_STOP_PATTERN = re.compile(
+    r"^(?:firma|sitz(?:\s+in)?|gesch[aä]ftsanschrift|gesch[aä]ftszweig|kapital|"
+    r"gesellschafter|gesch[aä]ftsf[üu]hrer|vertretungsbefugnis|stichtag)\b",
+    re.I,
+)
+
+
+def _explicit_subject_legal_form(subject_scope: str) -> str | None:
+    """Read only the value directly bounded by the current RECHTSFORM field."""
+
+    lines = [normalize_whitespace(line) for line in subject_scope.splitlines() if normalize_whitespace(line)]
+    for index, line in enumerate(lines):
+        stripped = re.sub(r"^\d{1,2}\s+", "", line)
+        match = re.match(r"^rechtsform(?:\s*[:|]\s*)?(?P<tail>.*)$", stripped, re.I)
+        if not match:
+            continue
+        tail = normalize_whitespace(match.group("tail"))
+        if tail:
+            return tail
+        if index + 1 < len(lines):
+            value = re.sub(r"^(?:\d{1,2}\s+|[A-Z]\s+)", "", lines[index + 1])
+            if value and not REGISTER_LEGAL_FORM_VALUE_STOP_PATTERN.match(value):
+                return normalize_whitespace(value)
+
+    flattened = normalize_whitespace(subject_scope)
+    match = re.search(
+        r"\brechtsform\b\s*(?P<form>.{1,100}?)(?=\b(?:firma|sitz|gesch[aä]ftsanschrift|"
+        r"gesch[aä]ftszweig|kapital|gesellschafter|gesch[aä]ftsf[üu]hrer|vertretungsbefugnis|stichtag)\b|$)",
+        flattened,
+        re.I,
+    )
+    return normalize_whitespace(match.group("form")) if match else None
+
+
+def _current_subject_is_partnership(segments: list[DocumentSegment], subject_scope: str) -> bool:
+    """Classify partnership form from the subject identity or its legal-form field."""
+
+    subject = parse_register_subject_entity(segments)
+    if subject is not None and CURRENT_SUBJECT_PARTNERSHIP_PATTERN.search(subject.name):
+        return True
+    legal_form = _explicit_subject_legal_form(subject_scope)
+    return bool(legal_form and CURRENT_SUBJECT_PARTNERSHIP_PATTERN.search(legal_form))
 
 
 def classify_document_structure(
@@ -832,13 +1047,8 @@ def classify_document_structure(
         reasons.append("organigram or legend terminology detected")
         return "organigram_or_structure_chart", reasons
 
-    if re.search(
-        r"\b(kommanditgesellschaft|gmbh & co kg|kg\b|ohg\b|offene gesellschaft|"
-        r"og\b(?=\s*(?:,|;|$|\(|mit\b|gesellschaft\b|gesellschafter\b|firma\b|sitz\b))|"
-        r"kommanditist|komplement[äa]r|unbeschr[aä]nkt haftende)\b",
-        normalized,
-    ):
-        reasons.append("partnership register markers detected")
+    if _current_subject_is_partnership(segments, collect_document_subject_scope(segments)):
+        reasons.append("partnership legal form detected for the current subject")
         return "partnership_register", reasons
 
     contribution_markers = has_register_ownership_markers(full_text) or bool(

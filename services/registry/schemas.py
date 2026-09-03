@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 PublicNormalizedField = Literal[
@@ -210,6 +210,14 @@ class RegistryCheckResult(BaseModel):
     overall_status: Literal["verified", "partially_verified", "mismatch_found", "insufficient_data"]
     confidence_score: float = Field(ge=0.0, le=1.0)
     registry_check_available: bool = True
+    # Manual checks may be bound to one explicitly selected dossier target.
+    # These identifiers are correlation metadata only and never influence the
+    # provider query or deterministic comparison outcome.
+    target_entity_id: str | None = Field(default=None, max_length=300)
+    source_document_id: str | None = Field(default=None, max_length=300)
+    requested_target_entity_id: str | None = Field(default=None, max_length=300)
+    requested_source_document_id: str | None = Field(default=None, max_length=300)
+    scope_binding_status: Literal["not_requested", "unverified", "server_bound"] = "not_requested"
     matched_record: RegistryCompanyData | None = None
     field_comparisons: list[FieldComparison] = Field(default_factory=list)
     suggested_enrichments: dict[str, str | list[str]] = Field(default_factory=dict)
@@ -228,6 +236,39 @@ class RegistryCheckResult(BaseModel):
     manual_review_required: bool = False
     provider_request_count: int = Field(default=0, ge=0, le=2)
 
+    @model_validator(mode="after")
+    def normalize_requested_scope(self) -> "RegistryCheckResult":
+        """Keep legacy aliases while making client-supplied scope provenance explicit."""
+
+        pairs = (
+            ("target_entity_id", "requested_target_entity_id"),
+            ("source_document_id", "requested_source_document_id"),
+        )
+        for legacy_field, requested_field in pairs:
+            legacy_value = getattr(self, legacy_field)
+            requested_value = getattr(self, requested_field)
+            if legacy_value is not None and requested_value is not None and legacy_value != requested_value:
+                raise ValueError(f"{legacy_field} and {requested_field} must match")
+            correlation_value = requested_value if requested_value is not None else legacy_value
+            setattr(self, legacy_field, correlation_value)
+            setattr(self, requested_field, correlation_value)
+
+        has_requested_scope = bool(self.requested_target_entity_id or self.requested_source_document_id)
+        if has_requested_scope and self.scope_binding_status == "not_requested":
+            # Echoed client identifiers are correlation hints, not proof that
+            # the provider record was bound to a server-resolved dossier target.
+            self.scope_binding_status = "unverified"
+        elif not has_requested_scope and self.scope_binding_status != "not_requested":
+            raise ValueError("scope_binding_status requires requested scope identifiers")
+        if self.automatic_verification_attempted != (self.provider_request_count > 0):
+            # Attempt metadata is security- and quota-relevant. Keep the public
+            # boolean mechanically tied to the counted provider invocations so
+            # exception fallbacks cannot erase an already spent request.
+            raise ValueError(
+                "automatic_verification_attempted must match provider_request_count"
+            )
+        return self
+
 
 class RegistryCheckRequest(BaseModel):
     """Endpoint request payload for Austrian registry verification."""
@@ -236,3 +277,25 @@ class RegistryCheckRequest(BaseModel):
 
     company: ExtractedCompanyData
     lookup_registration_number: str | None = Field(default=None, max_length=64)
+    target_entity_id: str | None = Field(default=None, max_length=300)
+    source_document_id: str | None = Field(default=None, max_length=300)
+    requested_target_entity_id: str | None = Field(default=None, max_length=300)
+    requested_source_document_id: str | None = Field(default=None, max_length=300)
+
+    @model_validator(mode="after")
+    def normalize_requested_scope(self) -> "RegistryCheckRequest":
+        """Accept new explicit correlation names without breaking legacy clients."""
+
+        pairs = (
+            ("target_entity_id", "requested_target_entity_id"),
+            ("source_document_id", "requested_source_document_id"),
+        )
+        for legacy_field, requested_field in pairs:
+            legacy_value = getattr(self, legacy_field)
+            requested_value = getattr(self, requested_field)
+            if legacy_value is not None and requested_value is not None and legacy_value != requested_value:
+                raise ValueError(f"{legacy_field} and {requested_field} must match")
+            correlation_value = requested_value if requested_value is not None else legacy_value
+            setattr(self, legacy_field, correlation_value)
+            setattr(self, requested_field, correlation_value)
+        return self

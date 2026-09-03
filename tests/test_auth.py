@@ -110,13 +110,22 @@ async def fake_process_chunked_document_call(_segments):
 
 
 async def fake_extract_payload_from_uploads(_file_payloads):
-    return {
+    provenance = {
+        "source_document_id": "document_0001",
+        "source_file": "synthetic.txt",
+        "page": 1,
+        "evidence_text": "Acme GmbH synthetic source assertion",
+        "extraction_method": "deterministic_parser",
+    }
+    corporate_result = {
         "entities": [
             {
                 "id": "entity-1",
                 "type": "company",
                 "name": "Acme GmbH",
                 "canonical_name": "acme gmbh",
+                **provenance,
+                "evidence_references": [dict(provenance)],
             }
         ],
         "relationships": [],
@@ -131,6 +140,11 @@ async def fake_extract_payload_from_uploads(_file_payloads):
             "notes": [],
             "unresolved_ambiguities": [],
         },
+    }
+    return {
+        **corporate_result,
+        "document_result_type": "corporate",
+        "corporate_result": corporate_result,
     }
 
 
@@ -337,6 +351,19 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.headers["X-Request-ID"], "req-123")
 
+    def test_sensitive_request_id_header_is_replaced_before_public_error(self):
+        presented = "P<AUTSYNTHETIC<<<<<<<<<<<<<<<<<<<<X1234567"
+        response = self.client.post(
+            "/extract",
+            headers={"X-API-Key": "test-secret", "X-Request-ID": presented},
+        )
+
+        self.assertEqual(response.status_code, 422)
+        serialized = json.dumps(response.json())
+        self.assertNotEqual(response.headers["X-Request-ID"], presented)
+        self.assertNotIn("X1234567", serialized)
+        self.assertNotIn("P<AUTSYNTHETIC", serialized)
+
     def test_invalid_request_returns_422_with_request_id(self):
         response = self.client.post("/extract", headers=self.base_headers)
         self.assert_error(response, 422, "validation_error", "Invalid request payload.")
@@ -389,7 +416,7 @@ class ExtractHardeningTests(unittest.TestCase):
             response,
             409,
             "conflict",
-            "This document (IMFARR.png) requires asynchronous processing via /jobs. Large chart or organigram files are not supported in the synchronous /extract path.",
+            "The request conflicts with the current processing mode.",
         )
 
     def test_upstream_timeout_returns_504(self):
@@ -457,7 +484,7 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertEqual(payload["processing_errors"][0]["retry_attempt"], 2)
         self.assertEqual(create_mock.call_count, 2)
 
-    def test_upstream_status_error_returns_500_details(self):
+    def test_upstream_status_error_omits_provider_body(self):
         request = httpx.Request("POST", "https://api.openai.com/v1/responses")
         upstream_response = httpx.Response(500, request=request, json={"error": {"message": "upstream exploded"}})
         error = APIStatusError("upstream exploded", response=upstream_response, body={"error": {"message": "upstream exploded"}})
@@ -476,7 +503,8 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertEqual(payload["processing_errors"][0]["type"], "connection")
         self.assertEqual(payload["processing_errors"][0]["upstream_service"], "openai")
         self.assertEqual(payload["processing_errors"][0]["upstream_status_code"], 500)
-        self.assertIn("upstream exploded", payload["processing_errors"][0]["details"])
+        self.assertNotIn("details", payload["processing_errors"][0])
+        self.assertNotIn("upstream exploded", json.dumps(payload))
 
     def test_upstream_status_error_returns_502(self):
         request = httpx.Request("POST", "https://api.openai.com/v1/responses")
@@ -651,7 +679,15 @@ class ExtractHardeningTests(unittest.TestCase):
         chunk_json = json_string(fake_chunk_payload())
         request = httpx.Request("POST", "https://api.openai.com/v1/responses")
         with patch.object(main, "OPENAI_MAX_RETRIES", 2):
-            with patch.object(main, "extract_text_from_generic_bytes", lambda *_: "hello world " * 5):
+            # Keep the retry test's successful model evidence locally bindable.
+            # Unrelated fabricated evidence is intentionally dropped by the
+            # public provenance boundary and is covered by dedicated tests.
+            source_text = (
+                "Acme GmbH\n"
+                "Alice Example\n"
+                "Alice Example owns 75% of Acme GmbH\n"
+            )
+            with patch.object(main, "extract_text_from_generic_bytes", lambda *_: source_text):
                 with patch.object(
                     main.client.responses,
                     "create",
@@ -793,7 +829,7 @@ class ExtractHardeningTests(unittest.TestCase):
 
     def test_job_failure_persists_failed_status(self):
         async def boom(_file_payloads):
-            raise RuntimeError("worker exploded")
+            raise RuntimeError("worker exploded; Document number X1234567; P<AUTSECRET<<<<<<<<")
 
         with patch.object(main, "extract_payload_from_uploads", boom):
             response = self.create_job(headers={"X-API-Key": "test-secret", "X-Request-ID": "job-req-failed"})
@@ -801,8 +837,11 @@ class ExtractHardeningTests(unittest.TestCase):
 
         self.assertEqual(response.status_code, 202)
         self.assertEqual(terminal_payload["status"], "failed")
-        self.assertEqual(terminal_payload["last_error"]["type"], "RuntimeError")
-        self.assertIn("worker exploded", terminal_payload["last_error"]["details"])
+        self.assertEqual(terminal_payload["last_error"]["type"], "processing_failure")
+        self.assertEqual(terminal_payload["last_error"]["message"], "Document processing failed.")
+        self.assertNotIn("details", terminal_payload["last_error"])
+        self.assertNotIn("worker exploded", json.dumps(terminal_payload["last_error"]))
+        self.assertNotIn("X1234567", json.dumps(terminal_payload["last_error"]))
 
     def test_job_timeout_persists_timed_out_status(self):
         async def very_slow(_file_payloads):
@@ -1376,6 +1415,29 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertEqual(deduped[0].canonical_name, "casey example")
         self.assertEqual(deduped[0].address, "Sample Street 1, 1010 Example City")
 
+    def test_semantic_entity_dedupe_merges_diacritic_name_variant_with_same_birth_date(self):
+        entities = [
+            sample_entity(
+                entity_id="ascii-name",
+                entity_type="person",
+                name="Joerg Beispiel",
+                canonical_name="joerg beispiel",
+                evidence_text="Joerg Beispiel, geb. 03.04.1988",
+            ),
+            sample_entity(
+                entity_id="source-spelling",
+                entity_type="person",
+                name="Jörg Beispiel",
+                canonical_name="joerg beispiel",
+                evidence_text="Jörg Beispiel, geb. 03.04.1988",
+            ),
+        ]
+
+        deduped = main.deduplicate_entities(entities)
+
+        self.assertEqual(len(deduped), 1)
+        self.assertEqual(deduped[0].name, "Jörg Beispiel")
+
     def test_semantic_entity_dedupe_blocks_conflicting_registration_numbers(self):
         entities = [
             sample_entity(entity_id="a", registration_number="FN-1"),
@@ -1383,6 +1445,139 @@ class ExtractHardeningTests(unittest.TestCase):
         ]
         deduped = main.deduplicate_entities(entities)
         self.assertEqual(len(deduped), 2)
+
+    def test_entity_merge_keeps_conflicting_registered_addresses_separate(self):
+        entities = [
+            sample_entity(
+                entity_id="address-a",
+                registration_number="FN 123456 a",
+                registered_seat="Vienna",
+                registered_address="First Synthetic Street 1, Vienna",
+            ),
+            sample_entity(
+                entity_id="address-b",
+                registration_number="FN 123456 a",
+                registered_seat="Graz",
+                registered_address="Second Synthetic Street 2, Graz",
+            ),
+        ]
+
+        deduped = main.deduplicate_entities(entities)
+        merged = main.merge_entities(deduped)
+
+        self.assertEqual(len(merged), 2)
+
+    def test_entity_merge_keeps_same_name_companies_with_conflicting_registration_numbers(self):
+        entities = [
+            sample_entity(entity_id="company-a", registration_number="FN 111111 a"),
+            sample_entity(entity_id="company-b", registration_number="FN 222222 b"),
+        ]
+
+        deduped = main.deduplicate_entities(entities)
+
+        self.assertEqual(len(deduped), 2)
+        self.assertEqual(len(main.merge_entities(deduped)), 2)
+        self.assertEqual(len(main.merge_entities(entities)), 2)
+
+    def test_entity_merge_treats_registration_format_variants_as_the_same_identifier(self):
+        entities = [
+            sample_entity(entity_id="company-a", registration_number="FN 111111 a"),
+            sample_entity(entity_id="company-b", registration_number="fn111111A"),
+        ]
+
+        deduped = main.deduplicate_entities(entities)
+
+        self.assertEqual(len(deduped), 1)
+        self.assertEqual(len(main.merge_entities(entities)), 1)
+
+    def test_entity_dedupe_keeps_same_name_people_with_conflicting_birth_dates(self):
+        entities = [
+            sample_entity(
+                entity_id="person-a",
+                entity_type="person",
+                name="Alex Example",
+                canonical_name="alex example",
+                evidence_text="Alex Example, geb. 01.01.1980",
+            ),
+            sample_entity(
+                entity_id="person-b",
+                entity_type="person",
+                name="Alex Example",
+                canonical_name="alex example",
+                evidence_text="Alex Example, geb. 02.02.1990",
+            ),
+        ]
+
+        deduped = main.deduplicate_entities(entities)
+
+        self.assertEqual(len(deduped), 2)
+        self.assertEqual(len(main.merge_entities(deduped)), 2)
+        self.assertEqual(len(main.merge_entities(entities)), 2)
+
+    def test_entity_dedupe_does_not_treat_role_event_dates_as_birth_dates(self):
+        entities = [
+            sample_entity(
+                entity_id="person-a",
+                entity_type="person",
+                name="Alex Example",
+                canonical_name="alex example",
+                evidence_text="Alex Example bestellt am 01.01.2020",
+            ),
+            sample_entity(
+                entity_id="person-b",
+                entity_type="person",
+                name="Alex Example",
+                canonical_name="alex example",
+                evidence_text="Alex Example vertritt seit 02.02.2021 selbständig",
+            ),
+        ]
+
+        deduped = main.deduplicate_entities(entities)
+
+        self.assertEqual(len(deduped), 1)
+        self.assertEqual(len(main.merge_entities(entities)), 1)
+
+    def test_public_entity_ids_are_unique_and_stable_when_hard_conflicts_remain(self):
+        entities = [
+            sample_entity(
+                entity_id="person-at",
+                entity_type="person",
+                name="Alex Example",
+                canonical_name="alex example",
+                jurisdiction="AT",
+                evidence_text="Alex Example",
+            ),
+            sample_entity(
+                entity_id="person-us",
+                entity_type="person",
+                name="Alex Example",
+                canonical_name="alex example",
+                jurisdiction="US",
+                evidence_text="Alex Example",
+            ),
+        ]
+
+        def public_ids(items):
+            result = FinalUBOResult(
+                entities=main.merge_entities(main.deduplicate_entities(items)),
+                relationships=[],
+                ubo_analysis=UBOAnalysis(
+                    ubo_list=[],
+                    chains=[],
+                    notes=[],
+                    unresolved_ambiguities=[],
+                ),
+            )
+            return {
+                entity["jurisdiction"]: entity["id"]
+                for entity in main.build_response_payload(result)["entities"]
+            }
+
+        forward_ids = public_ids(entities)
+        reverse_ids = public_ids(list(reversed(entities)))
+
+        self.assertEqual(len(set(forward_ids.values())), 2)
+        self.assertEqual(forward_ids, reverse_ids)
 
     def test_semantic_entity_dedupe_preserves_best_metadata(self):
         entities = [
@@ -1686,8 +1881,8 @@ class ExtractHardeningTests(unittest.TestCase):
     def test_post_process_recovers_percentages_from_llm_evidence_when_source_segments_are_empty(self):
         final_output = FinalUBOResult(
             entities=[
-                sample_entity(entity_id="c1", name="Sample Workshop GmbH", canonical_name="find my werkstatt gmbh", registration_number="FN 100001 a"),
-                sample_entity(entity_id="c2", name="Northwind Sample Holdings GmbH", canonical_name="w1 omnichannel marketing gmbh", registration_number="FN 100002 b"),
+                sample_entity(entity_id="c1", name="Sample Workshop GmbH", canonical_name="sample workshop gmbh", registration_number="FN 100001 a"),
+                sample_entity(entity_id="c2", name="Northwind Sample Holdings GmbH", canonical_name="northwind sample holdings gmbh", registration_number="FN 100002 b"),
                 sample_entity(entity_id="c3", name="Sample Film Holding GmbH", canonical_name="sample film holding gmbh", registration_number="FN 100003 c"),
                 sample_entity(
                     entity_id="p1",
@@ -1746,12 +1941,13 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertAlmostEqual(ownership_by_name["Casey Example"], 33.3333, places=4)
         self.assertTrue(any("geb. 30.06.1997" in entity.evidence_text for entity in processed.entities))
         self.assertTrue(any("Stammkapital erkannt" in note for note in processed.ubo_analysis.notes))
+        self.assertNotIn("EUR 36.000,00", " ".join(processed.ubo_analysis.notes))
 
     def test_post_process_derives_capital_from_multiple_contribution_rows_when_capital_line_missing(self):
         final_output = FinalUBOResult(
             entities=[
-                sample_entity(entity_id="e0", entity_type="company", name="Sample Workshop GmbH", canonical_name="find my werkstatt gmbh"),
-                sample_entity(entity_id="e1", entity_type="company", name="Northwind Sample Holdings GmbH", canonical_name="w1 omnichannel marketing gmbh"),
+                sample_entity(entity_id="e0", entity_type="company", name="Sample Workshop GmbH", canonical_name="sample workshop gmbh"),
+                sample_entity(entity_id="e1", entity_type="company", name="Northwind Sample Holdings GmbH", canonical_name="northwind sample holdings gmbh"),
                 sample_entity(entity_id="e2", entity_type="company", name="Sample Film Holding GmbH", canonical_name="sample film holding gmbh"),
                 sample_entity(entity_id="e3", entity_type="person", name="Casey Example, geb. 30.06.1997", canonical_name="casey example"),
             ],
@@ -1801,8 +1997,8 @@ class ExtractHardeningTests(unittest.TestCase):
     def test_post_process_recovers_equal_contributions_from_generic_shareholder_note(self):
         final_output = FinalUBOResult(
             entities=[
-                sample_entity(entity_id="e0", entity_type="company", name="Sample Workshop GmbH", canonical_name="find my werkstatt gmbh"),
-                sample_entity(entity_id="e1", entity_type="company", name="Northwind Sample Holdings GmbH", canonical_name="w1 omnichannel marketing gmbh"),
+                sample_entity(entity_id="e0", entity_type="company", name="Sample Workshop GmbH", canonical_name="sample workshop gmbh"),
+                sample_entity(entity_id="e1", entity_type="company", name="Northwind Sample Holdings GmbH", canonical_name="northwind sample holdings gmbh"),
                 sample_entity(entity_id="e2", entity_type="company", name="Sample Film Holding GmbH", canonical_name="sample film holding gmbh"),
                 sample_entity(entity_id="e3", entity_type="person", name="Casey Example", canonical_name="casey example"),
             ],
@@ -1968,7 +2164,7 @@ class ExtractHardeningTests(unittest.TestCase):
                 text=(
                     "JUSTIZ FIRMENBUCH Sample Workshop GmbH KAPITAL 1 EUR 36.000 "
                     "GESELLSCHAFTER/IN STAMMEINLAGE HIERAUF GELEISTET "
-                    "A WI Omnichannel Marketing Gmbit u Ben EOR 12.000 BUR 12.000 "
+                    "A Northwind Sample Holdings Gmbit u Ben EOR 12.000 BUR 12.000 "
                     "B Sample Film Holdng GmbH Kesussssesnsesse EUR 12.000 BUR 12.000 "
                     "C Casey Exampx, geb. 30.06.1997 BUR 12.000 R 12.000 "
                     "Summen EUR 36.000 BUR 36.000 PERSONEN"
@@ -1980,7 +2176,7 @@ class ExtractHardeningTests(unittest.TestCase):
 
         self.assertEqual(len(contributions), 3)
         self.assertEqual(sorted(item["amount"] for item in contributions), [12000.0, 12000.0, 12000.0])
-        self.assertTrue(any("omnichannel marketing" in item["name"].lower() for item in contributions))
+        self.assertTrue(any("northwind sample holdings" in item["name"].lower() for item in contributions))
         self.assertTrue(any("sample film" in item["name"].lower() for item in contributions))
         self.assertTrue(any("casey" in item["name"].lower() for item in contributions))
         self.assertEqual(sorted(round(value, 4) for value in percentages.values()), [33.3333, 33.3333, 33.3333])
@@ -1993,14 +2189,14 @@ class ExtractHardeningTests(unittest.TestCase):
                 text=(
                     "JUSTIZ FIRMENBUCH Sample Workshop GmbH KAPITAL 1 EUR 36.000 "
                     "GESELLSCHAFTER/IN STAMMEINLAGE HIERAUF GELEISTET "
-                    "A WI Omnichannel Marketing Gmbit u Ben EOR 12.000 BUR 12.000 "
+                    "A Northwind Sample Holdings Gmbit u Ben EOR 12.000 BUR 12.000 "
                     "B Sample Film Holdng GmbH Kesussssesnsesse EUR 12.000 BUR 12.000 "
                     "Summen EUR 36.000 BUR 36.000 PERSONEN"
                 ),
             )
         ]
         contributions = main.extract_shareholder_contributions(segments)
-        self.assertEqual(contributions[0]["name"], "W1 Omnichannel Marketing GmbH")
+        self.assertEqual(contributions[0]["name"], "Northwind Sample Holdings GmbH")
         self.assertEqual(contributions[1]["name"].lower(), "sample film holding gmbh")
 
     def test_compute_share_percentages_prefers_plausible_document_percent(self):
@@ -2412,8 +2608,8 @@ class ExtractHardeningTests(unittest.TestCase):
 
     def test_resolve_target_entity_prefers_document_subject_over_shareholder(self):
         entities = [
-            sample_entity(entity_id="c1", name="Sample Workshop GmbH", canonical_name="find my werkstatt gmbh", registration_number="FN 100001 a"),
-            sample_entity(entity_id="c2", name="Northwind Sample Holdings GmbH", canonical_name="w1 omnichannel marketing gmbh", registration_number="FN 100002 b"),
+            sample_entity(entity_id="c1", name="Sample Workshop GmbH", canonical_name="sample workshop gmbh", registration_number="FN 100001 a"),
+            sample_entity(entity_id="c2", name="Northwind Sample Holdings GmbH", canonical_name="northwind sample holdings gmbh", registration_number="FN 100002 b"),
             sample_entity(entity_id="c3", name="Sample Film Holding GmbH", canonical_name="sample film holding gmbh", registration_number="FN 100003 c"),
             sample_entity(entity_id="p1", entity_type="person", name="Casey Example, geb. 30.06.1997", canonical_name="casey example geb 30 06 1997"),
         ]
@@ -2453,8 +2649,8 @@ class ExtractHardeningTests(unittest.TestCase):
 
     def test_resolve_target_entity_never_promotes_address(self):
         entities = [
-            sample_entity(entity_id="c1", name="Sample Workshop GmbH", canonical_name="find my werkstatt gmbh", registration_number="FN 100001 a"),
-            sample_entity(entity_id="c2", name="Northwind Sample Holdings GmbH", canonical_name="w1 omnichannel marketing gmbh", registration_number="FN 100002 b"),
+            sample_entity(entity_id="c1", name="Sample Workshop GmbH", canonical_name="sample workshop gmbh", registration_number="FN 100001 a"),
+            sample_entity(entity_id="c2", name="Northwind Sample Holdings GmbH", canonical_name="northwind sample holdings gmbh", registration_number="FN 100002 b"),
             sample_entity(entity_id="a1", entity_type="address", name="Sample Street 1, 1010 Example City", canonical_name="promenadegasse 53 1 1170 wien"),
         ]
         relationships = [
@@ -3774,9 +3970,9 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertEqual(profile["execution_mode"], "sequential_chart_tiles")
         self.assertGreaterEqual(profile["timeout_seconds"], 140)
 
-    def test_build_single_call_input_excludes_source_metadata_by_default(self):
+    def test_build_single_call_input_never_forwards_source_filename(self):
         original_value = main.OPENAI_INCLUDE_SOURCE_METADATA
-        main.OPENAI_INCLUDE_SOURCE_METADATA = False
+        main.OPENAI_INCLUDE_SOURCE_METADATA = True
         try:
             payload = main.build_single_call_input(
                 [main.DocumentSegment(source_file="secret-register.pdf", page=2, text="GESELLSCHAFTER\nAlex Example EUR 12.000")],
@@ -3789,9 +3985,9 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertIn("document_class: share_capital_table", payload)
         self.assertIn("Relevant content only", payload)
 
-    def test_build_openai_input_parts_omits_source_metadata_by_default(self):
+    def test_build_openai_input_parts_never_forwards_source_filename(self):
         original_value = main.OPENAI_INCLUDE_SOURCE_METADATA
-        main.OPENAI_INCLUDE_SOURCE_METADATA = False
+        main.OPENAI_INCLUDE_SOURCE_METADATA = True
         try:
             payload = main.build_openai_input_parts(
                 text_input="hello world",
@@ -3861,7 +4057,7 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertIn("Sample Street 1, 1010 Example City", entity_names)
         self.assertIn(("Casey Example", "Sample Workshop GmbH", "managing_director_of"), relationship_types)
         self.assertTrue(any("geb. 30.06.1997" in relationship.evidence_text for relationship in result.relationships))
-        self.assertIn(("Northwind Sample Holdings GmbH", "Sample Workshop GmbH", "shareholder_of"), relationship_types)
+        self.assertIn(("Northwind Sample Holdings GmbH", "Sample Workshop GmbH", "owns"), relationship_types)
         self.assertEqual(notes, [])
 
     def test_build_deterministic_document_facts_extracts_partnership_roles(self):
@@ -4176,21 +4372,47 @@ class ExtractHardeningTests(unittest.TestCase):
     def test_response_payload_can_hide_privacy_sensitive_fields(self):
         with patch.object(main, "RESPONSE_INCLUDE_EVIDENCE_TEXT", False), patch.object(main, "RESPONSE_INCLUDE_LEGACY_IDS", False), patch.object(main, "RESPONSE_INCLUDE_SOURCE_FILE", False):
             payload = main.build_response_payload(FinalUBOResult.model_validate(awaitable_final_payload()))
-        self.assertIsNone(payload["entities"][0]["evidence_text"])
+        self.assertEqual(
+            payload["entities"][0]["evidence_text"],
+            "[evidence withheld by response policy]",
+        )
         self.assertIsNone(payload["entities"][0]["legacy_id"])
-        self.assertIsNone(payload["entities"][0]["source_file"])
-        self.assertIsNone(payload["relationships"][0]["evidence_text"])
+        self.assertEqual(
+            payload["entities"][0]["source_file"],
+            "[source file withheld by response policy]",
+        )
+        self.assertEqual(
+            payload["relationships"][0]["evidence_text"],
+            "[evidence withheld by response policy]",
+        )
         self.assertIsNone(payload["relationships"][0]["legacy_id"])
-        self.assertIsNone(payload["relationships"][0]["source_file"])
+        self.assertEqual(
+            payload["relationships"][0]["source_file"],
+            "[source file withheld by response policy]",
+        )
+        self.assertNotIn("Alice Example owns", json.dumps(payload))
+        self.assertNotIn("test.txt", json.dumps(payload))
 
     def test_minimize_payload_for_retention_strips_sensitive_fields_by_default(self):
         payload = main.build_response_payload(FinalUBOResult.model_validate(awaitable_final_payload()))
         minimized = main.minimize_payload_for_retention(payload)
-        self.assertIsNone(minimized["entities"][0]["evidence_text"])
-        self.assertIsNone(minimized["entities"][0]["source_file"])
+        self.assertEqual(
+            minimized["entities"][0]["evidence_text"],
+            "[evidence withheld by retention policy]",
+        )
+        self.assertEqual(
+            minimized["entities"][0]["source_file"],
+            "[source file withheld by retention policy]",
+        )
         self.assertIsNone(minimized["entities"][0]["legacy_id"])
-        self.assertIsNone(minimized["relationships"][0]["evidence_text"])
-        self.assertIsNone(minimized["relationships"][0]["source_file"])
+        self.assertEqual(
+            minimized["relationships"][0]["evidence_text"],
+            "[evidence withheld by retention policy]",
+        )
+        self.assertEqual(
+            minimized["relationships"][0]["source_file"],
+            "[source file withheld by retention policy]",
+        )
         self.assertIsNone(minimized["relationships"][0]["legacy_id"])
 
     def test_minimize_payload_for_retention_keeps_identity_quality_fields(self):
@@ -4283,7 +4505,7 @@ class ExtractHardeningTests(unittest.TestCase):
                     sample_entity(
                         entity_id="ent_2",
                         name="Sample Workshop GmbH",
-                        canonical_name="find my werkstatt gmbh",
+                        canonical_name="sample workshop gmbh",
                         registration_number="FN 100001 a",
                         address="Sample Street 1, 1010 Example City",
                     ).model_dump(mode="json"),
@@ -4297,7 +4519,7 @@ class ExtractHardeningTests(unittest.TestCase):
                     sample_entity(
                         entity_id="ent_5",
                         name="Northwind Sample Holdings GmbH",
-                        canonical_name="w1 omnichannel marketing gmbh",
+                        canonical_name="northwind sample holdings gmbh",
                         registration_number="FN 100002 b",
                     ).model_dump(mode="json"),
                 ],
@@ -4342,14 +4564,14 @@ class ExtractHardeningTests(unittest.TestCase):
                     sample_entity(
                         entity_id="company-target",
                         name="Sample Workshop GmbH",
-                        canonical_name="find my werkstatt gmbh",
+                        canonical_name="sample workshop gmbh",
                         registration_number="FN 100001 a",
                         address="Sample Street 1, 1010 Example City",
                     ).model_dump(mode="json"),
                     sample_entity(
                         entity_id="company-owner",
                         name="Northwind Sample Holdings GmbH",
-                        canonical_name="w1 omnichannel marketing gmbh",
+                        canonical_name="northwind sample holdings gmbh",
                         registration_number="FN 100002 b",
                     ).model_dump(mode="json"),
                     sample_entity(
@@ -4393,14 +4615,14 @@ class ExtractHardeningTests(unittest.TestCase):
             sample_entity(
                 entity_id="company-target",
                 name="Sample Workshop GmbH",
-                canonical_name="find my werkstatt gmbh",
+                canonical_name="sample workshop gmbh",
                 registration_number="FN 100001 a",
                 address="Sample Street 1, 1010 Example City",
             ),
             sample_entity(
                 entity_id="company-owner",
                 name="Northwind Sample Holdings GmbH",
-                canonical_name="w1 omnichannel marketing gmbh",
+                canonical_name="northwind sample holdings gmbh",
                 registration_number="FN 100002 b",
             ),
             sample_entity(
@@ -4544,7 +4766,7 @@ class ExtractHardeningTests(unittest.TestCase):
             sample_entity(
                 entity_id="company-target",
                 name="Sample Workshop GmbH",
-                canonical_name="find my werkstatt gmbh",
+                canonical_name="sample workshop gmbh",
                 registration_number="FN 100001 a",
             ),
             sample_entity(
@@ -4589,14 +4811,14 @@ class ExtractHardeningTests(unittest.TestCase):
             sample_entity(
                 entity_id="company-target",
                 name="Sample Workshop GmbH",
-                canonical_name="find my werkstatt gmbh",
+                canonical_name="sample workshop gmbh",
                 registration_number="FN 100001 a",
                 address="Sample Street 1, 1010 Example City",
             ),
             sample_entity(
                 entity_id="company-shareholder",
                 name="Northwind Sample Holdings GmbH",
-                canonical_name="w1 omnichannel marketing gmbh",
+                canonical_name="northwind sample holdings gmbh",
                 registration_number="FN 100002 b",
             ),
             sample_entity(
@@ -4645,13 +4867,13 @@ class ExtractHardeningTests(unittest.TestCase):
             sample_entity(
                 entity_id="company-target",
                 name="Sample Workshop GmbH",
-                canonical_name="find my werkstatt gmbh",
+                canonical_name="sample workshop gmbh",
                 registration_number="FN 100001 a",
             ),
             sample_entity(
                 entity_id="company-owner",
                 name="Northwind Sample Holdings GmbH",
-                canonical_name="w1 omnichannel marketing gmbh",
+                canonical_name="northwind sample holdings gmbh",
                 registration_number="FN 100002 b",
             ),
         ]
@@ -4694,7 +4916,7 @@ class ExtractHardeningTests(unittest.TestCase):
             sample_entity(
                 entity_id="company-target",
                 name="Sample Workshop GmbH",
-                canonical_name="find my werkstatt gmbh",
+                canonical_name="sample workshop gmbh",
                 registration_number="FN 100001 a",
             ),
             sample_entity(
@@ -4738,7 +4960,7 @@ class ExtractHardeningTests(unittest.TestCase):
             sample_entity(
                 entity_id="company-target",
                 name="Sample Workshop GmbH",
-                canonical_name="find my werkstatt gmbh",
+                canonical_name="sample workshop gmbh",
                 registration_number="FN 100001 a",
             ),
             sample_entity(
@@ -4787,14 +5009,14 @@ class ExtractHardeningTests(unittest.TestCase):
             sample_entity(
                 entity_id="company-target",
                 name="Sample Workshop GmbH",
-                canonical_name="find my werkstatt gmbh",
+                canonical_name="sample workshop gmbh",
                 registration_number="FN 100001 a",
                 address="Sample Street 1, 1010 Example City",
             ),
             sample_entity(
                 entity_id="company-owner",
                 name="Northwind Sample Holdings GmbH",
-                canonical_name="w1 omnichannel marketing gmbh",
+                canonical_name="northwind sample holdings gmbh",
                 registration_number="FN 100002 b",
             ),
             sample_entity(
@@ -4846,12 +5068,12 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertEqual(owns_edges[0].to_entity_name, "Sample Workshop GmbH")
         self.assertEqual(owns_edges[0].confidence, "medium")
 
-    def test_normalize_ownership_graph_suppresses_weaker_explicit_over_100_conflicts(self):
+    def test_normalize_ownership_graph_fails_closed_for_tied_explicit_over_100_conflicts(self):
         entities = [
             sample_entity(
                 entity_id="company-target",
                 name="Sample Workshop GmbH",
-                canonical_name="find my werkstatt gmbh",
+                canonical_name="sample workshop gmbh",
                 registration_number="FN 100001 a",
             ),
             sample_entity(entity_id="a", name="A GmbH", canonical_name="a gmbh", registration_number="FN 1"),
@@ -4896,9 +5118,14 @@ class ExtractHardeningTests(unittest.TestCase):
         )
 
         owns_edges = [rel for rel in normalized if rel.relationship_type == "owns"]
-        self.assertEqual(len(owns_edges), 2)
-        self.assertTrue(any(rel.from_entity_name == "A GmbH" for rel in owns_edges))
-        self.assertTrue(any(rel.from_entity_name == "C GmbH" for rel in owns_edges))
+        self.assertEqual(len(owns_edges), 3)
+        self.assertTrue(all(rel.ownership_percent is None for rel in owns_edges))
+        self.assertTrue(all(rel.confidence == "low" for rel in owns_edges))
+        self.assertEqual(
+            {rel.from_entity_name for rel in owns_edges},
+            {"A GmbH", "B GmbH", "C GmbH"},
+        )
+        self.assertTrue(any("equal-ranked" in note for note in notes))
         self.assertTrue(any("target total > 100" in note for note in notes))
 
     def test_validate_relationship_graph_removes_invalid_edges(self):
@@ -5007,6 +5234,45 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertEqual(contributions[0]["amount"], 12000.0)
         self.assertEqual(contributions[0]["currency"], "EUR")
 
+    def test_recover_contributions_keeps_same_named_holders_document_scoped(self):
+        final_output = FinalUBOResult(
+            entities=[],
+            relationships=[
+                sample_relationship(
+                    relationship_id="doc-one-edge",
+                    from_entity_name="Casey Example",
+                    to_entity_name="Sample Workshop GmbH",
+                    relationship_type="shareholder_of",
+                    ownership_percent=None,
+                    evidence_text="Casey Example STAMMEINLAGE EUR 1.000",
+                    source_document_id="document_0001",
+                    source_file="one.pdf",
+                    page=1,
+                ),
+                sample_relationship(
+                    relationship_id="doc-two-edge",
+                    from_entity_name="Casey Example",
+                    to_entity_name="Sample Workshop GmbH",
+                    relationship_type="shareholder_of",
+                    ownership_percent=None,
+                    evidence_text="Casey Example STAMMEINLAGE EUR 2.000",
+                    source_document_id="document_0002",
+                    source_file="two.pdf",
+                    page=2,
+                ),
+            ],
+            ubo_analysis=UBOAnalysis(ubo_list=[], chains=[], notes=[], unresolved_ambiguities=[]),
+        )
+
+        contributions = main.recover_contributions_from_extracted_evidence(final_output, [])
+
+        self.assertEqual(len(contributions), 2)
+        by_document = {item["source_document_id"]: item for item in contributions}
+        self.assertEqual(by_document["document_0001"]["amount"], 1000.0)
+        self.assertEqual(by_document["document_0002"]["amount"], 2000.0)
+        self.assertEqual(by_document["document_0001"]["source_file"], "one.pdf")
+        self.assertEqual(by_document["document_0002"]["source_file"], "two.pdf")
+
     def test_post_process_corrects_wrong_shareholder_target_for_fmw_like_case(self):
         final_output = FinalUBOResult(
             entities=[
@@ -5014,7 +5280,7 @@ class ExtractHardeningTests(unittest.TestCase):
                     entity_id="e0",
                     entity_type="company",
                     name="Sample Workshop GmbH",
-                    canonical_name="find my werkstatt gmbh",
+                    canonical_name="sample workshop gmbh",
                     registration_number="FN 100001 a",
                     address="Sample Street 1, 1010 Example City",
                 ),
@@ -5022,7 +5288,7 @@ class ExtractHardeningTests(unittest.TestCase):
                     entity_id="e1",
                     entity_type="company",
                     name="Northwind Sample Holdings GmbH",
-                    canonical_name="w1 omnichannel marketing gmbh",
+                    canonical_name="northwind sample holdings gmbh",
                     registration_number="FN 100002 b",
                 ),
                 sample_entity(
@@ -5274,7 +5540,25 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertIn("Acme GmbH", entity_names)
 
     def test_extract_routes_png_to_vision_single_call(self):
-        single_mock = AsyncMock(return_value=ChunkExtractionResult.model_validate(fake_chunk_payload()))
+        vision_payload = fake_chunk_payload()
+        for fact in [*vision_payload["entities"], *vision_payload["relationships"]]:
+            fact["source_document_id"] = "document_0001"
+            fact["source_file"] = "chart.png"
+            fact["page"] = 1
+            fact["extraction_method"] = "llm_vision"
+            fact["evidence_references"] = [
+                {
+                    "source_document_id": "document_0001",
+                    "source_file": "chart.png",
+                    "page": 1,
+                    "evidence_text": fact["evidence_text"],
+                    "extraction_method": "llm_vision",
+                    "provenance_type": "source",
+                }
+            ]
+        single_mock = AsyncMock(
+            return_value=ChunkExtractionResult.model_validate(vision_payload)
+        )
         chunked_mock = AsyncMock(return_value=ChunkExtractionResult(entities=[], relationships=[], ambiguities=[]))
         for patcher in reversed(self.default_patches):
             patcher.stop()

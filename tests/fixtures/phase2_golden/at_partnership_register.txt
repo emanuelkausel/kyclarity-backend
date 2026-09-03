@@ -1,0 +1,20 @@
+SYNTHETIC TEST FIXTURE — NOT A REAL REGISTER EXCERPT
+FIRMENBUCH
+FN 510001 a
+FIRMA
+Alpen Handel Synthetic GmbH & Co KG
+RECHTSFORM
+Kommanditgesellschaft
+SITZ
+Musterstadt
+GESCHÄFTSANSCHRIFT
+Beispielweg 1, 1000 Musterstadt
+UNBESCHRÄNKT HAFTENDE GESELLSCHAFTERIN
+A Kompass Verwaltung Synthetic GmbH
+KOMMANDITIST/IN HAFTSUMME
+B Pia Beispiel
+EUR 80,00
+C Robin Muster
+EUR 80,00
+D Kim Platzhalter
+EUR 80,00
