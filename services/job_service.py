@@ -330,10 +330,15 @@ def serialize_job(
         payload["error"] = sanitized_error
         payload["last_error"] = sanitized_error
     response_model = JobStatusV2Response if protocol_version is not None else JobStatusResponse
+    # Keep the established omission of absent job metadata without recursively
+    # deleting explicit JSON nulls inside the already validated result DTO.
+    # Required nullable result fields use null to distinguish an unknown fact
+    # from an incomplete contract shape.
+    payload = {key: value for key, value in payload.items() if value is not None}
     return response_model.model_validate(payload).model_dump(
         mode="json",
         by_alias=True,
-        exclude_none=True,
+        exclude_unset=True,
     )
 
 

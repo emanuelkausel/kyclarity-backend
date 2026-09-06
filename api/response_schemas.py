@@ -10,7 +10,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from domain.logging_utils import project_public_error
-from services.registry.schemas import ExtractedCompanyData, RegistryCheckResult
+from services.registry.schemas import RegistryCheckResult
 
 
 class _PublicContractModel(BaseModel):
@@ -561,6 +561,24 @@ class CorporateTargetAliasContract(_PublicContractModel):
     source_document_id: str
 
 
+class RegistrySubjectContract(_PublicContractModel):
+    """Complete public registry lookup subject for one corporate target.
+
+    Nullable facts remain required keys so an unknown value is represented as
+    JSON null instead of becoming indistinguishable from an older, incomplete
+    response shape.  The internal extraction model stays permissive because it
+    is also used while candidate facts are still being assembled.
+    """
+
+    company_name: str | None = Field(max_length=300)
+    registration_number: str | None = Field(max_length=64)
+    legal_form: str | None = Field(max_length=80)
+    address: str | None = Field(max_length=300)
+    seat: str | None = Field(max_length=120)
+    status: str | None = Field(max_length=80)
+    managing_directors: list[str]
+
+
 class CorporateTargetContract(_PublicContractModel):
     """One document-scoped corporate target and its complete local analysis."""
 
@@ -573,7 +591,7 @@ class CorporateTargetContract(_PublicContractModel):
     graph: ExtractionGraphContract = Field(default_factory=ExtractionGraphContract)
     ubo_analysis: ExtractionUBOAnalysisContract = Field(default_factory=ExtractionUBOAnalysisContract)
     quality: ExtractionQualityContract = Field(default_factory=ExtractionQualityContract)
-    registry_subject: ExtractedCompanyData | None = None
+    registry_subject: RegistrySubjectContract | None = None
 
 
 class CorporateDocumentContract(_PublicContractModel):
