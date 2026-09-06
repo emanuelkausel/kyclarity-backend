@@ -143,6 +143,9 @@ _SHORT_OCR_IDENTITY_LABEL_MARKERS = {"born", "dob", "geb"}
 _MIN_OCR_TOKEN_CONFIDENCE = 40.0
 _IMAGE_WITHHELD_PRIVACY_TEXT = "[IMAGE_WITHHELD_BY_PRIVACY_GUARD]"
 VISION_INPUT_WITHHELD_AMBIGUITY = "privacy:vision_input_withheld"
+_UUID_TEXT = re.compile(
+    r"(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\b"
+)
 
 
 def _fold_ocr_label_candidates(text: str) -> tuple[str, ...]:
@@ -657,6 +660,7 @@ def sanitize_text_for_logs(text: Any, *, max_length: int = 240) -> str:
     if text is None:
         return ""
     sanitized = redact_identity_text_for_upstream(text)
+    sanitized = _UUID_TEXT.sub("[redacted_uuid]", sanitized)
     sanitized = re.sub(r"data:[^,]+,[A-Za-z0-9+/=]+", "[redacted_data_url]", sanitized)
     sanitized = re.sub(r"(?i)(api[_-]?key|authorization)\s*[:=]\s*(?:bearer\s+)?[^,\s]+", r"\1=[redacted]", sanitized)
     sanitized = re.sub(r"(?i)\bbearer\s+[^,\s]+", "bearer [redacted]", sanitized)

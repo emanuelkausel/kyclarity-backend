@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import re
+import math
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any
@@ -38,6 +39,16 @@ def env_positive_int(name: str, default: int) -> int:
     except (TypeError, ValueError):
         return default
     return value if value > 0 else default
+
+
+def env_positive_finite_float(name: str, default: float) -> float:
+    """Read a positive finite duration while retaining a safe local default."""
+
+    try:
+        value = float(os.getenv(name, str(default)))
+    except (TypeError, ValueError):
+        return default
+    return value if math.isfinite(value) and value > 0 else default
 
 
 PARALLEL_LLM_CALLS = 6
@@ -77,7 +88,16 @@ OPENAI_MAX_IMAGE_COUNT = int(os.getenv("OPENAI_MAX_IMAGE_COUNT", str(MAX_VISUAL_
 OPENAI_MAX_BASE64_BYTES = int(os.getenv("OPENAI_MAX_BASE64_BYTES", str(6 * 1024 * 1024)))
 OPENAI_MAX_TOTAL_PAYLOAD_BYTES = int(os.getenv("OPENAI_MAX_TOTAL_PAYLOAD_BYTES", str(8 * 1024 * 1024)))
 MAX_UPLOAD_SIZE_BYTES = int(os.getenv("MAX_UPLOAD_SIZE_BYTES", str(10 * 1024 * 1024)))
+# Job uploads are bounded twice: once at the ASGI receive boundary and again
+# while each parsed UploadFile is consumed. These defaults are part of the v2
+# cross-layer protocol and therefore intentionally are not environment-tunable.
+MAX_JOB_UPLOAD_FILES = 10
+MAX_JOB_UPLOAD_TOTAL_BYTES = 40 * 1024 * 1024
+MAX_JOB_UPLOAD_REQUEST_BYTES = 41 * 1024 * 1024
+JOB_UPLOAD_REQUEST_TIMEOUT_SECONDS = 120.0
 REQUEST_ID_HEADER = "X-Request-ID"
+JOB_ID_HEADER = "X-Job-ID"
+UPLOAD_INTENT_DIGEST_HEADER = "X-Upload-Intent-Digest"
 FORCE_REPROCESS_HEADER = "X-Force-Reprocess"
 CURRENT_RESULT_VERSION = os.getenv("CURRENT_RESULT_VERSION", "2026-09-multi-target-v1").strip() or "2026-09-multi-target-v1"
 CURRENT_EXTRACTOR_VERSION = os.getenv("CURRENT_EXTRACTOR_VERSION", CURRENT_RESULT_VERSION).strip() or CURRENT_RESULT_VERSION
@@ -97,17 +117,107 @@ AUTH_RATE_LIMIT_WINDOW_SECONDS = float(os.getenv("AUTH_RATE_LIMIT_WINDOW_SECONDS
 UPSTREAM_FAILURE_THRESHOLD = int(os.getenv("UPSTREAM_FAILURE_THRESHOLD", "3"))
 UPSTREAM_CIRCUIT_OPEN_SECONDS = float(os.getenv("UPSTREAM_CIRCUIT_OPEN_SECONDS", "30"))
 JOB_PROCESSING_TIMEOUT_SECONDS = float(os.getenv("JOB_PROCESSING_TIMEOUT_SECONDS", "240"))
+REDIS_SOCKET_CONNECT_TIMEOUT_SECONDS = env_positive_finite_float(
+    "REDIS_SOCKET_CONNECT_TIMEOUT_SECONDS",
+    2.0,
+)
+REDIS_SOCKET_TIMEOUT_SECONDS = env_positive_finite_float(
+    "REDIS_SOCKET_TIMEOUT_SECONDS",
+    5.0,
+)
+JOB_WORKER_STORE_IO_TIMEOUT_SECONDS = env_positive_finite_float(
+    "JOB_WORKER_STORE_IO_TIMEOUT_SECONDS",
+    10.0,
+)
 JOB_WORKER_ENABLED = env_flag("JOB_WORKER_ENABLED", True)
 JOB_WORKER_MODE = os.getenv("JOB_WORKER_MODE", "embedded").strip().lower() or "embedded"
 JOB_WORKER_POLL_SECONDS = float(os.getenv("JOB_WORKER_POLL_SECONDS", "0.1"))
-JOB_CLAIM_TTL_SECONDS = float(os.getenv("JOB_CLAIM_TTL_SECONDS", str(max(JOB_PROCESSING_TIMEOUT_SECONDS + 30.0, 300.0))))
+JOB_WORKER_HEARTBEAT_SECONDS = max(
+    1.0,
+    float(os.getenv("JOB_WORKER_HEARTBEAT_SECONDS", "60")),
+)
+JOB_WORKER_HEARTBEAT_MAX_AGE_SECONDS = max(
+    JOB_WORKER_HEARTBEAT_SECONDS * 2.5,
+    float(os.getenv("JOB_WORKER_HEARTBEAT_MAX_AGE_SECONDS", "150")),
+)
+JOB_WORKER_HEARTBEAT_TTL_SECONDS = max(
+    JOB_WORKER_HEARTBEAT_MAX_AGE_SECONDS + JOB_WORKER_HEARTBEAT_SECONDS,
+    float(os.getenv("JOB_WORKER_HEARTBEAT_TTL_SECONDS", "240")),
+)
+JOB_CLAIM_EXPIRY_RESERVE_SECONDS = max(
+    10.0,
+    float(os.getenv("JOB_CLAIM_EXPIRY_RESERVE_SECONDS", "30")),
+)
+JOB_CLAIM_TTL_SECONDS = float(
+    os.getenv(
+        "JOB_CLAIM_TTL_SECONDS",
+        str(
+            max(
+                JOB_PROCESSING_TIMEOUT_SECONDS + JOB_CLAIM_EXPIRY_RESERVE_SECONDS,
+                300.0,
+            )
+        ),
+    )
+)
 JOB_CLAIM_HEARTBEAT_SECONDS = float(os.getenv("JOB_CLAIM_HEARTBEAT_SECONDS", "30"))
+JOB_CHILD_PROCESS_POLL_SECONDS = max(
+    0.01,
+    float(os.getenv("JOB_CHILD_PROCESS_POLL_SECONDS", "0.1")),
+)
+JOB_CHILD_TERMINATE_GRACE_SECONDS = max(
+    0.1,
+    float(os.getenv("JOB_CHILD_TERMINATE_GRACE_SECONDS", "2")),
+)
 JOB_SPOOL_BACKEND = os.getenv("JOB_SPOOL_BACKEND", "auto").strip().lower() or "auto"
-JOB_SPOOL_TTL_SECONDS = float(os.getenv("JOB_SPOOL_TTL_SECONDS", str(max(JOB_PROCESSING_TIMEOUT_SECONDS + 600.0, 1800.0))))
+JOB_SPOOL_EXPIRY_RESERVE_SECONDS = max(
+    60.0,
+    float(os.getenv("JOB_SPOOL_EXPIRY_RESERVE_SECONDS", "600")),
+)
+JOB_SPOOL_TTL_SECONDS = float(
+    os.getenv(
+        "JOB_SPOOL_TTL_SECONDS",
+        str(
+            max(
+                JOB_PROCESSING_TIMEOUT_SECONDS + JOB_SPOOL_EXPIRY_RESERVE_SECONDS,
+                1800.0,
+            )
+        ),
+    )
+)
 JOB_SPOOL_DIR = os.getenv("JOB_SPOOL_DIR", os.path.join(str(os.getcwd()), "tmp", "job_spool")).strip()
 JOB_SPOOL_SQLITE_PATH = os.getenv("JOB_SPOOL_SQLITE_PATH", str(os.path.join(str(os.getcwd()), ".job_spool.sqlite3"))).strip()
 JOB_SPOOL_REDIS_URL = os.getenv("JOB_SPOOL_REDIS_URL", os.getenv("REDIS_URL", "")).strip()
 JOB_SPOOL_NAMESPACE = os.getenv("JOB_SPOOL_NAMESPACE", f"kyclarity:spool:{RUNTIME_ENV or 'local'}").strip()
+JOB_SPOOL_SWEEP_INTERVAL_SECONDS = max(
+    1.0,
+    float(os.getenv("JOB_SPOOL_SWEEP_INTERVAL_SECONDS", "30")),
+)
+JOB_SPOOL_SWEEP_BATCH_SIZE = env_positive_int("JOB_SPOOL_SWEEP_BATCH_SIZE", 64)
+JOB_SPOOL_SWEEP_TIME_BUDGET_SECONDS = max(
+    0.01,
+    float(os.getenv("JOB_SPOOL_SWEEP_TIME_BUDGET_SECONDS", "0.25")),
+)
+JOB_WORKER_HOUSEKEEPING_MAX_AGE_SECONDS = max(
+    JOB_PROCESSING_TIMEOUT_SECONDS + (JOB_SPOOL_SWEEP_INTERVAL_SECONDS * 2.0),
+    float(os.getenv("JOB_WORKER_HOUSEKEEPING_MAX_AGE_SECONDS", "300")),
+)
+JOB_WORKER_HOUSEKEEPING_TTL_SECONDS = max(
+    JOB_WORKER_HOUSEKEEPING_MAX_AGE_SECONDS + JOB_SPOOL_SWEEP_INTERVAL_SECONDS,
+    float(os.getenv("JOB_WORKER_HOUSEKEEPING_TTL_SECONDS", "240")),
+)
+JOB_SPOOL_ORPHAN_GRACE_SECONDS = max(
+    1.0,
+    float(os.getenv("JOB_SPOOL_ORPHAN_GRACE_SECONDS", "60")),
+)
+JOB_SPOOL_MAX_FILES = env_positive_int("JOB_SPOOL_MAX_FILES", 20)
+JOB_SPOOL_MAX_TOTAL_BYTES = env_positive_int(
+    "JOB_SPOOL_MAX_TOTAL_BYTES",
+    50 * 1024 * 1024,
+)
+JOB_SPOOL_READ_CHUNK_BYTES = env_positive_int(
+    "JOB_SPOOL_READ_CHUNK_BYTES",
+    64 * 1024,
+)
 PRIVACY_STRICT_MINIMIZATION = env_flag("PRIVACY_STRICT_MINIMIZATION", IS_PRODUCTION_DEFAULT)
 PRIVACY_ENABLE_PSEUDONYMIZATION = env_flag("PRIVACY_ENABLE_PSEUDONYMIZATION", False)
 # Source filenames and local provenance metadata do not materially improve
@@ -137,9 +247,142 @@ AT_REGISTRY_RETRY_BACKOFF_SECONDS = float(os.getenv("AT_REGISTRY_RETRY_BACKOFF_S
 JOB_RETENTION_COMPLETED_SECONDS = float(os.getenv("JOB_RETENTION_COMPLETED_SECONDS", "900"))
 JOB_RETENTION_FAILED_SECONDS = float(os.getenv("JOB_RETENTION_FAILED_SECONDS", "300"))
 JOB_RETENTION_TIMED_OUT_SECONDS = float(os.getenv("JOB_RETENTION_TIMED_OUT_SECONDS", "300"))
+# These values are a wire-level v2 contract rather than deployment tuning.
+# Changing any of them requires a new protocol version so browser, Edge, API,
+# and durable stores cannot silently disagree about result recovery.
+JOB_PROTOCOL_VERSION = "v2"
+JOB_V2_MAX_PROCESSING_SECONDS = 900.0
+JOB_V2_MIN_SPOOL_VALIDITY_SECONDS = 1800.0
+JOB_V2_RETENTION_COMPLETED_SECONDS = 900.0
+JOB_V2_RETENTION_FAILED_SECONDS = 300.0
+JOB_V2_RETENTION_TIMED_OUT_SECONDS = 300.0
+JOB_CLIENT_REPLAY_WINDOW_SECONDS = 3300.0
+JOB_TOMBSTONE_OPERATIONAL_RESERVE_SECONDS = 900.0
+JOB_TOMBSTONE_TTL_SECONDS = 7200.0
+JOB_RESERVATION_LEASE_SECONDS = max(5.0, float(os.getenv("JOB_RESERVATION_LEASE_SECONDS", "30")))
 RETENTION_INCLUDE_EVIDENCE_TEXT = env_flag("RETENTION_INCLUDE_EVIDENCE_TEXT", False)
 RETENTION_INCLUDE_SOURCE_FILE = env_flag("RETENTION_INCLUDE_SOURCE_FILE", False)
 RETENTION_INCLUDE_LEGACY_IDS = env_flag("RETENTION_INCLUDE_LEGACY_IDS", False)
+
+
+def validate_job_runtime_configuration(*, worker_process: bool = False) -> None:
+    """Reject unsafe job-runtime topology before production accepts traffic.
+
+    Local development deliberately keeps lightweight embedded/SQLite options.
+    Production-like deployments must opt in to every shared component so a
+    missing variable can never silently turn a multi-instance deployment into
+    host-local execution or storage.
+    """
+
+    production_like = (
+        os.getenv("RENDER", "").strip().lower() == "true"
+        or os.getenv("ENV", "").strip().lower() in {"production", "staging"}
+    )
+    worker_enabled = env_flag("JOB_WORKER_ENABLED", True)
+    worker_mode = os.getenv("JOB_WORKER_MODE", "embedded").strip().lower() or "embedded"
+    runtime_backend = os.getenv("RUNTIME_STATE_BACKEND", "auto").strip().lower() or "auto"
+    runtime_redis_url = os.getenv(
+        "RUNTIME_STATE_REDIS_URL",
+        os.getenv("REDIS_URL", ""),
+    ).strip()
+    spool_backend = os.getenv("JOB_SPOOL_BACKEND", "auto").strip().lower() or "auto"
+    spool_redis_url = os.getenv(
+        "JOB_SPOOL_REDIS_URL",
+        os.getenv("REDIS_URL", ""),
+    ).strip()
+    try:
+        processing_timeout = float(
+            os.getenv("JOB_PROCESSING_TIMEOUT_SECONDS", "240")
+        )
+        spool_reserve = float(
+            os.getenv("JOB_SPOOL_EXPIRY_RESERVE_SECONDS", "600")
+        )
+        spool_ttl = float(
+            os.getenv(
+                "JOB_SPOOL_TTL_SECONDS",
+                str(max(processing_timeout + spool_reserve, 1800.0)),
+            )
+        )
+        claim_reserve = float(
+            os.getenv("JOB_CLAIM_EXPIRY_RESERVE_SECONDS", "30")
+        )
+        claim_ttl = float(
+            os.getenv(
+                "JOB_CLAIM_TTL_SECONDS",
+                str(max(processing_timeout + claim_reserve, 300.0)),
+            )
+        )
+        claim_heartbeat = float(
+            os.getenv("JOB_CLAIM_HEARTBEAT_SECONDS", "30")
+        )
+        redis_connect_timeout = float(
+            os.getenv("REDIS_SOCKET_CONNECT_TIMEOUT_SECONDS", "2")
+        )
+        redis_socket_timeout = float(
+            os.getenv("REDIS_SOCKET_TIMEOUT_SECONDS", "5")
+        )
+        worker_store_io_timeout = float(
+            os.getenv("JOB_WORKER_STORE_IO_TIMEOUT_SECONDS", "10")
+        )
+    except ValueError as exc:
+        raise RuntimeError("Production job spool retention settings are invalid.") from exc
+
+    if worker_process and worker_mode != "external":
+        raise RuntimeError(
+            "The dedicated job worker requires JOB_WORKER_MODE=external."
+        )
+    if not production_like:
+        return
+
+    if not worker_enabled or worker_mode != "external":
+        raise RuntimeError(
+            "Production job execution requires an enabled external worker."
+        )
+    if runtime_backend != "redis" or not runtime_redis_url:
+        raise RuntimeError(
+            "Production runtime state requires an explicitly configured Redis backend."
+        )
+    if spool_backend != "redis" or not spool_redis_url:
+        raise RuntimeError(
+            "Production job spooling requires an explicitly configured Redis backend."
+        )
+    numeric_values = (
+        processing_timeout,
+        spool_reserve,
+        spool_ttl,
+        claim_reserve,
+        claim_ttl,
+        claim_heartbeat,
+        redis_connect_timeout,
+        redis_socket_timeout,
+        worker_store_io_timeout,
+    )
+    if not all(math.isfinite(value) and value > 0 for value in numeric_values):
+        raise RuntimeError("Production job timing settings must be finite and positive.")
+    if spool_ttl <= processing_timeout + spool_reserve:
+        raise RuntimeError(
+            "Production job spool TTL must cover processing plus the claim/queue reserve."
+        )
+    if not 0 < claim_heartbeat < claim_ttl:
+        raise RuntimeError(
+            "Production claim heartbeat must be positive and shorter than the claim TTL."
+        )
+    if claim_ttl < processing_timeout + claim_reserve:
+        raise RuntimeError(
+            "Production claim TTL must cover processing plus the ownership-loss reserve."
+        )
+    if worker_store_io_timeout < max(redis_connect_timeout, redis_socket_timeout):
+        raise RuntimeError(
+            "Production worker store I/O timeout must cover the Redis socket timeouts."
+        )
+    if claim_heartbeat + worker_store_io_timeout >= claim_ttl:
+        raise RuntimeError(
+            "Production claim TTL must cover the heartbeat interval and bounded store I/O."
+        )
+    validate_job_protocol_v2_configuration(
+        processing_timeout_seconds=processing_timeout,
+        spool_ttl_seconds=spool_ttl,
+    )
 STRICT_LLM_MAX_SEGMENTS = int(os.getenv("STRICT_LLM_MAX_SEGMENTS", "4"))
 STRICT_LLM_MAX_CHARS = int(os.getenv("STRICT_LLM_MAX_CHARS", "6000"))
 EXTRACTION_CACHE_TTL_SECONDS = float(os.getenv("EXTRACTION_CACHE_TTL_SECONDS", "300"))
@@ -249,6 +492,17 @@ auth_client_ctx: ContextVar[str] = ContextVar("auth_client", default="-")
 registry_job_id_ctx: ContextVar[str] = ContextVar("registry_job_id", default="-")
 
 SENSITIVE_LOG_FIELD_NAMES = {
+    "job_id",
+    "job_ids",
+    "request_id",
+    "request_ids",
+    "client_id",
+    "client_ids",
+    "configured_client_ids",
+    "worker_id",
+    "worker_ids",
+    "reservation_token",
+    "concurrency_token",
     "evidence_text",
     "content",
     "input",
@@ -572,6 +826,88 @@ class ExtractionJob:
     spool_path: str | None = None
     claimed_by: str | None = None
     claim_expires_at: str | None = None
+    # A digest is the only retained representation of the ordered upload
+    # intent. Reservation fields are internal and disappear once dispatch is
+    # durably ready; none are part of the public response DTO.
+    intent_digest: str | None = None
+    reservation_token: str | None = None
+    reservation_expires_at: float | None = None
+    protocol_version: str | None = None
+
+
+def validate_job_protocol_v2_configuration(
+    *,
+    processing_timeout_seconds: float | None = None,
+    spool_ttl_seconds: float | None = None,
+) -> None:
+    """Fail closed when a deployment would violate the published v2 contract."""
+
+    fixed_values = (
+        JOB_PROTOCOL_VERSION == "v2",
+        JOB_V2_MAX_PROCESSING_SECONDS == 900.0,
+        JOB_V2_MIN_SPOOL_VALIDITY_SECONDS == 1800.0,
+        JOB_V2_RETENTION_COMPLETED_SECONDS == 900.0,
+        JOB_V2_RETENTION_FAILED_SECONDS == 300.0,
+        JOB_V2_RETENTION_TIMED_OUT_SECONDS == 300.0,
+        JOB_CLIENT_REPLAY_WINDOW_SECONDS == 3300.0,
+        JOB_TOMBSTONE_OPERATIONAL_RESERVE_SECONDS == 900.0,
+        JOB_TOMBSTONE_TTL_SECONDS == 7200.0,
+        MAX_UPLOAD_SIZE_BYTES == 10 * 1024 * 1024,
+        MAX_JOB_UPLOAD_FILES == 10,
+        MAX_JOB_UPLOAD_TOTAL_BYTES == 40 * 1024 * 1024,
+        MAX_JOB_UPLOAD_REQUEST_BYTES == 41 * 1024 * 1024,
+        JOB_UPLOAD_REQUEST_TIMEOUT_SECONDS == 120.0,
+    )
+    lifetime_is_safe = JOB_TOMBSTONE_TTL_SECONDS >= (
+        JOB_CLIENT_REPLAY_WINDOW_SECONDS + JOB_TOMBSTONE_OPERATIONAL_RESERVE_SECONDS
+    )
+    configured_processing = (
+        JOB_PROCESSING_TIMEOUT_SECONDS
+        if processing_timeout_seconds is None
+        else processing_timeout_seconds
+    )
+    configured_spool_ttl = (
+        JOB_SPOOL_TTL_SECONDS if spool_ttl_seconds is None else spool_ttl_seconds
+    )
+    timing_is_safe = (
+        math.isfinite(configured_processing)
+        and 0 < configured_processing <= JOB_V2_MAX_PROCESSING_SECONDS
+        and math.isfinite(configured_spool_ttl)
+        and configured_spool_ttl >= JOB_V2_MIN_SPOOL_VALIDITY_SECONDS
+    )
+    if not all(fixed_values) or not lifetime_is_safe or not timing_is_safe:
+        raise RuntimeError("Async job protocol v2 configuration is invalid.")
+
+
+def job_protocol_v2_readiness() -> dict[str, Any]:
+    """Return only public, non-sensitive constants needed by operators."""
+
+    try:
+        validate_job_protocol_v2_configuration()
+    except RuntimeError:
+        ready = False
+    else:
+        ready = True
+    return {
+        "ready": ready,
+        "protocol_version": JOB_PROTOCOL_VERSION,
+        "timing": {
+            "max_processing_seconds": JOB_V2_MAX_PROCESSING_SECONDS,
+            "minimum_spool_validity_seconds": JOB_V2_MIN_SPOOL_VALIDITY_SECONDS,
+            "configured_processing_seconds": JOB_PROCESSING_TIMEOUT_SECONDS,
+            "configured_spool_ttl_seconds": JOB_SPOOL_TTL_SECONDS,
+            "worker_store_io_timeout_seconds": JOB_WORKER_STORE_IO_TIMEOUT_SECONDS,
+            "redis_socket_connect_timeout_seconds": REDIS_SOCKET_CONNECT_TIMEOUT_SECONDS,
+            "redis_socket_timeout_seconds": REDIS_SOCKET_TIMEOUT_SECONDS,
+        },
+        "result_retention_seconds": {
+            "completed": JOB_V2_RETENTION_COMPLETED_SECONDS,
+            "failed": JOB_V2_RETENTION_FAILED_SECONDS,
+            "timed_out": JOB_V2_RETENTION_TIMED_OUT_SECONDS,
+            "interrupted": JOB_V2_RETENTION_FAILED_SECONDS,
+        },
+        "tombstone_retention_seconds": JOB_TOMBSTONE_TTL_SECONDS,
+    }
 
 
 @dataclass

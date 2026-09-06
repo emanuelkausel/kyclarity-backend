@@ -4,20 +4,25 @@ import logging
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from api.job_upload_limits import JOB_UPLOAD_TIMEOUT_DETAIL
 from domain.logging_utils import build_error_response, error_code_for_status, get_request_id_from_state, log_event
 from services.openai_service import UpstreamServiceError
 
 
-async def http_exception_handler(request: Request, exc: HTTPException):
+async def http_exception_handler(request: Request, exc: StarletteHTTPException):
     """Convert HTTP/service failures into one privacy-safe public error shape."""
 
     request_id = get_request_id_from_state(request)
-    status_code = exc.status_code
+    upload_timed_out = exc.detail == JOB_UPLOAD_TIMEOUT_DETAIL
+    status_code = 408 if upload_timed_out else exc.status_code
     if isinstance(exc, UpstreamServiceError):
         detail = "Upstream document processing failed."
     elif status_code >= 500:
         detail = "Internal server error."
+    elif upload_timed_out:
+        detail = JOB_UPLOAD_TIMEOUT_DETAIL
     else:
         detail = exc.detail if isinstance(exc.detail, str) else "Request failed."
     extra_error_fields = None
@@ -106,5 +111,6 @@ def register_error_handlers(app: FastAPI) -> None:
 
     app.add_exception_handler(Exception, unhandled_exception_handler)
     app.add_exception_handler(RequestValidationError, validation_exception_handler)
-    # HTTPException is registered last so the more specific handler wins.
+    app.add_exception_handler(StarletteHTTPException, http_exception_handler)
+    # FastAPI's subclass is registered explicitly for version compatibility.
     app.add_exception_handler(HTTPException, http_exception_handler)

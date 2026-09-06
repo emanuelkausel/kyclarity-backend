@@ -6,11 +6,13 @@ composed together.
 """
 
 import asyncio
+import hashlib
 import io
 import json
 import os
 import time
 import unittest
+import uuid
 from decimal import Decimal
 from datetime import datetime, timezone
 from pathlib import Path
@@ -109,7 +111,7 @@ async def fake_process_chunked_document_call(_segments):
     return await fake_llm_process_chunk(None)
 
 
-async def fake_extract_payload_from_uploads(_file_payloads):
+async def fake_extract_payload_from_uploads(_file_payloads, **_execution_options):
     provenance = {
         "source_document_id": "document_0001",
         "source_file": "synthetic.txt",
@@ -171,6 +173,37 @@ def make_noisy_png_bytes(width: int = 2400, height: int = 2400):
     image = Image.effect_noise((width, height), 100).convert("RGB")
     image.save(buffer, format="PNG")
     return buffer.getvalue()
+
+
+def make_job_contract_headers(
+    *,
+    correlation_id: str,
+    filename: str,
+    raw: bytes,
+    content_type: str,
+    api_key: str = "test-secret",
+) -> dict[str, str]:
+    job_id_bytes = bytearray(hashlib.sha256(correlation_id.encode("utf-8")).digest()[:16])
+    job_id_bytes[6] = (job_id_bytes[6] & 0x0F) | 0x40
+    job_id_bytes[8] = (job_id_bytes[8] & 0x3F) | 0x80
+    manifest = {
+        "version": 1,
+        "files": [{
+            "index": 0,
+            "name": filename,
+            "size": len(raw),
+            "type": content_type,
+            "sha256": hashlib.sha256(raw).hexdigest(),
+        }],
+    }
+    return {
+        "X-API-Key": api_key,
+        "X-Request-ID": correlation_id,
+        "X-Job-ID": str(uuid.UUID(bytes=bytes(job_id_bytes))),
+        "X-Upload-Intent-Digest": hashlib.sha256(
+            json.dumps(manifest, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        ).hexdigest(),
+    }
 
 
 class ExtractHardeningTests(unittest.TestCase):
@@ -286,6 +319,36 @@ class ExtractHardeningTests(unittest.TestCase):
             params=params,
             headers=self.base_headers if headers is None else headers,
             files=files if files is not None else {"files": ("test.txt", io.BytesIO(b"abc"), "text/plain")},
+        )
+
+    def create_job_v2(self, *, files=None, headers=None, params=None):
+        upload_files = files if files is not None else {
+            "files": ("test.txt", io.BytesIO(b"abc"), "text/plain")
+        }
+        request_headers = dict(self.base_headers if headers is None else headers)
+        correlation_id = request_headers.get("X-Request-ID") or str(uuid.uuid4())
+        request_headers.setdefault("X-Request-ID", correlation_id)
+        file_tuple = upload_files["files"]
+        filename, stream, content_type = file_tuple
+        position = stream.tell()
+        raw = stream.read()
+        stream.seek(position)
+        contract_headers = make_job_contract_headers(
+            correlation_id=correlation_id,
+            filename=filename,
+            raw=raw,
+            content_type=content_type,
+            api_key=request_headers.get("X-API-Key", "test-secret"),
+        )
+        request_headers.setdefault("X-Job-ID", contract_headers["X-Job-ID"])
+        request_headers.setdefault(
+            "X-Upload-Intent-Digest", contract_headers["X-Upload-Intent-Digest"]
+        )
+        return self.client.post(
+            "/v2/jobs",
+            params=params,
+            headers=request_headers,
+            files=upload_files,
         )
 
     def wait_for_job(self, job_id: str, *, headers=None, timeout_seconds: float = 1.0):
@@ -714,13 +777,39 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertIn("auth", payload)
         self.assertIn("configured_auth_modes", payload["auth"])
         self.assertIn("counters", payload["auth"])
+        self.assertEqual(payload["job_protocol"]["protocol_version"], "v2")
+        self.assertTrue(payload["job_protocol"]["ready"])
+        self.assertEqual(payload["job_protocol"]["result_retention_seconds"]["completed"], 900)
+        self.assertEqual(payload["job_protocol"]["tombstone_retention_seconds"], 7200)
+        self.assertEqual(
+            set(payload["job_worker"]),
+            {"configured", "active", "age_seconds", "status"},
+        )
+        self.assertFalse(payload["job_worker"]["configured"])
+        self.assertEqual(
+            set(payload["job_housekeeping"]),
+            {
+                "configured",
+                "active",
+                "last_success_age_seconds",
+                "last_completed_cycle",
+                "last_scanned",
+                "last_removed",
+                "backlog",
+                "status",
+            },
+        )
+        self.assertFalse(payload["job_housekeeping"]["configured"])
 
     def test_health_endpoint_forbids_non_admin_client(self):
         response = self.client.get("/health/upstreams", headers=self.base_headers)
         self.assert_error(response, 403, "http_error", "Forbidden: insufficient scope.")
 
     def test_create_job_returns_202_and_completed_result(self):
-        with patch.object(main, "extract_payload_from_uploads", fake_extract_payload_from_uploads):
+        with patch(
+            "services.job_worker.execute_job_extraction",
+            fake_extract_payload_from_uploads,
+        ):
             response = self.create_job(headers={"X-API-Key": "test-secret", "X-Request-ID": "job-req-1"})
             self.assertEqual(response.status_code, 202)
             payload = response.json()
@@ -732,6 +821,224 @@ class ExtractHardeningTests(unittest.TestCase):
             self.assertIn("entities", terminal_payload["result"])
             self.assertEqual(terminal_payload["request_id"], "job-req-1")
 
+    def test_create_job_requires_strict_caller_uuid_and_intent_digest_headers(self):
+        missing = self.client.post(
+            "/v2/jobs",
+            headers=self.base_headers,
+            files={"files": ("test.txt", io.BytesIO(b"abc"), "text/plain")},
+        )
+        self.assert_error(
+            missing,
+            400,
+            "invalid_job_identity",
+            "A canonical job UUID and upload intent digest are required.",
+        )
+
+        headers = make_job_contract_headers(
+            correlation_id="strict-contract",
+            filename="test.txt",
+            raw=b"abc",
+            content_type="text/plain",
+        )
+        headers["X-Job-ID"] = headers["X-Job-ID"].upper()
+        noncanonical = self.client.post(
+            "/v2/jobs",
+            headers=headers,
+            files={"files": ("test.txt", io.BytesIO(b"abc"), "text/plain")},
+        )
+        self.assert_error(
+            noncanonical,
+            400,
+            "invalid_job_identity",
+            "A canonical job UUID and upload intent digest are required.",
+        )
+        self.assertNotIn(headers["X-Job-ID"], noncanonical.text)
+
+        private_canary = "PRIVATE-CUSTOMER-CANARY"
+        malformed = self.client.post(
+            "/v2/jobs",
+            headers={
+                **self.base_headers,
+                "X-Job-ID": private_canary,
+                "X-Upload-Intent-Digest": private_canary,
+            },
+            files={"files": ("test.txt", io.BytesIO(b"abc"), "text/plain")},
+        )
+        self.assert_error(
+            malformed,
+            400,
+            "invalid_job_identity",
+            "A canonical job UUID and upload intent digest are required.",
+        )
+        self.assertNotIn(private_canary, malformed.text)
+
+    def test_create_job_returns_caller_uuid_and_rejects_conflicting_digest(self):
+        headers = make_job_contract_headers(
+            correlation_id="caller-owned-job",
+            filename="test.txt",
+            raw=b"abc",
+            content_type="text/plain",
+        )
+        with patch("services.job_handlers.JOB_WORKER_MODE", "external"):
+            accepted = self.client.post(
+                "/v2/jobs",
+                headers=headers,
+                files={"files": ("test.txt", io.BytesIO(b"abc"), "text/plain")},
+            )
+            self.assertEqual(accepted.status_code, 202)
+            self.assertEqual(accepted.json()["job_id"], headers["X-Job-ID"])
+            self.assertEqual(accepted.json()["protocol_version"], "v2")
+
+            conflicting_headers = dict(headers)
+            conflicting_headers["X-Upload-Intent-Digest"] = "cd" * 32
+            conflict = self.client.post(
+                "/v2/jobs",
+                headers=conflicting_headers,
+                files={"files": ("test.txt", io.BytesIO(b"different"), "text/plain")},
+            )
+        self.assertEqual(conflict.status_code, 409)
+        self.assertEqual(conflict.json()["error"]["code"], "idempotency_conflict")
+
+    def test_legacy_create_never_replays_or_reprocesses_v2_request_identity(self):
+        headers = make_job_contract_headers(
+            correlation_id="cross-version-request",
+            filename="test.txt",
+            raw=b"abc",
+            content_type="text/plain",
+        )
+        legacy_headers = {
+            "X-API-Key": headers["X-API-Key"],
+            "X-Request-ID": headers["X-Request-ID"],
+        }
+        with patch("services.job_handlers.JOB_WORKER_MODE", "external"):
+            accepted = self.client.post(
+                "/v2/jobs",
+                headers=headers,
+                files={"files": ("test.txt", io.BytesIO(b"abc"), "text/plain")},
+            )
+            self.assertEqual(accepted.status_code, 202)
+            job_id = accepted.json()["job_id"]
+            live_before = self.client.get(f"/v2/jobs/{job_id}", headers=self.base_headers)
+
+            live_conflict = self.create_job(headers=legacy_headers)
+            self.assertEqual(live_conflict.status_code, 409)
+            self.assertEqual(
+                live_conflict.json(),
+                {
+                    "error": {
+                        "code": "idempotency_conflict",
+                        "message": (
+                            "The request identity is already bound to an "
+                            "incompatible job protocol."
+                        ),
+                        "request_id": headers["X-Request-ID"],
+                        "retryable": False,
+                    }
+                },
+            )
+            self.assertEqual(
+                self.client.get(f"/v2/jobs/{job_id}", headers=self.base_headers).json(),
+                live_before.json(),
+            )
+
+            job = main._job_service_module.get_job(job_id)
+            self.assertIsNotNone(job)
+            main._job_service_module.update_job(
+                job,
+                status="completed",
+                result=asyncio.run(fake_extract_payload_from_uploads([])),
+            )
+            terminal_before = self.client.get(
+                f"/v2/jobs/{job_id}", headers=self.base_headers
+            )
+            terminal_conflict = self.create_job(
+                headers=legacy_headers,
+                params={"force_reprocess": "true"},
+            )
+
+        self.assertEqual(terminal_conflict.status_code, 409)
+        self.assertEqual(terminal_conflict.json(), live_conflict.json())
+        self.assertEqual(
+            self.client.get(f"/v2/jobs/{job_id}", headers=self.base_headers).json(),
+            terminal_before.json(),
+        )
+        self.assertNotIn(job_id, terminal_conflict.text)
+
+    def test_create_job_replay_ignores_rotated_correlation_but_request_index_stays_unique(self):
+        headers = make_job_contract_headers(
+            correlation_id="correlation-original",
+            filename="test.txt",
+            raw=b"abc",
+            content_type="text/plain",
+        )
+        with patch("services.job_handlers.JOB_WORKER_MODE", "external"):
+            accepted = self.client.post(
+                "/v2/jobs",
+                headers=headers,
+                files={"files": ("test.txt", io.BytesIO(b"abc"), "text/plain")},
+            )
+            self.assertEqual(accepted.status_code, 202)
+
+            mismatched_body = self.client.post(
+                "/v2/jobs",
+                headers=headers,
+                files={"files": ("test.txt", io.BytesIO(b"different"), "text/plain")},
+            )
+            self.assertEqual(mismatched_body.status_code, 409)
+            self.assertEqual(
+                mismatched_body.json()["error"]["code"],
+                "idempotency_conflict",
+            )
+            self.assertNotIn("different", mismatched_body.text)
+
+            replay_headers = dict(headers)
+            replay_headers["X-Request-ID"] = "correlation-retry"
+            replay = self.client.post(
+                "/v2/jobs",
+                headers=replay_headers,
+                files={"files": ("test.txt", io.BytesIO(b"abc"), "text/plain")},
+            )
+            self.assertEqual(replay.status_code, 200)
+            self.assertEqual(replay.json()["job_id"], accepted.json()["job_id"])
+            self.assertEqual(replay.json()["request_id"], "correlation-original")
+
+            second_job_headers = make_job_contract_headers(
+                correlation_id="correlation-second-job",
+                filename="test.txt",
+                raw=b"abc",
+                content_type="text/plain",
+            )
+            second_job = self.client.post(
+                "/v2/jobs",
+                headers=second_job_headers,
+                files={"files": ("test.txt", io.BytesIO(b"abc"), "text/plain")},
+            )
+            self.assertEqual(second_job.status_code, 202)
+
+            cross_index_headers = dict(headers)
+            cross_index_headers["X-Request-ID"] = "correlation-second-job"
+            cross_index_conflict = self.client.post(
+                "/v2/jobs",
+                headers=cross_index_headers,
+                files={"files": ("test.txt", io.BytesIO(b"abc"), "text/plain")},
+            )
+            self.assertEqual(cross_index_conflict.status_code, 409)
+            self.assertEqual(
+                cross_index_conflict.json()["error"]["code"],
+                "idempotency_conflict",
+            )
+
+            conflicting_headers = dict(headers)
+            conflicting_headers["X-Job-ID"] = "22222222-2222-4222-8222-222222222222"
+            conflict = self.client.post(
+                "/v2/jobs",
+                headers=conflicting_headers,
+                files={"files": ("test.txt", io.BytesIO(b"abc"), "text/plain")},
+            )
+
+        self.assertEqual(conflict.status_code, 409)
+        self.assertEqual(conflict.json()["error"]["code"], "idempotency_conflict")
+
     def test_create_job_accepts_chart_documents_for_async_processing(self):
         response = self.create_job(files={"files": ("IMFARR.png", io.BytesIO(make_png_bytes()), "image/png")})
         self.assertEqual(response.status_code, 202)
@@ -741,7 +1048,7 @@ class ExtractHardeningTests(unittest.TestCase):
     def test_create_job_reuses_existing_job_for_same_request_id(self):
         headers = {"X-API-Key": "test-secret", "X-Request-ID": "job-req-idempotent"}
         with patch.object(main, "extract_payload_from_uploads", fake_extract_payload_from_uploads):
-            with patch("services.job_handlers.extract_payload_from_uploads", fake_extract_payload_from_uploads):
+            with patch("services.job_worker.execute_job_extraction", fake_extract_payload_from_uploads):
                 first_response = self.create_job(headers=headers)
                 self.assertEqual(first_response.status_code, 202)
                 first_payload = first_response.json()
@@ -773,7 +1080,7 @@ class ExtractHardeningTests(unittest.TestCase):
             "CURRENT_POSTPROCESS_VERSION": "test-version-v2",
         }
         with patch.object(main, "extract_payload_from_uploads", fake_extract_payload_from_uploads):
-            with patch("services.job_handlers.extract_payload_from_uploads", fake_extract_payload_from_uploads):
+            with patch("services.job_worker.execute_job_extraction", fake_extract_payload_from_uploads):
                 with patch.multiple(main._job_service_module, **version_kwargs_v1):
                     first_response = self.create_job(headers=headers)
                     self.assertEqual(first_response.status_code, 202)
@@ -791,7 +1098,7 @@ class ExtractHardeningTests(unittest.TestCase):
     def test_create_job_force_reprocess_bypasses_compatible_reuse(self):
         headers = {"X-API-Key": "test-secret", "X-Request-ID": "job-req-force"}
         with patch.object(main, "extract_payload_from_uploads", fake_extract_payload_from_uploads):
-            with patch("services.job_handlers.extract_payload_from_uploads", fake_extract_payload_from_uploads):
+            with patch("services.job_worker.execute_job_extraction", fake_extract_payload_from_uploads):
                 first_response = self.create_job(headers=headers)
                 self.assertEqual(first_response.status_code, 202)
                 first_payload = first_response.json()
@@ -828,10 +1135,10 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertEqual(response.status_code, 404)
 
     def test_job_failure_persists_failed_status(self):
-        async def boom(_file_payloads):
+        async def boom(_file_payloads, **_execution_options):
             raise RuntimeError("worker exploded; Document number X1234567; P<AUTSECRET<<<<<<<<")
 
-        with patch.object(main, "extract_payload_from_uploads", boom):
+        with patch("services.job_worker.execute_job_extraction", boom):
             response = self.create_job(headers={"X-API-Key": "test-secret", "X-Request-ID": "job-req-failed"})
             terminal_payload = self.wait_for_job(response.json()["job_id"])
 
@@ -844,10 +1151,10 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertNotIn("X1234567", json.dumps(terminal_payload["last_error"]))
 
     def test_job_timeout_persists_timed_out_status(self):
-        async def very_slow(_file_payloads):
+        async def very_slow(_file_payloads, **_execution_options):
             raise asyncio.TimeoutError()
 
-        with patch.object(main, "extract_payload_from_uploads", very_slow):
+        with patch("services.job_worker.execute_job_extraction", very_slow):
             response = self.create_job(headers={"X-API-Key": "test-secret", "X-Request-ID": "job-req-timeout"})
             self.assertEqual(response.status_code, 202)
             terminal_payload = self.wait_for_job(response.json()["job_id"])
@@ -856,10 +1163,10 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertEqual(terminal_payload["last_error"]["type"], "timeout")
 
     def test_job_http_timeout_persists_timed_out_status(self):
-        async def upstream_timeout(_file_payloads):
+        async def upstream_timeout(_file_payloads, **_execution_options):
             raise main.HTTPException(status_code=504, detail="Upstream timed out.")
 
-        with patch.object(main, "extract_payload_from_uploads", upstream_timeout):
+        with patch("services.job_worker.execute_job_extraction", upstream_timeout):
             response = self.create_job(headers={"X-API-Key": "test-secret", "X-Request-ID": "job-req-http-timeout"})
             terminal_payload = self.wait_for_job(response.json()["job_id"])
 
@@ -1005,7 +1312,10 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assert_error(second, 429, "rate_limited", "Rate limit exceeded.")
 
     def test_jobs_are_isolated_per_client(self):
-        with patch.object(main, "extract_payload_from_uploads", fake_extract_payload_from_uploads):
+        with patch(
+            "services.job_worker.execute_job_extraction",
+            fake_extract_payload_from_uploads,
+        ):
             response = self.create_job(headers={"X-API-Key": "test-secret", "X-Request-ID": "job-req-owned"})
             self.assertEqual(response.status_code, 202)
             job_id = response.json()["job_id"]

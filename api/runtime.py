@@ -14,7 +14,7 @@ import uuid
 
 from starlette.middleware.base import BaseHTTPMiddleware
 
-from config.runtime import OPENAI_MODEL, OPENAI_SERVICE_TIER, REQUEST_ID_HEADER, auth_client_ctx, request_id_ctx, request_method_ctx, request_path_ctx
+from config.runtime import OPENAI_MODEL, OPENAI_SERVICE_TIER, REQUEST_ID_HEADER, auth_client_ctx, request_id_ctx, request_method_ctx, request_path_ctx, validate_job_runtime_configuration
 from domain.logging_utils import log_event
 from services.auth_service import validate_auth_configuration
 from services.job_service import purge_expired_jobs, reconcile_incomplete_jobs
@@ -27,6 +27,13 @@ _PUBLIC_REQUEST_ID = re.compile(r"[A-Za-z0-9_.:\-]{1,160}\Z")
 
 def validate_runtime_configuration() -> None:
     """Validate startup-time operational configuration with privacy-safe logging."""
+
+    try:
+        validate_job_runtime_configuration()
+    except RuntimeError as exc:
+        message = str(exc)
+        log_event(logging.CRITICAL, message, step="startup", status="failed")
+        raise
 
     try:
         validate_auth_configuration()

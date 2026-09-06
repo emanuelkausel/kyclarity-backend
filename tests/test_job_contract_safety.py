@@ -151,7 +151,7 @@ class JobContractSafetyTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('"stacktrace"', serialized_log)
 
     async def test_embedded_worker_never_logs_raw_exception_traceback(self) -> None:
-        job = _job(status="queued")
+        job = _job(status="processing")
         log_stream = io.StringIO()
         handler = logging.StreamHandler(log_stream)
         handler.setFormatter(logging_utils.JsonFormatter())
@@ -169,9 +169,13 @@ class JobContractSafetyTests(unittest.IsolatedAsyncioTestCase):
         ), patch.object(logging_utils.logger, "handlers", [handler]), patch(
             "services.job_worker.get_job", return_value=job
         ), patch(
+            "services.job_worker.extend_job_spool_retention", return_value=True
+        ), patch(
             "services.job_worker.load_job_spool",
             return_value=[UploadedFilePayload("synthetic.pdf", "application/pdf", b"pdf")],
-        ), patch("services.job_handlers.execute_job_extraction", new=fail_extraction), patch(
+        ), patch(
+            "services.job_worker.extend_job_claim", return_value=True
+        ), patch("services.job_worker.execute_job_extraction", new=fail_extraction), patch(
             "services.job_worker.update_job", side_effect=record_update
         ), patch("services.job_worker.purge_job_spool"), patch(
             "services.job_worker.release_job_claim"

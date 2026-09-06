@@ -11,11 +11,20 @@ from typing import Any
 
 from fastapi import HTTPException, UploadFile
 
-from config.runtime import HEALTH_DETAILS_ENABLED, UPSTREAM_CIRCUIT_OPEN_SECONDS, UPSTREAM_FAILURE_THRESHOLD
+from config.runtime import (
+    HEALTH_DETAILS_ENABLED,
+    UPSTREAM_CIRCUIT_OPEN_SECONDS,
+    UPSTREAM_FAILURE_THRESHOLD,
+    job_protocol_v2_readiness,
+)
 from schemas import FinalUBOResult
 from services.auth_service import get_auth_observability_snapshot
 from services.extraction_service import process_single_document_call
 from services.ingestion_service import route_uploaded_file
+from services.job_worker_readiness import (
+    get_job_worker_housekeeping_snapshot,
+    get_job_worker_readiness_snapshot,
+)
 from services.openai_service import upstream_health_state
 from services.postprocess_service import build_response_payload, post_process_final_output
 from services.routing_service import operational_class_for_document_class, split_plan_for_operational_classes
@@ -48,10 +57,30 @@ def upstream_health() -> dict[str, Any]:
                 "last_failure_at": openai_state.get("last_failure_at"),
             }
         )
+    job_protocol = job_protocol_v2_readiness()
+    job_worker = get_job_worker_readiness_snapshot()
+    job_housekeeping = get_job_worker_housekeeping_snapshot()
+    worker_ready = not job_worker["configured"] or job_worker["active"]
+    housekeeping_ready = not job_housekeeping["configured"] or (
+        job_housekeeping["active"] and job_housekeeping["backlog"] is False
+    )
     return {
-        "status": "ok" if configured and not circuit_open else "degraded",
+        "status": (
+            "ok"
+            if (
+                configured
+                and not circuit_open
+                and job_protocol["ready"]
+                and worker_ready
+                and housekeeping_ready
+            )
+            else "degraded"
+        ),
         "upstreams": {"openai": public_state},
         "auth": get_auth_observability_snapshot(),
+        "job_protocol": job_protocol,
+        "job_worker": job_worker,
+        "job_housekeeping": job_housekeeping,
     }
 
 

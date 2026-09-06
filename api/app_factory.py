@@ -10,6 +10,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from api.error_handlers import register_error_handlers
+from api.job_upload_limits import JobUploadLimitsMiddleware
 from api.runtime import RequestContextMiddleware, startup_event
 from api.routes_extract import router as extract_router
 from api.routes_health import router as health_router
@@ -70,6 +71,7 @@ def create_app() -> FastAPI:
 
     app = FastAPI(title="KYClarity Ultra-Fast KYC Backend", lifespan=app_lifespan)
     app.add_middleware(RequestContextMiddleware)
+    app.add_middleware(JobUploadLimitsMiddleware)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"] if CORS_ALLOW_ALL else ALLOWED_CORS_ORIGINS,

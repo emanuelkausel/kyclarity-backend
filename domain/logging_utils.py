@@ -14,12 +14,23 @@ from config.runtime import (
     LOG_STACKTRACES,
     OPENAI_MODEL,
     PUBLIC_ERROR_INCLUDE_DETAILS,
-    auth_client_ctx,
     request_id_ctx,
     request_method_ctx,
     request_path_ctx,
 )
 from domain.privacy import sanitize_text_for_logs, sanitize_value_for_logging
+
+_DYNAMIC_JOB_ROUTE = re.compile(r"^(/(?:v2/)?jobs)/[^/?#]+$")
+
+
+def _safe_log_route(value: Any) -> str:
+    """Project request paths without serializing dynamic job identifiers."""
+
+    route = str(value or "-")
+    match = _DYNAMIC_JOB_ROUTE.fullmatch(route)
+    if match:
+        return f"{match.group(1)}/{{job_id}}"
+    return sanitize_text_for_logs(route)
 
 
 class JsonFormatter(logging.Formatter):
@@ -28,10 +39,14 @@ class JsonFormatter(logging.Formatter):
             "timestamp": self.formatTime(record, "%Y-%m-%dT%H:%M:%S%z"),
             "level": record.levelname,
             "logger": record.name,
-            "request_id": getattr(record, "request_id", request_id_ctx.get()),
-            "client_id": getattr(record, "client_id", auth_client_ctx.get()),
+            # Correlation and caller identifiers remain available on the HTTP
+            # protocol but never enter the log serialization boundary.
+            "request_id": "-",
+            "client_id": "-",
             "method": getattr(record, "method", request_method_ctx.get()),
-            "route": getattr(record, "route", request_path_ctx.get()),
+            "route": _safe_log_route(
+                getattr(record, "route", request_path_ctx.get())
+            ),
             "step": getattr(record, "step", "app"),
             "status": getattr(record, "status", "unknown"),
             "message": sanitize_text_for_logs(record.getMessage()),
@@ -79,6 +94,7 @@ _PUBLIC_ERROR_MESSAGES = {
     "upstream_error": "Upstream document processing failed.",
     "upstream_unavailable": "Upstream document processing is unavailable.",
     "upstream_timeout": "Upstream document processing timed out.",
+    "request_timeout": "The upload request deadline was exceeded.",
     "http_error": "Request failed.",
     "processing_error": "Document processing failed.",
     "processing_interrupted": "Processing was interrupted before completion.",
@@ -100,6 +116,7 @@ _SAFE_PUBLIC_MESSAGES = frozenset(
         "No extractable content found in uploaded files.",
         "No processable document content found.",
         "Document processing timed out.",
+        "The upload request deadline was exceeded.",
         "Identity-document debug extraction stages are disabled.",
         "Unsupported debug stage.",
         "Invalid or missing credential.",
@@ -342,10 +359,16 @@ def log_event(
     exc_info: Any = None,
 ) -> None:
     extra = {
-        "request_id": request_id or getattr(getattr(request, "state", None), "request_id", None) or request_id_ctx.get(),
-        "client_id": client_id or getattr(getattr(getattr(request, "state", None), "auth_principal", None), "client_id", None) or auth_client_ctx.get(),
+        # Do not attach raw identifiers to LogRecord objects: alternate handlers
+        # must be as closed as the default JSON formatter.
+        "request_id": "-",
+        "client_id": "-",
         "method": method or getattr(request, "method", None) or request_method_ctx.get(),
-        "route": route or getattr(getattr(request, "url", None), "path", None) or request_path_ctx.get(),
+        "route": _safe_log_route(
+            route
+            or getattr(getattr(request, "url", None), "path", None)
+            or request_path_ctx.get()
+        ),
         "step": step,
         "status": status,
         "error_type": error_type,
@@ -413,6 +436,7 @@ def error_code_for_status(status_code: int) -> str:
         409: "conflict",
         413: "payload_too_large",
         415: "unsupported_media_type",
+        408: "request_timeout",
         422: "validation_error",
         429: "rate_limited",
         500: "internal_server_error",

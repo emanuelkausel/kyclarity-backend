@@ -207,8 +207,8 @@ class RuntimeStateStoreTests(unittest.TestCase):
         self.assertIsNotNone(released)
         self.assertIsNone(released.claimed_by)
 
-    def test_reconcile_incomplete_jobs_requeues_when_spool_exists(self):
-        self._install_store()
+    def test_reconcile_leaves_processing_for_atomic_worker_reclaim(self):
+        store = self._install_store()
         with patch.dict(
             os.environ,
             {
@@ -239,12 +239,18 @@ class RuntimeStateStoreTests(unittest.TestCase):
             )
 
             reconciled = reconcile_incomplete_jobs()
-            self.assertEqual(reconciled, 1)
+            self.assertEqual(reconciled, 0)
             reloaded_job = get_job("job-requeue")
             self.assertIsNotNone(reloaded_job)
-            self.assertEqual(reloaded_job.status, "queued")
-            self.assertIsNone(reloaded_job.claimed_by)
+            self.assertEqual(reloaded_job.status, "processing")
+            self.assertEqual(reloaded_job.claimed_by, "worker-1")
             self.assertTrue(spool_module.job_spool_exists(spool_ref))
+
+            reclaimed = store.claim_next_job(
+                worker_id="worker-after-restart",
+                claim_ttl_seconds=60,
+            )
+            self.assertEqual(reclaimed["claimed_by"], "worker-after-restart")
 
     def test_sqlite_job_spool_roundtrip(self):
         with patch.dict(
@@ -288,7 +294,7 @@ class RuntimeStateStoreTests(unittest.TestCase):
         self.assertEqual(exc_info.exception.status_code, 503)
         self.assertEqual(exc_info.exception.detail, "Runtime state backend unavailable.")
 
-    def test_reconcile_incomplete_jobs_marks_active_jobs_interrupted_after_reload(self):
+    def test_reconcile_leaves_queued_job_and_concurrency_slot_for_atomic_worker(self):
         self._install_store()
         create_job(
             ExtractionJob(
@@ -307,8 +313,8 @@ class RuntimeStateStoreTests(unittest.TestCase):
         self._install_store()
 
         reconciled = reconcile_incomplete_jobs()
-        self.assertEqual(reconciled, 1)
+        self.assertEqual(reconciled, 0)
         reloaded_job = get_job("job-active")
         self.assertIsNotNone(reloaded_job)
-        self.assertEqual(reloaded_job.status, "interrupted")
-        self.assertEqual(reloaded_job.last_error["type"], "interrupted")
+        self.assertEqual(reloaded_job.status, "queued")
+        self.assertEqual(reloaded_job.concurrency_token, "slot-1")

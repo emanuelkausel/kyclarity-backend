@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from datetime import datetime, timezone
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -1333,3 +1334,66 @@ class JobStatusResponse(BaseModel):
         if self.status == "failed" and self.error is None and self.last_error is None:
             raise ValueError("failed jobs require a safe error state")
         return self
+
+
+class JobStatusV2Response(JobStatusResponse):
+    """Live job state for the explicit caller-owned v2 protocol."""
+
+    protocol_version: Literal["v2"]
+
+
+class JobResultExpiredResponse(BaseModel):
+    """Closed v2 terminal identity returned after result retention ends."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    job_id: str
+    request_id: str
+    status: Literal["completed", "failed", "timed_out", "interrupted"]
+    terminal_at: str
+    result_expires_at: str
+    tombstone_expires_at: str
+    protocol_version: Literal["v2"]
+    error: SafeJobError
+
+    @model_validator(mode="after")
+    def validate_expiry_marker(self) -> "JobResultExpiredResponse":
+        from config.runtime import (
+            JOB_TOMBSTONE_TTL_SECONDS,
+            JOB_V2_RETENTION_COMPLETED_SECONDS,
+            JOB_V2_RETENTION_FAILED_SECONDS,
+            JOB_V2_RETENTION_TIMED_OUT_SECONDS,
+        )
+
+        if self.error.code != "job_result_expired" or self.error.retryable is not False:
+            raise ValueError("expired jobs require the stable non-retryable marker")
+        if self.error.request_id != self.request_id:
+            raise ValueError("expired jobs require the original request correlation")
+        try:
+            terminal_at = datetime.fromisoformat(self.terminal_at)
+            result_expires_at = datetime.fromisoformat(self.result_expires_at)
+            tombstone_expires_at = datetime.fromisoformat(self.tombstone_expires_at)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("expired jobs require valid lifecycle timestamps") from exc
+        timestamps = (terminal_at, result_expires_at, tombstone_expires_at)
+        if any(value.tzinfo is None or value.utcoffset() != timezone.utc.utcoffset(value) for value in timestamps):
+            raise ValueError("expired job timestamps must be UTC")
+        expected_result_ttl = {
+            "completed": JOB_V2_RETENTION_COMPLETED_SECONDS,
+            "failed": JOB_V2_RETENTION_FAILED_SECONDS,
+            "timed_out": JOB_V2_RETENTION_TIMED_OUT_SECONDS,
+            "interrupted": JOB_V2_RETENTION_FAILED_SECONDS,
+        }[self.status]
+        if abs((result_expires_at - terminal_at).total_seconds() - expected_result_ttl) > 0.001:
+            raise ValueError("expired job result lifetime violates protocol v2")
+        if abs((tombstone_expires_at - terminal_at).total_seconds() - JOB_TOMBSTONE_TTL_SECONDS) > 0.001:
+            raise ValueError("expired job tombstone lifetime violates protocol v2")
+        return self
+
+
+class JobProtocolErrorResponse(BaseModel):
+    """Closed envelope for idempotency and reservation protocol errors."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    error: SafeJobError

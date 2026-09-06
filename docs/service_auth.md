@@ -46,6 +46,9 @@ Request controls:
 - Optional per-client daily quotas
 - Per-client concurrent job cap on `/jobs`
 - `429` responses are used for rate, quota, and concurrency limits
+- Exact replays resolve the durable job reservation before taking a new
+  concurrent-job slot, so the per-client cap cannot create or replace a job
+  identity that was already accepted.
 
 Debug/admin hardening:
 - `/debug/pipeline` requires `debug:read`
@@ -80,10 +83,15 @@ Rotation / revocation workflow:
 5. Disable or remove the old credential entry
 
 Privacy-safe audit logging:
-- Logs include request ID, client ID, route, auth outcome, response status, and coarse control details
-- Logs must not include API keys, uploaded content, prompts, extracted entities, addresses, IDs, or raw document text
+- Logs include only a normalized route template, auth outcome, response status,
+  and coarse control details. Request/client fields are fixed `-` sentinels;
+  dynamic job route segments and UUIDs are redacted.
+- Logs must not include request, client, job, or worker IDs, API keys, uploaded
+  content, prompts, extracted entities, addresses, or raw document text.
 
-Current limitation:
-- Rate limits, quotas, and concurrent job tracking are in-memory and therefore single-instance only
-- Multi-instance deployments need shared state before limits become globally authoritative
+Runtime-state boundary:
+- Rate limits, quotas, concurrency slots, job identities, and tombstones use
+  the configured durable runtime store.
+- Redis makes these controls authoritative across service instances. SQLite is
+  appropriate only where every process shares the same database file.
 - Transitional legacy code still exists for explicit non-production or break-glass usage, but production should operate with scoped credentials only

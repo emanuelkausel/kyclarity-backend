@@ -9,7 +9,7 @@ store itself.
 from __future__ import annotations
 
 from collections.abc import MutableMapping
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import datetime, timezone
 from typing import Any, Iterator
 
@@ -21,14 +21,16 @@ from config.runtime import (
     CURRENT_RESPONSE_SCHEMA_VERSION,
     CURRENT_RESULT_VERSION,
     ExtractionJob,
+    JOB_PROTOCOL_VERSION,
     RETENTION_INCLUDE_EVIDENCE_TEXT,
     RETENTION_INCLUDE_LEGACY_IDS,
     RETENTION_INCLUDE_SOURCE_FILE,
 )
 from domain.logging_utils import project_public_job_error
-from services.job_spool_service import job_spool_exists
 from services.runtime_state_store import get_runtime_state_store
+from services.runtime_state_store import JobReservationDecision
 
+JOB_STATUS_RESERVING = "reserving"
 JOB_STATUS_QUEUED = "queued"
 JOB_STATUS_PROCESSING = "processing"
 JOB_STATUS_COMPLETED = "completed"
@@ -43,10 +45,16 @@ TERMINAL_JOB_STATUSES = {
     JOB_STATUS_INTERRUPTED,
 }
 ACTIVE_JOB_STATUSES = {
+    JOB_STATUS_RESERVING,
     JOB_STATUS_QUEUED,
     JOB_STATUS_PROCESSING,
 }
 ALLOWED_JOB_TRANSITIONS = {
+    JOB_STATUS_RESERVING: {
+        JOB_STATUS_QUEUED,
+        JOB_STATUS_FAILED,
+        JOB_STATUS_INTERRUPTED,
+    },
     JOB_STATUS_QUEUED: {
         JOB_STATUS_PROCESSING,
         JOB_STATUS_COMPLETED,
@@ -100,38 +108,16 @@ def validate_job_transition(current_status: str, next_status: str) -> None:
 
 
 def reconcile_incomplete_jobs() -> int:
-    """Requeue interrupted jobs when their short-lived spool is still present."""
+    """Leave active records for the store's atomic reservation/claim paths.
 
-    reconciled = 0
-    for job in list(iter_active_jobs()):
-        if job.status not in ACTIVE_JOB_STATUSES:
-            continue
-        if job.spool_path and job_spool_exists(job.spool_path):
-            job.status = JOB_STATUS_QUEUED
-            job.updated_at = utc_now_iso()
-            job.claimed_by = None
-            job.claim_expires_at = None
-            persist_job(job)
-        else:
-            update_job(
-                job,
-                status=JOB_STATUS_INTERRUPTED,
-                last_error={
-                    "code": "processing_interrupted",
-                    "message": "Processing was interrupted before completion.",
-                    "stage": "pipeline",
-                    "type": "interrupted",
-                    "details": "The worker stopped before the job completed and the job spool was unavailable.",
-                    "failure_category": "runtime_interruption",
-                    "retryable": True,
-                },
-            )
-        if job.concurrency_token:
-            from services.auth_service import release_concurrent_job_slot
+    Startup can overlap a live API or worker process. Rewriting even a queued
+    snapshot here could race a claim and revoke its owner or concurrency slot.
+    Abandoned reservations are taken over by ``reserve_job`` after their lease;
+    queued and stale-processing jobs are handled by ``claim_next_job``. A worker
+    that finds no spool then records the terminal failure through owner CAS.
+    """
 
-            release_concurrent_job_slot(client_id=job.client_id, token=job.concurrency_token)
-        reconciled += 1
-    return reconciled
+    return 0
 
 
 def sanitized_job_error_payload(error_payload: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -275,13 +261,25 @@ def job_is_compatible_with_current_runtime(job: ExtractionJob | None) -> bool:
     )
 
 
-def serialize_job(job: ExtractionJob) -> dict[str, Any]:
-    from api.response_schemas import JobStatusResponse
+def serialize_job(
+    job: ExtractionJob,
+    *,
+    protocol_version: str | None = None,
+) -> dict[str, Any]:
+    """Serialize through either the unchanged legacy DTO or the explicit v2 DTO."""
+
+    from api.response_schemas import JobStatusResponse, JobStatusV2Response
+
+    if protocol_version is not None and (
+        protocol_version != JOB_PROTOCOL_VERSION
+        or job.protocol_version != JOB_PROTOCOL_VERSION
+    ):
+        raise ValueError("Job protocol version mismatch.")
 
     payload = {
         "job_id": job.job_id,
         "request_id": job.request_id,
-        "status": job.status,
+        "status": JOB_STATUS_QUEUED if job.status == JOB_STATUS_RESERVING else job.status,
         "created_at": job.created_at,
         "updated_at": job.updated_at,
         "files": job.files,
@@ -296,6 +294,8 @@ def serialize_job(job: ExtractionJob) -> dict[str, Any]:
         "postprocess_version": job.postprocess_version,
         "git_sha": job.git_sha,
     }
+    if protocol_version is not None:
+        payload["protocol_version"] = protocol_version
     projected_result: dict[str, Any] | None = None
     incompatible_result = False
     if job.result is not None:
@@ -329,7 +329,8 @@ def serialize_job(job: ExtractionJob) -> dict[str, Any]:
         )
         payload["error"] = sanitized_error
         payload["last_error"] = sanitized_error
-    return JobStatusResponse.model_validate(payload).model_dump(
+    response_model = JobStatusV2Response if protocol_version is not None else JobStatusResponse
+    return response_model.model_validate(payload).model_dump(
         mode="json",
         by_alias=True,
         exclude_none=True,
@@ -362,6 +363,10 @@ def job_from_payload(payload: dict[str, Any]) -> ExtractionJob:
         spool_path=payload.get("spool_path"),
         claimed_by=payload.get("claimed_by"),
         claim_expires_at=payload.get("claim_expires_at"),
+        intent_digest=payload.get("intent_digest"),
+        reservation_token=payload.get("reservation_token"),
+        reservation_expires_at=payload.get("reservation_expires_at"),
+        protocol_version=payload.get("protocol_version"),
     )
 
 
@@ -396,6 +401,29 @@ def create_job(job: ExtractionJob) -> ExtractionJob:
     return job
 
 
+def reserve_job(job: ExtractionJob, *, lease_seconds: float) -> JobReservationDecision:
+    """Atomically bind one caller job UUID and digest before upload handling."""
+
+    _remember_job_client(job.client_id)
+    return get_runtime_state_store().reserve_job(asdict(job), lease_seconds=lease_seconds)
+
+
+def activate_job_reservation(job: ExtractionJob, *, reservation_token: str) -> bool:
+    return get_runtime_state_store().activate_job_reservation(
+        asdict(job), reservation_token=reservation_token
+    )
+
+
+def release_job_reservation(*, job_id: str, reservation_token: str) -> None:
+    get_runtime_state_store().release_job_reservation(
+        job_id=job_id, reservation_token=reservation_token
+    )
+
+
+def get_job_tombstone(job_id: str) -> dict[str, Any] | None:
+    return get_runtime_state_store().job_get_tombstone(job_id)
+
+
 def delete_job(job_id: str) -> None:
     get_runtime_state_store().job_delete(job_id)
 
@@ -421,7 +449,8 @@ def update_job(
     error: dict[str, Any] | None = None,
     last_error: dict[str, Any] | None = None,
     retry_count: int | None = None,
-) -> ExtractionJob:
+    expected_claimed_by: str | None = None,
+) -> ExtractionJob | None:
     # Validate and allowlist-project before mutating the in-memory job state.
     # This makes persistence itself a public DTO boundary rather than relying
     # on response serialization to remove unknown fields later.
@@ -443,6 +472,13 @@ def update_job(
         and job.last_error is None
     ):
         raise ValueError("Failed extraction jobs require a safe error payload.")
+    if expected_claimed_by is not None:
+        if prospective_status not in TERMINAL_JOB_STATUSES:
+            raise ValueError("Claim-owner persistence requires a terminal job status.")
+        # A worker that lost its lease must not mutate even its local snapshot to
+        # a terminal state. Keeping a copy also prevents a failed store CAS from
+        # being misclassified as a subsequent extraction failure.
+        job = replace(job)
     now_iso = utc_now_iso()
     if status:
         validate_job_transition(job.status, status)
@@ -466,10 +502,20 @@ def update_job(
         job.retry_count = retry_count
     if job.status == JOB_STATUS_PROCESSING and job.started_at is None:
         job.started_at = now_iso
-    if job.status == JOB_STATUS_COMPLETED:
+    if job.status == JOB_STATUS_COMPLETED and job.completed_at is None:
         job.completed_at = now_iso
-    elif job.status in {JOB_STATUS_FAILED, JOB_STATUS_TIMED_OUT, JOB_STATUS_INTERRUPTED}:
+    elif (
+        job.status in {JOB_STATUS_FAILED, JOB_STATUS_TIMED_OUT, JOB_STATUS_INTERRUPTED}
+        and job.failed_at is None
+    ):
         job.failed_at = now_iso
+    if expected_claimed_by is not None:
+        _remember_job_client(job.client_id)
+        persisted = get_runtime_state_store().job_update_terminal_if_claim_owner(
+            asdict(job),
+            worker_id=expected_claimed_by,
+        )
+        return job if persisted else None
     return persist_job(job)
 
 
