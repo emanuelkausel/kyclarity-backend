@@ -7,10 +7,13 @@ privacy decisions and graph truth maintenance stay deterministic and auditable.
 from __future__ import annotations
 
 import hashlib
+import hmac
 import logging
 import re
+import secrets
 import unicodedata
 from collections import defaultdict
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -28,9 +31,7 @@ from domain.deduplication import (
 from domain.entity_utils import (
     derive_share_capital_from_contributions,
     ensure_address_entities,
-    extract_embedded_date,
     person_birth_token,
-    slugify_identifier,
 )
 from domain.logging_utils import log_event
 from domain.normalization import (
@@ -42,7 +43,7 @@ from domain.normalization import (
 from domain.reference_resolution import build_entity_alias_index, resolve_entity_reference, resolve_entity_reference_detailed
 from domain.target_resolution import TargetResolutionResult, resolve_target_entity, resolve_target_entity_detailed
 from parsers import share_capital as share_capital_parser
-from parsers.corporate_sections import parse_liechtenstein_ownerships
+from parsers.corporate_sections import is_formation_document, parse_liechtenstein_ownerships
 from schemas import Entity, FinalUBOResult, Relationship, UBOAnalysis
 from services.parser_service import (
     build_parser_entity,
@@ -268,6 +269,20 @@ def _public_status_details(
         value = value.model_dump(mode="json")
     if not isinstance(value, dict):
         return None
+
+    def public_event_date(raw_value: Any) -> str | None:
+        """Normalize supported documentary dates and reject ambiguous values."""
+
+        if not isinstance(raw_value, str):
+            return None
+        token = raw_value.strip()
+        for date_format in ("%Y-%m-%d", "%d.%m.%Y"):
+            try:
+                return datetime.strptime(token, date_format).date().isoformat()
+            except ValueError:
+                continue
+        return None
+
     public_value: dict[str, Any] = {
         "observed_statuses": [
             status for status in value.get("observed_statuses") or [] if isinstance(status, str)
@@ -332,7 +347,7 @@ def _public_status_details(
                 {
                     "status_type": event.get("status_type"),
                     "status": event.get("status"),
-                    "event_date": event.get("event_date"),
+                    "event_date": public_event_date(event.get("event_date")),
                     "source_document_id": event.get("source_document_id"),
                     "source_file": source_file,
                     "page": event.get("page"),
@@ -401,6 +416,58 @@ def _make_graph_payload(
             "relationship_endpoint_resolution_confidence": relationship_resolution_confidence,
         },
     }
+
+
+def _partnership_liability_only_not_applicable(
+    structure_kind: str,
+    relationships: list[Relationship],
+    analysis: UBOAnalysis,
+) -> bool:
+    """Reserve ``not_applicable`` for proven liability-only partnership data.
+
+    A partnership may still contain usable economic ownership or control
+    evidence.  Liability amounts alone are not ownership, but their presence
+    must not suppress an independently resolved percentage or controller.
+    """
+
+    if structure_kind != "partnership":
+        return False
+    has_explicit_liability = any(
+        relationship.relationship_type == "limited_partner_of"
+        and relationship.amount_kind == "liability_amount"
+        and relationship.amount is not None
+        for relationship in relationships
+    )
+    has_safe_ownership_percentage = bool(
+        analysis.resolved_direct_ownership_percent > 0
+        or analysis.resolved_ultimate_ownership_percent > 0
+        or analysis.ownership_ubos
+    )
+    has_control_conclusion = bool(analysis.control_ubos)
+    return (
+        has_explicit_liability
+        and not has_safe_ownership_percentage
+        and not has_control_conclusion
+    )
+
+
+def _relationship_has_current_material_source(
+    relationship: Relationship,
+    historical_source_document_ids: set[str],
+) -> bool:
+    """Keep only assertions whose material value is bound to a current source.
+
+    The top-level provenance tuple identifies the assertion that supplied the
+    relationship's material fields. Evidence references can corroborate only
+    the existence of an edge; they cannot prove that a percentage copied from
+    another document is current. Mixed historical/current analysis therefore
+    filters before semantic merging, and an unbound assertion fails closed.
+    """
+
+    return bool(
+        relationship.source_document_id
+        and relationship.source_document_id not in historical_source_document_ids
+    )
 
 
 def _normalize_ambiguity_message(message: str) -> str:
@@ -673,10 +740,12 @@ def _build_ambiguity_details(messages: list[str]) -> list[dict[str, str]]:
     seen_lookup: set[tuple[str, str]] = set()
     for message in messages:
         code = _normalize_ambiguity_message(message)
-        detail_message = _normalize_public_ambiguity_detail_message(message)
+        detail_message = _normalize_public_ambiguity_detail_message(message, code=code)
         pair = (code, detail_message)
         if not pair[1] or pair in seen_lookup:
             continue
+        # Canonical code-driven messages collapse parser-prefixed duplicates,
+        # while distinct chart snippets remain available for locality filtering.
         seen_lookup.add(pair)
         seen_pairs.append(pair)
     for code, message in seen_pairs[:max_items]:
@@ -951,10 +1020,28 @@ def _filter_ambiguity_details_for_survivor_context(
     return kept
 
 
-def _normalize_public_ambiguity_detail_message(value: str) -> str:
+def _normalize_public_ambiguity_detail_message(value: str, *, code: str | None = None) -> str:
     """Preserve stable ambiguity codes while dropping unreadable chart snippets."""
 
     normalized = normalize_whitespace(value)
+    normalized_code = normalize_whitespace(code or _normalize_ambiguity_message(normalized))
+    human_readable_codes = {
+        "partnership:liability_not_ownership": (
+            "The register states partner liability amounts, not economic ownership percentages; "
+            "no ownership percentage was inferred."
+        ),
+        "ownership:direct_layer_incomplete": (
+            "The available document does not establish a complete direct ownership layer."
+        ),
+        "ownership:ultimate_chain_incomplete": (
+            "At least one ultimate ownership path is not established by the available documents."
+        ),
+        "ownership:upstream_corporate_chain_unresolved": (
+            "One or more corporate shareholders require upstream ownership documents."
+        ),
+    }
+    if normalized_code in human_readable_codes:
+        return human_readable_codes[normalized_code]
     chart_prefixes = (
         "chart_ambiguous_entity:",
         "chart_ambiguous_edge:",
@@ -1395,6 +1482,7 @@ def build_identity_response_payload(
     notes: list[str],
     *,
     supporting_texts: list[str] | None = None,
+    public_id_key: bytes | None = None,
 ) -> dict[str, Any]:
     """Build a privacy-minimized identity-only payload.
 
@@ -1403,7 +1491,10 @@ def build_identity_response_payload(
     of the default response entirely, regardless of generic response flags.
     """
 
-    stable_entity_ids = build_stable_entity_ids(entities)
+    stable_entity_ids = build_stable_entity_ids(
+        entities,
+        public_id_key=public_id_key,
+    )
     shared_identity_evidence = "\n".join(
         normalize_whitespace(text)
         for text in (supporting_texts or [])
@@ -1440,13 +1531,14 @@ def build_identity_response_payload(
             holder_name = refine_identity_person_name_from_evidence(entity.name, holder_evidence) or entity.name
             if _has_suspected_identity_name_noise(holder_name):
                 identity_ambiguity_flags.append("identity_holder_name:ocr_suspected")
+            birth_token = person_birth_token(entity)
             holders.append(
                 {
                     "id": stable_entity_ids.get(id(entity), entity.entity_id),
                     "name": holder_name,
                     "canonical_name": canonicalize_name(holder_name),
                     "jurisdiction": entity.jurisdiction,
-                    "birth_date": extract_embedded_date(holder_name),
+                    "birth_date": birth_token.replace("_", "-") if birth_token else None,
                     "page": entity.page,
                     "confidence_dimensions": {
                         "factual_confidence": entity.confidence,
@@ -1516,23 +1608,10 @@ def build_identity_response_payload(
 
 
 def stable_entity_id_base(entity: Entity) -> str:
-    """Build a deterministic, human-readable base identifier for response payloads."""
+    """Return a non-identifying type prefix for the scoped public ID."""
 
-    entity_type = entity.entity_type
-    if entity_type == "person":
-        person_name = strip_person_birth_details(strip_person_titles(entity.name))
-        person_slug = slugify_identifier(person_name or entity.canonical_name or entity.name)
-        birth_token = person_birth_token(entity)
-        return f"person_{person_slug}_{birth_token}" if birth_token else f"person_{person_slug}"
-    if entity_type == "company":
-        return f"company_{slugify_identifier(entity.canonical_name or entity.name)}"
-    if entity_type == "address":
-        return f"address_{slugify_identifier(entity.canonical_name or entity.name or entity.address)}"
-    if entity_type == "government_body":
-        return f"government_body_{slugify_identifier(entity.canonical_name or entity.name)}"
-    if entity_type == "document":
-        return f"document_{slugify_identifier(entity.canonical_name or entity.name)}"
-    return f"{entity_type}_{slugify_identifier(entity.canonical_name or entity.name)}"
+    entity_type = re.sub(r"[^a-z0-9]+", "_", entity.entity_type.lower()).strip("_")
+    return f"entity_{entity_type or 'unknown'}"
 
 
 def stable_entity_signature(entity: Entity) -> str:
@@ -1541,7 +1620,7 @@ def stable_entity_signature(entity: Entity) -> str:
             entity.entity_type or "",
             canonicalize_name(entity.canonical_name or entity.name),
             canonicalize_name(entity.registration_number or ""),
-            extract_embedded_date(entity.name) or extract_embedded_date(entity.canonical_name) or "",
+            person_birth_token(entity) if entity.entity_type == "person" else "",
             canonicalize_name(entity.jurisdiction or ""),
             canonicalize_name(entity.address or ""),
             canonicalize_name(entity.registered_seat or ""),
@@ -1553,18 +1632,26 @@ def stable_entity_signature(entity: Entity) -> str:
     )
 
 
-def build_stable_entity_ids(entities: list[Entity]) -> dict[int, str]:
-    """Assign deterministic response IDs without relying on extraction order."""
+def build_stable_entity_ids(
+    entities: list[Entity],
+    *,
+    public_id_key: bytes | None = None,
+) -> dict[int, str]:
+    """Assign opaque IDs that are deterministic only inside one dossier scope.
 
+    Entity signatures necessarily contain identity attributes so relationships
+    can resolve the same node regardless of extraction order.  A fresh secret
+    key per dossier prevents those attributes from being exposed or checked by
+    an offline dictionary attack against the public identifier.
+    """
+
+    scope_key = public_id_key or secrets.token_bytes(32)
     by_base: defaultdict[str, list[Entity]] = defaultdict(list)
     for entity in entities:
         by_base[stable_entity_id_base(entity)].append(entity)
 
     resolved: dict[int, str] = {}
     for base, bucket in by_base.items():
-        if len(bucket) == 1:
-            resolved[id(bucket[0])] = base
-            continue
         collision_counts: defaultdict[str, int] = defaultdict(int)
         for entity in sorted(
             bucket,
@@ -1574,7 +1661,11 @@ def build_stable_entity_ids(entities: list[Entity]) -> dict[int, str]:
             ),
         ):
             signature = stable_entity_signature(entity)
-            suffix = hashlib.sha1(signature.encode("utf-8")).hexdigest()[:8]
+            suffix = hmac.new(
+                scope_key,
+                signature.encode("utf-8"),
+                hashlib.sha256,
+            ).hexdigest()[:24]
             collision_counts[suffix] += 1
             occurrence = collision_counts[suffix]
             candidate_id = f"{base}_{suffix}"
@@ -1594,7 +1685,11 @@ def stable_relationship_id(
     relationship: Relationship,
     from_entity_id: str | None,
     to_entity_id: str | None,
+    *,
+    public_id_key: bytes,
 ) -> str:
+    """Return an opaque dossier-scoped ID even for unresolved endpoints."""
+
     normalized_percent = normalize_ownership_percent(relationship.ownership_percent)
     signature_fields = [
         relationship.relationship_type,
@@ -1609,12 +1704,15 @@ def stable_relationship_id(
         relationship.amount_kind,
     )
     if any(value not in (None, "") for value in economic_fields):
-        # Legacy role/percentage IDs remain unchanged. Amount-bearing parallel
-        # facts need their economics in the signature so reversing input order
-        # cannot swap a base ID and a collision suffix between assertions.
+        # Amount-bearing parallel facts need their economics in the signature
+        # so reversing input order cannot swap assertions.
         signature_fields.extend("" if value is None else str(value) for value in economic_fields)
     signature = "|".join(signature_fields)
-    digest = hashlib.sha1(signature.encode("utf-8")).hexdigest()[:10]
+    digest = hmac.new(
+        public_id_key,
+        signature.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()[:24]
     return f"relationship_{relationship.relationship_type}_{digest}"
 
 
@@ -2133,10 +2231,19 @@ def _assess_organigram_graph_quality(
     return sorted(set(chart_notes))
 
 
-def build_response_payload(result: FinalUBOResult, *, include_provenance: bool = False) -> dict[str, Any]:
+def build_response_payload(
+    result: FinalUBOResult,
+    *,
+    include_provenance: bool = False,
+    public_id_key: bytes | None = None,
+) -> dict[str, Any]:
     """Translate internal schema objects to the stable frontend response shape."""
 
-    stable_entity_ids = build_stable_entity_ids(result.entities)
+    scope_key = public_id_key or secrets.token_bytes(32)
+    stable_entity_ids = build_stable_entity_ids(
+        result.entities,
+        public_id_key=scope_key,
+    )
     alias_index = build_entity_alias_index(result.entities)
     target_resolution = resolve_target_entity_detailed(result.entities, result.relationships)
     target_entity = target_resolution.entity
@@ -2282,7 +2389,12 @@ def build_response_payload(result: FinalUBOResult, *, include_provenance: bool =
         relationship_resolution_statuses.append(resolution_status)
         relationships_payload.append(
             {
-                "id": stable_relationship_id(relationship, from_entity_id, to_entity_id),
+                "id": stable_relationship_id(
+                    relationship,
+                    from_entity_id,
+                    to_entity_id,
+                    public_id_key=scope_key,
+                ),
                 "from": from_entity.name if from_entity else relationship.from_entity_name,
                 "to": to_entity.name if to_entity else relationship.to_entity_name,
                 "from_entity_id": from_entity_id,
@@ -2361,27 +2473,60 @@ def build_response_payload(result: FinalUBOResult, *, include_provenance: bool =
             )
         return enriched_items
 
-    for list_key in ("ubo_list", "ownership_ubos", "foundation_ubos", "control_ubos", "fallback_ubos"):
+    for list_key in (
+        "ubo_list",
+        "ownership_ubos",
+        "foundation_ubos",
+        "control_ubos",
+        "fallback_ubos",
+        "fallback_candidates",
+    ):
         ubo_analysis_payload[list_key] = _attach_ubo_entity_id(ubo_analysis_payload.get(list_key, []))
 
     ambiguity_details = _build_ambiguity_details(result.ubo_analysis.unresolved_ambiguities)
     high_conf_entities = sum(1 for entity in result.entities if entity.confidence == "high")
     high_conf_relationships = sum(1 for relationship in result.relationships if relationship.confidence == "high")
-    fallback_only_ubos = bool(result.ubo_analysis.ubo_list) and not (
+    ubo_resolution_status = result.ubo_analysis.ubo_resolution_status
+    legacy_fallback_only = bool(result.ubo_analysis.fallback_ubos) and not (
         result.ubo_analysis.ownership_ubos
         or result.ubo_analysis.foundation_ubos
         or result.ubo_analysis.control_ubos
-    ) and bool(result.ubo_analysis.fallback_ubos)
-    if fallback_only_ubos:
+    )
+    if legacy_fallback_only:
+        # Older stored results may still contain finalized manager fallbacks.
+        # Preserve their conservative warning semantics without producing this
+        # representation for any new extraction.
         ambiguity_flags.append("ubo:fallback_only")
+    if ubo_resolution_status == "fallback_candidate":
+        ambiguity_flags.append("ubo:fallback_candidate")
     confidence = "high"
     evidence_strength = "strong"
     evidence_coverage = "complete"
-    if fallback_only_ubos:
+    informational_ambiguity_codes = {
+        "partnership:liability_not_ownership",
+        "ownership:direct_layer_incomplete",
+        "ownership:ultimate_chain_incomplete",
+        "ownership:upstream_corporate_chain_unresolved",
+        "ubo:fallback_candidate",
+    }
+    material_ambiguity_flags = {
+        *ambiguity_flags,
+        *normalized_unresolved_ambiguities,
+    } - informational_ambiguity_codes
+    if legacy_fallback_only:
         confidence = "low"
         evidence_strength = "weak"
         evidence_coverage = "partial"
-    elif ambiguity_flags or result.ubo_analysis.unresolved_ambiguities:
+    elif ubo_resolution_status in {
+        "partial",
+        "unresolved",
+        "fallback_candidate",
+        "historical_only",
+    }:
+        confidence = "medium" if not material_ambiguity_flags else "low"
+        evidence_strength = "moderate" if not material_ambiguity_flags else "weak"
+        evidence_coverage = "partial"
+    elif material_ambiguity_flags:
         confidence = "low"
         evidence_strength = "weak"
         evidence_coverage = "partial" if (result.entities or result.relationships) else "minimal"
@@ -2501,6 +2646,9 @@ def post_process_final_output(
     result: FinalUBOResult,
     segments: list[Any],
     ambiguities: list[str],
+    *,
+    historical: bool | None = None,
+    historical_source_document_ids: set[str] | None = None,
 ) -> FinalUBOResult:
     """Finalize raw extraction output into the stable API response model."""
 
@@ -2719,6 +2867,96 @@ def post_process_final_output(
             getattr(segment, "source_document_id", None) for segment in segments
         ),
     )
+
+    # A grouped target can contain a formation deed and a current register.
+    # Build the public graph from every assertion, but derive the current UBO
+    # graph independently before document-level facts can be semantically
+    # merged. Evidence-reference union proves corroboration of the relation,
+    # not that a historical percentage is current.
+    historical_source_ids = historical_source_document_ids or set()
+    if historical_source_ids:
+        current_segments = [
+            segment
+            for segment in segments
+            if getattr(segment, "source_document_id", None)
+            and getattr(segment, "source_document_id", None) not in historical_source_ids
+        ]
+        current_capital_result = share_capital_parser.extract_share_capital_details(
+            current_segments
+        )
+        current_contribution_entries = (
+            share_capital_parser.extract_shareholder_contributions_details(
+                current_segments
+            )
+        )
+        current_contributions = [
+            share_capital_parser.contribution_to_public_dict(entry)
+            for entry in current_contribution_entries
+        ]
+        current_share_capital = share_capital_parser.decimal_to_float(
+            current_capital_result.amount
+        )
+        current_capital_evidence = current_capital_result.evidence_text
+        if current_share_capital is None and current_contributions:
+            current_share_capital, current_capital_evidence = (
+                derive_share_capital_from_contributions(current_contributions)
+            )
+        current_filtered_relationships = [
+            relationship
+            for relationship in filtered_relationships
+            if _relationship_has_current_material_source(
+                relationship,
+                historical_source_ids,
+            )
+        ]
+        current_scope_capital = {
+            scope: value
+            for scope, value in share_capital_by_scope.items()
+            if scope[0] != "document" or scope[1] not in historical_source_ids
+        }
+        current_scope_references = {
+            scope: value
+            for scope, value in capital_reference_by_scope.items()
+            if scope[0] != "document" or scope[1] not in historical_source_ids
+        }
+        current_capital_reference = (
+            {
+                "source_document_id": current_capital_result.source_document_id,
+                "source_file": current_capital_result.source_file,
+                "page": current_capital_result.page,
+                "evidence_text": current_capital_result.evidence_text,
+                "extraction_method": current_capital_result.extraction_method,
+                "provenance_type": "share_capital_denominator",
+            }
+            if current_capital_result.amount is not None
+            and current_capital_result.evidence_text
+            else None
+        )
+        current_capital_relationships = apply_share_capital_relationship_updates(
+            current_filtered_relationships,
+            normalized_entities,
+            current_share_capital,
+            current_contributions,
+            structure_kind=structure_kind,
+            capital_currency=(
+                current_capital_result.currency
+                or (
+                    current_contribution_entries[0].currency
+                    if current_contribution_entries
+                    else None
+                )
+            ),
+            share_capital_by_scope=current_scope_capital or None,
+            capital_reference=current_capital_reference,
+            capital_reference_by_scope=current_scope_references or None,
+            require_capital_provenance=True,
+        )
+    else:
+        current_capital_relationships = capital_relationships
+        current_contributions = contributions
+        current_share_capital = share_capital
+        current_capital_evidence = capital_evidence
+
     repaired_relationships, repaired_relationship_keys = repair_relationship_targets(
         normalized_entities,
         capital_relationships,
@@ -2736,6 +2974,35 @@ def post_process_final_output(
         normalized_entities,
         normalized_relationships,
     )
+    if historical_source_ids:
+        current_repaired_relationships, current_repaired_keys = repair_relationship_targets(
+            normalized_entities,
+            current_capital_relationships,
+            share_capital=current_share_capital,
+            contributions=current_contributions,
+        )
+        current_normalized_relationships, current_normalization_notes = (
+            normalize_ownership_graph(
+                normalized_entities,
+                current_repaired_relationships,
+                share_capital=current_share_capital,
+                contributions=current_contributions,
+                repaired_relationship_keys=current_repaired_keys,
+            )
+        )
+        current_validated_relationships, current_validation_notes = (
+            validate_relationship_graph(
+                normalized_entities,
+                current_normalized_relationships,
+            )
+        )
+        current_ubo_relationships = merge_relationships(
+            deduplicate_relationships(current_validated_relationships)
+        )
+    else:
+        current_normalization_notes = normalization_notes
+        current_validation_notes = validation_notes
+        current_ubo_relationships = []
     deduped_entities, dedupe_notes = deduplicate_entities_with_notes(normalized_entities)
     deduped_relationships = deduplicate_relationships(validated_relationships)
     merged_entities = merge_entities(deduped_entities)
@@ -2773,13 +3040,48 @@ def post_process_final_output(
         )
         if len(merged_entities) < original_entity_count or len(merged_relationships) < original_relationship_count:
             ambiguities = [*ambiguities, "graph:connected_subgraph_only"]
+    ubo_ambiguities = [
+        *ambiguities,
+        *current_normalization_notes,
+        *current_validation_notes,
+        *dedupe_notes,
+        *materialization_notes,
+    ]
+    historical_semantics = (
+        historical
+        if historical is not None
+        else is_formation_document(segments, classification=True)
+    )
+    if not historical_source_ids:
+        current_ubo_relationships = merged_relationships
     ubo_analysis = build_ubo_analysis(
         merged_entities,
-        merged_relationships,
-        share_capital,
-        capital_evidence,
-        [*ambiguities, *normalization_notes, *validation_notes, *dedupe_notes, *materialization_notes],
+        current_ubo_relationships,
+        current_share_capital,
+        current_capital_evidence,
+        ubo_ambiguities,
+        # Prefer the routing decision because grouped dossiers can contain a
+        # formation deed alongside a current register excerpt for the same
+        # target.  Direct callers retain a conservative title-context fallback
+        # that does not mistake a later filing-history mention for the document
+        # currently being analysed.
+        historical=historical_semantics,
+        not_applicable=False,
     )
+    if _partnership_liability_only_not_applicable(
+        structure_kind,
+        current_ubo_relationships,
+        ubo_analysis,
+    ):
+        ubo_analysis = build_ubo_analysis(
+            merged_entities,
+            current_ubo_relationships,
+            current_share_capital,
+            current_capital_evidence,
+            ubo_ambiguities,
+            historical=historical_semantics,
+            not_applicable=True,
+        )
     chart_quality_notes = _assess_organigram_graph_quality(
         merged_entities,
         merged_relationships,
@@ -2787,14 +3089,14 @@ def post_process_final_output(
         focus_target_name=chart_target_name,
     )
     ubo_notes = list(ubo_analysis.notes)
-    ubo_notes.extend(normalization_notes)
-    ubo_notes.extend(validation_notes)
+    ubo_notes.extend(current_normalization_notes)
+    ubo_notes.extend(current_validation_notes)
     ubo_notes.extend(
         build_ownership_consistency_notes(
             merged_entities,
-            merged_relationships,
-            share_capital=share_capital,
-            contributions=contributions,
+            current_ubo_relationships,
+            share_capital=current_share_capital,
+            contributions=current_contributions,
         )
     )
     if sorted(set(ubo_notes)) != list(ubo_analysis.notes):

@@ -80,7 +80,7 @@ class CorporateSectionParserTests(unittest.TestCase):
         self.assertEqual(len(owners), 1)
         self.assertEqual(owners[0].name, "Jona Beispiel")
         self.assertEqual(owners[0].amount, Decimal("35000.00"))
-        self.assertEqual(owners[0].paid_amount, Decimal("35000.00"))
+        self.assertEqual(owners[0].paid_amount, Decimal("10000.00"))
         self.assertEqual(owners[0].currency, "EUR")
         self.assertEqual(owners[0].ownership_percent, Decimal("100"))
         self.assertEqual(owners[0].source_document_id, "document_deed")
@@ -106,7 +106,126 @@ class CorporateSectionParserTests(unittest.TestCase):
 
         self.assertEqual(parse_formation_deed_ownerships([segment]), [])
 
-    def test_formation_deed_keeps_explicit_notarial_substitute_as_unlinked_actor(self):
+    def test_formation_action_must_govern_capital_and_ownership_is_required_for_sufficiency(self):
+        unrelated_action = DocumentSegment(
+            source_file="synthetic-unrelated-formation-action.txt",
+            source_document_id="document_unrelated_formation_action",
+            page=1,
+            text=(
+                "ERRICHTUNGSERKLÄRUNG. "
+                "Die Firma der Gesellschaft lautet Aurora Synthetic GmbH. "
+                "Der Sitz der Gesellschaft ist Musterort. "
+                "Herr Morgan Example übernimmt die Anmeldung. "
+                "Die gesamte Stammeinlage beträgt EUR 35.000,00."
+            ),
+            extraction_method="native_text",
+        )
+        unrelated_plan = FileIngestionPlan(
+            pipeline="text",
+            segments=[unrelated_action],
+            visual_pages=[],
+            relevant_segments=[unrelated_action],
+            document_class="formation_deed",
+            decision_trace=["synthetic unrelated formation action"],
+            source_document_id=unrelated_action.source_document_id,
+            extraction_method="native_text",
+        )
+
+        self.assertEqual(parse_formation_deed_ownerships([unrelated_action]), [])
+        unrelated_result, unrelated_sufficient, unrelated_notes = (
+            build_deterministic_document_facts(unrelated_plan)
+        )
+        self.assertFalse(unrelated_sufficient)
+        self.assertFalse(
+            any(
+                relationship.relationship_type in {"owns", "shareholder_of"}
+                for relationship in unrelated_result.relationships
+            )
+        )
+        self.assertIn(
+            "parser_formation: subject entity found but no explicit ownership extracted",
+            unrelated_notes,
+        )
+
+        explicit_owner = DocumentSegment(
+            source_file="synthetic-explicit-formation-owner.txt",
+            source_document_id="document_explicit_formation_owner",
+            page=1,
+            text=(
+                "ERRICHTUNGSERKLÄRUNG. "
+                "Die Firma der Gesellschaft lautet Aurora Synthetic GmbH. "
+                "Der Sitz der Gesellschaft ist Musterort. "
+                "Alleingesellschafterin ist Taylor Example und übernimmt die gesamte "
+                "Stammeinlage von EUR 35.000,00."
+            ),
+            extraction_method="native_text",
+        )
+        explicit_plan = FileIngestionPlan(
+            pipeline="text",
+            segments=[explicit_owner],
+            visual_pages=[],
+            relevant_segments=[explicit_owner],
+            document_class="formation_deed",
+            decision_trace=["synthetic explicit formation owner"],
+            source_document_id=explicit_owner.source_document_id,
+            extraction_method="native_text",
+        )
+
+        explicit_result, explicit_sufficient, _explicit_notes = (
+            build_deterministic_document_facts(explicit_plan)
+        )
+        self.assertTrue(explicit_sufficient)
+        self.assertEqual(
+            [
+                relationship.from_entity_name
+                for relationship in explicit_result.relationships
+                if relationship.relationship_type in {"owns", "shareholder_of"}
+            ],
+            ["Taylor Example"],
+        )
+
+    def test_formation_deed_reconciles_subscription_payment_and_privileged_amount(self):
+        common = {
+            "source_file": "synthetic-formation-capital.txt",
+            "source_document_id": "document_formation_capital",
+            "extraction_method": "native_text",
+        }
+        segments = [
+            DocumentSegment(
+                page=1,
+                text=(
+                    "ERRICHTUNGSERKLÄRUNG\n"
+                    "Die Firma der Gesellschaft lautet Aurora Beratung Synthetic GmbH."
+                ),
+                **common,
+            ),
+            DocumentSegment(
+                page=3,
+                text=(
+                    "Das Stammkapital beträgt EUR 35.000,00.\n"
+                    "Morgan Example übernimmt eine Stammeinlage von EUR 35.000,00; "
+                    "sie leistet hierauf eine bare Einzahlung von EUR 10.000,00.\n"
+                    "Die gründungsprivilegierte Stammeinlage beträgt EUR 10.000,00.\n"
+                    "Alleingesellschafterin ist Morgan Example."
+                ),
+                **common,
+            ),
+        ]
+
+        owners = parse_formation_deed_ownerships(
+            segments,
+            subject_name="Aurora Beratung Synthetic GmbH",
+        )
+
+        self.assertEqual(len(owners), 1)
+        self.assertEqual(owners[0].name, "Morgan Example")
+        self.assertEqual(owners[0].amount, Decimal("35000.00"))
+        self.assertEqual(owners[0].paid_amount, Decimal("10000.00"))
+        self.assertEqual(owners[0].currency, "EUR")
+        self.assertEqual(owners[0].ownership_percent, Decimal("100"))
+        self.assertNotEqual(owners[0].amount, Decimal("10000.00"))
+
+    def test_formation_deed_notarial_substitute_stays_out_of_target_facts(self):
         segment = DocumentSegment(
             source_file="synthetic-notarial-deed.txt",
             source_document_id="document_notarial_actor",
@@ -132,7 +251,7 @@ class CorporateSectionParserTests(unittest.TestCase):
             segments=[segment],
             visual_pages=[],
             relevant_segments=[segment],
-            document_class="corporate_register_excerpt",
+            document_class="formation_deed",
             decision_trace=["synthetic notarial actor regression"],
             source_document_id="document_notarial_actor",
             extraction_method="native_text",
@@ -141,7 +260,7 @@ class CorporateSectionParserTests(unittest.TestCase):
 
         self.assertTrue(sufficient)
         self.assertEqual(notes, [])
-        self.assertIn(
+        self.assertNotIn(
             ("Morgan Archer", "person"),
             {(entity.name, entity.entity_type) for entity in result.entities},
         )
@@ -159,7 +278,7 @@ class CorporateSectionParserTests(unittest.TestCase):
             "synthetic-notarial-deed.txt",
         )
 
-    def test_formation_deed_keeps_explicit_notarial_venue_as_unlinked_company(self):
+    def test_formation_deed_notarial_venue_stays_out_of_target_facts(self):
         venue_name = "Northstar Chambers Synthetic GmbH"
         segment = DocumentSegment(
             source_file="synthetic-notarial-venue.txt",
@@ -189,7 +308,7 @@ class CorporateSectionParserTests(unittest.TestCase):
             segments=[segment],
             visual_pages=[],
             relevant_segments=[segment],
-            document_class="corporate_register_excerpt",
+            document_class="formation_deed",
             decision_trace=["synthetic notarial venue regression"],
             source_document_id="document_notarial_venue",
             extraction_method="native_text",
@@ -198,7 +317,7 @@ class CorporateSectionParserTests(unittest.TestCase):
 
         self.assertTrue(sufficient)
         self.assertEqual(notes, [])
-        self.assertIn(
+        self.assertNotIn(
             (venue_name, "company"),
             {(entity.name, entity.entity_type) for entity in result.entities},
         )
@@ -294,7 +413,7 @@ class CorporateSectionParserTests(unittest.TestCase):
             segments=segments,
             visual_pages=[],
             relevant_segments=segments,
-            document_class="corporate_register_excerpt",
+            document_class="formation_deed",
             decision_trace=["synthetic cross-company claim binding regression"],
             source_document_id=document_id,
             extraction_method="native_text",
@@ -371,7 +490,7 @@ class CorporateSectionParserTests(unittest.TestCase):
             segments=segments,
             visual_pages=[],
             relevant_segments=segments,
-            document_class="corporate_register_excerpt",
+            document_class="formation_deed",
             decision_trace=["synthetic explicit target claim regression"],
             source_document_id=document_id,
             extraction_method="native_text",
@@ -396,7 +515,7 @@ class CorporateSectionParserTests(unittest.TestCase):
         )
         self.assert_complete_provenance(result, document_id, source_file)
 
-    def test_public_extract_preserves_formation_role_and_notarial_actor(self):
+    def test_public_extract_excludes_formation_context_and_duplicate_role_edge(self):
         synthetic_deed = (
             "SYNTHETIC TEST FIXTURE — NOT A REAL NOTARIAL DOCUMENT\n"
             "ERRICHTUNGSERKLÄRUNG\n"
@@ -456,52 +575,15 @@ class CorporateSectionParserTests(unittest.TestCase):
             foreign_owner_name,
             {entity["name"] for entity in payload["entities"]},
         )
-        self.assertIn(
-            (actor_name, "person", "document_0001"),
-            {
-                (entity["name"], entity["type"], entity["source_document_id"])
-                for entity in payload["entities"]
-            },
-        )
-        self.assertIn(
-            (venue_name, "company", "document_0001"),
-            {
-                (entity["name"], entity["type"], entity["source_document_id"])
-                for entity in payload["entities"]
-            },
-        )
+        self.assertNotIn(actor_name, {entity["name"] for entity in payload["entities"]})
+        self.assertNotIn(venue_name, {entity["name"] for entity in payload["entities"]})
         matching_edges = {
             relationship["type"]: relationship
             for relationship in payload["relationships"]
             if relationship["from"] == owner_name and relationship["to"] == target_name
         }
-        self.assertEqual(set(matching_edges), {"owns", "shareholder_of"})
+        self.assertEqual(set(matching_edges), {"owns"})
         self.assertEqual(matching_edges["owns"]["ownership_percent"], 100.0)
-        self.assertTrue(
-            all(
-                matching_edges["shareholder_of"].get(field) is None
-                for field in (
-                    "ownership_percent",
-                    "amount",
-                    "paid_amount",
-                    "currency",
-                    "amount_kind",
-                )
-            )
-        )
-        role = matching_edges["shareholder_of"]
-        self.assertEqual(role["source_document_id"], "document_0001")
-        self.assertEqual(len(role["evidence_references"]), 1)
-        role_reference = role["evidence_references"][0]
-        for field in (
-            "source_document_id",
-            "source_file",
-            "page",
-            "evidence_text",
-            "extraction_method",
-        ):
-            self.assertEqual(role_reference[field], role[field])
-        self.assertEqual(role_reference["provenance_type"], "explicit_shareholder_role")
         self.assertNotIn(
             actor_name,
             {
@@ -547,11 +629,7 @@ class CorporateSectionParserTests(unittest.TestCase):
         self.assertEqual(roles_by_type["managing_director_of"].name, "Helmut Beispiel")
         self.assertEqual(roles_by_type["auditor_of"].name, "Audit Trust Synthetic Establishment")
         self.assertEqual(roles_by_type["auditor_of"].entity_type, "company")
-        self.assertEqual(
-            roles_by_type["authorized_representative_of"].name,
-            "Ratus Service Synthetic Aktiengesellschaft",
-        )
-        self.assertEqual(roles_by_type["authorized_representative_of"].entity_type, "company")
+        self.assertNotIn("authorized_representative_of", roles_by_type)
         self.assertNotIn(
             "synthetischer Zwecktext für das Testunternehmen",
             {role.name for role in roles},
@@ -578,9 +656,9 @@ class CorporateSectionParserTests(unittest.TestCase):
         roles = parse_liechtenstein_role_assignments([segment])
 
         self.assertIn("Late Synthetic Holding GmbH", {owner.name for owner in owners})
-        self.assertIn(
-            ("Late Synthetic Service AG", "authorized_representative_of"),
-            {(role.name, role.relationship_type) for role in roles},
+        self.assertNotIn(
+            "Late Synthetic Service AG",
+            {role.name for role in roles},
         )
 
     def test_liechtenstein_three_money_columns_bind_subscribed_and_paid_by_header(self):
@@ -780,6 +858,16 @@ class CorporateSectionParserTests(unittest.TestCase):
             "Zustell Service Synthetic AG",
             {relationship.from_entity_name for relationship in ownerships},
         )
+        self.assertNotIn(
+            "Zustell Service Synthetic AG",
+            {entity.name for entity in result.entities},
+        )
+        self.assertFalse(
+            any(
+                relationship.relationship_type == "authorized_representative_of"
+                for relationship in result.relationships
+            )
+        )
         self.assert_complete_provenance(result, document_id, filename)
 
     def test_vertical_management_columns_require_an_explicit_adjacent_role(self):
@@ -804,6 +892,51 @@ class CorporateSectionParserTests(unittest.TestCase):
             [(role.name, role.relationship_type) for role in roles],
             [("Robin Muster", "managing_director_of")],
         )
+
+    def test_liechtenstein_deletion_column_excludes_former_management_role(self):
+        segment = DocumentSegment(
+            source_file="synthetic-li-role-history.txt",
+            source_document_id="document_li_role_history",
+            page=1,
+            text=(
+                "LIECHTENSTEINISCHES ÖFFENTLICHKEITSREGISTER\n"
+                "FL-0002.700.001-1\n"
+                "FIRMA | Synthetic LI Target GmbH\n"
+                "Ei | Ae | Lö | Angaben zur Verwaltung | Funktion | Zeichnungsart\n"
+                "1 | | | Current, Person | Geschäftsführer/in | Einzelunterschrift\n"
+                "2 | | 3 | Former, Person | Geschäftsführer/in | Einzelunterschrift"
+            ),
+            extraction_method="native_text",
+        )
+
+        roles = parse_liechtenstein_role_assignments([segment])
+        self.assertEqual(
+            [(role.name, role.relationship_type) for role in roles],
+            [("Person Current", "managing_director_of")],
+        )
+
+        plan = FileIngestionPlan(
+            pipeline="text",
+            segments=[segment],
+            visual_pages=[],
+            relevant_segments=[segment],
+            document_class="corporate_register_excerpt",
+            decision_trace=["synthetic LI deletion-column role"],
+            source_document_id=segment.source_document_id,
+            extraction_method="native_text",
+        )
+        result, sufficient, _notes = build_deterministic_document_facts(plan)
+
+        self.assertTrue(sufficient)
+        self.assertEqual(
+            [
+                relationship.from_entity_name
+                for relationship in result.relationships
+                if relationship.relationship_type == "managing_director_of"
+            ],
+            ["Person Current"],
+        )
+        self.assertNotIn("Person Former", {entity.name for entity in result.entities})
 
     def test_li_metadata_bound_documentary_name_stays_consistent_through_public_extract(self):
         synthetic_register = (
@@ -847,11 +980,12 @@ class CorporateSectionParserTests(unittest.TestCase):
                 for relationship in payload["relationships"]
             },
         )
+        self.assertEqual(payload["ubo_analysis"]["ubo_list"], [])
         self.assertIn(
-            (documentary_name, True),
+            (documentary_name, False),
             {
                 (ubo["person_name"], ubo["is_fallback_ubo"])
-                for ubo in payload["ubo_analysis"]["ubo_list"]
+                for ubo in payload["ubo_analysis"]["fallback_candidates"]
             },
         )
         # The generic simple-comma convention remains unchanged; only a
@@ -865,12 +999,12 @@ class CorporateSectionParserTests(unittest.TestCase):
         self.assertEqual(normalize_person_name("Muster, Helmut"), "Helmut Muster")
         self.assertFalse(is_plausible_person_name("synthetischer Zwecktext für das Testunternehmen"))
 
-    def test_formation_deed_integrates_one_owner_one_poa_and_seat(self):
+    def test_formation_deed_integrates_owner_and_seat_without_filing_poa(self):
         filename = "at_sole_owner_deed.txt"
         document_id = "document_deed"
 
         result, sufficient, notes = build_deterministic_document_facts(
-            fixture_plan(filename, document_id, "corporate_register_excerpt")
+            fixture_plan(filename, document_id, "formation_deed")
         )
 
         self.assertTrue(sufficient)
@@ -889,16 +1023,10 @@ class CorporateSectionParserTests(unittest.TestCase):
         self.assertEqual(ownerships[0].from_entity_name, "Jona Beispiel")
         self.assertEqual(ownerships[0].ownership_percent, 100.0)
         self.assertEqual(ownerships[0].amount, 35000.0)
-        self.assertEqual(ownerships[0].paid_amount, 35000.0)
+        self.assertEqual(ownerships[0].paid_amount, 10000.0)
         self.assertEqual(ownerships[0].currency, "EUR")
 
-        representative_roles = [
-            relationship
-            for relationship in result.relationships
-            if relationship.relationship_type == "authorized_representative_of"
-        ]
-        self.assertEqual(len(representative_roles), 1)
-        self.assertEqual(representative_roles[0].from_entity_name, "Jakob Muster")
+        self.assertNotIn("Jakob Muster", {entity.name for entity in result.entities})
         self.assertNotIn(
             "Jakob Muster",
             {
@@ -929,7 +1057,10 @@ class CorporateSectionParserTests(unittest.TestCase):
         }
         self.assertIn(("Helmut Beispiel", "managing_director_of"), edges)
         self.assertIn(("Audit Trust Synthetic Establishment", "auditor_of"), edges)
-        self.assertIn(("Ratus Service Synthetic Aktiengesellschaft", "authorized_representative_of"), edges)
+        self.assertNotIn(
+            ("Ratus Service Synthetic Aktiengesellschaft", "authorized_representative_of"),
+            edges,
+        )
         owner = edges[("Talblick Management Synthetic GmbH", "owns")]
         self.assertEqual(owner.ownership_percent, 100.0)
         self.assertEqual(owner.amount, 10000.0)

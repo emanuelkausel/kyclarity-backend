@@ -572,21 +572,62 @@ class UncertaintyContractTests(unittest.TestCase):
         self.assertEqual(payload["ubo_analysis"]["ambiguity_details"][0]["code"], "chart:registration_reference_unbound")
         self.assertEqual(payload["ubo_analysis"]["ambiguity_details"][0]["message"], message)
 
+    def test_build_response_payload_deduplicates_partnership_detail_by_normalized_code(self):
+        liability_note = (
+            "Liability amounts were not converted into ownership percentages; "
+            "explicit synthetic amounts remain attached to legal-role relationships."
+        )
+        result = FinalUBOResult(
+            entities=[sample_entity(entity_id="company-1", name="Synthetic Partnership GmbH & Co KG")],
+            relationships=[],
+            ubo_analysis=UBOAnalysis(
+                target_entity="Synthetic Partnership GmbH & Co KG",
+                ubo_list=[],
+                ownership_ubos=[],
+                foundation_ubos=[],
+                control_ubos=[],
+                fallback_ubos=[],
+                chains=[],
+                notes=[],
+                unresolved_ambiguities=[
+                    liability_note,
+                    f"parser_partnership: {liability_note}",
+                ],
+            ),
+        )
+
+        payload = build_response_payload(result)
+
+        self.assertEqual(
+            payload["ubo_analysis"]["ambiguity_details"],
+            [
+                {
+                    "code": "partnership:liability_not_ownership",
+                    "message": (
+                        "The register states partner liability amounts, not economic ownership percentages; "
+                        "no ownership percentage was inferred."
+                    ),
+                }
+            ],
+        )
+
     def test_build_response_payload_remaps_target_candidates_to_public_entity_ids_from_name_and_register(self):
+        first_name = "Northwind Holdings Synthetic GmbH"
+        second_name = "Meridian Projects Synthetic GmbH"
         result = FinalUBOResult(
             entities=[
-                sample_entity(entity_id="company-1", name="IMFARR Beteiligungs GmbH"),
+                sample_entity(entity_id="company-1", name=first_name),
                 sample_entity(
                     entity_id="company-2",
-                    name="MONTIBUS Projektentwicklungs GmbH",
-                    registration_number="FN 450364a",
+                    name=second_name,
+                    registration_number="FN 700001 a",
                 ),
             ],
             relationships=[
                 sample_relationship(
                     relationship_id="rel-1",
-                    from_name="IMFARR Beteiligungs GmbH",
-                    to_name="MONTIBUS Projektentwicklungs GmbH",
+                    from_name=first_name,
+                    to_name=second_name,
                     ownership_percent=74.5,
                     confidence="medium",
                 )
@@ -611,13 +652,14 @@ class UncertaintyContractTests(unittest.TestCase):
         payload = build_response_payload(result)
 
         candidates_by_name = {candidate["name"]: candidate["entity_id"] for candidate in payload["graph"]["target_candidates"]}
+        entity_ids_by_name = {entity["name"]: entity["id"] for entity in payload["entities"]}
         self.assertEqual(
-            candidates_by_name["IMFARR Beteiligungs GmbH"],
-            "company_imfarr_beteiligungs_gmbh",
+            candidates_by_name[first_name],
+            entity_ids_by_name[first_name],
         )
         self.assertEqual(
-            candidates_by_name["MONTIBUS Projektentwicklungs GmbH"],
-            "company_montibus_projektentwicklungs_gmbh",
+            candidates_by_name[second_name],
+            entity_ids_by_name[second_name],
         )
 
     def test_build_response_payload_persists_survivor_filtered_ambiguity_details(self):
@@ -1186,7 +1228,12 @@ class UncertaintyContractTests(unittest.TestCase):
         payload = build_response_payload(result)
 
         self.assertEqual(payload["graph"]["target_resolution_status"], "resolved")
-        self.assertEqual(payload["ubo_analysis"]["target_entity_id"], "company_montibus_projektentwicklungs_gmbh")
+        target_entity_id = next(
+            entity["id"]
+            for entity in payload["entities"]
+            if entity["name"] == "MONTIBUS Projektentwicklungs GmbH"
+        )
+        self.assertEqual(payload["ubo_analysis"]["target_entity_id"], target_entity_id)
         self.assertEqual(payload["relationships"][0]["resolution_status"], "resolved")
         self.assertEqual(payload["relationships"][0]["provenance"], "inferred")
         self.assertNotEqual(payload["relationships"][0]["provenance"], "partial_noisy_chart_survivor")

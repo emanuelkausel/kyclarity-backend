@@ -1,8 +1,8 @@
 SYNTHETIC TEST FIXTURE — NOT A REAL NOTARIAL DOCUMENT
-ERRICHTUNGSERKLÄRUNG
+ERRICHTUNGSERKLÄRUNG vom 13.01.2020
 Die Firma der Gesellschaft lautet Sternklar Beratung Synthetic GmbH.
 Der Sitz der Gesellschaft ist Musterstadt.
 Das Stammkapital der Gesellschaft beträgt EUR 35.000,00 (rein synthetischer Testwert).
-Alleingesellschafterin ist Mag. Jona Beispiel und übernimmt eine Stammeinlage von EUR 35.000,00; hierauf geleistet EUR 35.000,00.
+Alleingesellschafterin ist Mag. Jona Beispiel und übernimmt eine Stammeinlage von EUR 35.000,00; hierauf geleistet EUR 10.000,00; der gründungsprivilegierte Betrag beläuft sich auf EUR 10.000,00.
 Die Gesellschafterin erteilt dem bevollmächtigten Jakob Muster ausschließlich Vollmacht zur Anmeldung dieser Gesellschaft beim Firmenbuch.
 Zustellanschrift des Bevollmächtigten: Kanzleigasse 5, 1000 Musterstadt.

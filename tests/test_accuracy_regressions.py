@@ -87,9 +87,12 @@ class AccuracyRegressionTests(unittest.TestCase):
             ambiguities=[],
         )
 
-        self.assertEqual(len(analysis.ubo_list), 1)
-        self.assertEqual(analysis.ubo_list[0].person_name, "Nina Example")
-        self.assertTrue(analysis.ubo_list[0].is_fallback_ubo)
+        self.assertEqual(analysis.ubo_list, [])
+        self.assertEqual(analysis.fallback_ubos, [])
+        self.assertEqual(len(analysis.fallback_candidates), 1)
+        self.assertEqual(analysis.fallback_candidates[0].person_name, "Nina Example")
+        self.assertFalse(analysis.fallback_candidates[0].is_fallback_ubo)
+        self.assertEqual(analysis.ubo_resolution_status, "fallback_candidate")
 
     def test_ocr_register_parser_keeps_attached_legal_forms_as_companies(self):
         ocr_register = (

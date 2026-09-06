@@ -23,7 +23,6 @@ from config.jurisdictions import (
 from config.runtime import PERSON_SUFFIX_TOKENS
 from domain.entity_utils import (
     entity_merge_priority,
-    extract_birth_date_token,
     is_likely_ocr_person_name_variant,
     person_birth_token,
 )
@@ -196,14 +195,15 @@ def _shareholder_role_variant(relationship: Relationship) -> Relationship:
 
 
 def _relationship_normalization_variants(relationship: Relationship) -> list[Relationship]:
-    """Return an economic edge plus a separately evidenced legal role."""
+    """Keep one edge per assertion instead of duplicating its legal label.
 
-    if not _shareholder_role_is_explicitly_bound(relationship):
-        return [relationship]
-    role_variant = _shareholder_role_variant(relationship)
-    if not _has_ownership_economics(relationship):
-        return [role_variant]
-    return [relationship, role_variant]
+    An economic ``shareholder_of`` assertion is normalized to ``owns`` below;
+    a role-only assertion can remain ``shareholder_of``.  Projecting both from
+    the same source fact makes one holding appear twice in API graphs without
+    adding evidence or legal meaning.
+    """
+
+    return [relationship]
 
 
 def _preserve_identity_source_case(entity: Entity) -> bool:
@@ -685,26 +685,9 @@ def entity_similarity(a: Entity, b: Entity) -> float:
 
 
 def _explicit_person_birth_token(entity: Entity) -> str:
-    """Return only a date explicitly introduced as a birth fact."""
+    """Reuse the shared explicit-marker rule for merge identity decisions."""
 
-    for value in (entity.name, entity.canonical_name, entity.evidence_text):
-        if token := extract_birth_date_token(value):
-            return token
-        explicit_match = re.search(
-            r"\b(?:date\s+of\s+birth|birth\s+date|d\.?\s*o\.?\s*b\.?|born(?:\s+on)?|"
-            r"geburtsdatum)\s*[:.,-]?\s*"
-            r"(?:(\d{2})[./-](\d{2})[./-](\d{4})|(\d{4})[./-](\d{2})[./-](\d{2}))\b",
-            value or "",
-            re.I,
-        )
-        if explicit_match:
-            day, month, year, iso_year, iso_month, iso_day = explicit_match.groups()
-            return (
-                f"{year}_{month}_{day}"
-                if year is not None
-                else f"{iso_year}_{iso_month}_{iso_day}"
-            )
-    return ""
+    return person_birth_token(entity)
 
 
 def _normalized_registration_identity(value: str | None) -> str:

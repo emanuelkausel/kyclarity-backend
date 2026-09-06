@@ -301,7 +301,13 @@ class Phase2RelationshipConfidenceTests(unittest.TestCase):
         )
 
         self.assertEqual(analysis.target_entity, self.target.name)
-        self.assertEqual([item.person_name for item in analysis.fallback_ubos], [self.administrator.name])
+        self.assertEqual(analysis.fallback_ubos, [])
+        self.assertEqual(analysis.ubo_list, [])
+        self.assertEqual(
+            [item.person_name for item in analysis.fallback_candidates],
+            [self.administrator.name],
+        )
+        self.assertEqual(analysis.ubo_resolution_status, "fallback_candidate")
 
     def test_current_target_that_was_historical_general_partner_is_not_retargeted(self):
         current_company = synthetic_entity(
@@ -339,7 +345,13 @@ class Phase2RelationshipConfidenceTests(unittest.TestCase):
         )
 
         self.assertEqual(analysis.target_entity, current_company.name)
-        self.assertEqual([item.person_name for item in analysis.fallback_ubos], [self.administrator.name])
+        self.assertEqual(analysis.fallback_ubos, [])
+        self.assertEqual(analysis.ubo_list, [])
+        self.assertEqual(
+            [item.person_name for item in analysis.fallback_candidates],
+            [self.administrator.name],
+        )
+        self.assertEqual(analysis.ubo_resolution_status, "fallback_candidate")
 
     def test_indirect_summary_is_not_counted_alongside_its_explicit_chain(self):
         owner = synthetic_entity("owner", "person", "Taylor Example")

@@ -149,6 +149,7 @@ async def debug_pipeline(stage: str = "ingestion", files: list[UploadFile] | Non
             ),
             plan.segments,
             result.ambiguities,
+            historical=plan.document_class == "formation_deed",
         )
         return {"stage": "post_processing", "payload": build_response_payload(final_output)}
     raise HTTPException(status_code=400, detail="Unsupported debug stage.")

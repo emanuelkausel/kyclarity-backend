@@ -214,7 +214,7 @@ class OwnershipEdgeCanonicalizationTests(unittest.TestCase):
         self.assertEqual(merged[0].relationship_type, "owns")
         self.assertEqual(merged[0].ownership_percent, 100.0)
 
-    def test_source_bound_sole_shareholder_clause_preserves_role_beside_economics(self):
+    def test_source_bound_sole_shareholder_clause_has_one_canonical_economic_edge(self):
         assertion = {
             "source_document_id": "document-synthetic-1",
             "source_file": "synthetic-formation-deed.txt",
@@ -244,23 +244,13 @@ class OwnershipEdgeCanonicalizationTests(unittest.TestCase):
         deduped = deduplicate_relationships([relationship])
         merged = merge_relationships(deduped)
 
-        self.assertEqual(
-            {item.relationship_type for item in merged},
-            {"owns", "shareholder_of"},
-        )
-        economic = next(item for item in merged if item.relationship_type == "owns")
-        role = next(item for item in merged if item.relationship_type == "shareholder_of")
+        self.assertEqual(len(merged), 1)
+        economic = merged[0]
+        self.assertEqual(economic.relationship_type, "owns")
         self.assertEqual(economic.ownership_percent, 100.0)
-        self.assertTrue(
-            all(
-                getattr(role, field) is None
-                for field in ("ownership_percent", "amount", "paid_amount", "currency", "amount_kind")
-            )
-        )
-        self.assertEqual(role.ownership_basis, "unknown")
-        self.assertEqual(len(role.evidence_references), 1)
-        role_reference = role.evidence_references[0]
-        self.assertEqual(role_reference.provenance_type, "explicit_shareholder_role")
+        self.assertEqual(len(economic.evidence_references), 1)
+        role_reference = economic.evidence_references[0]
+        self.assertEqual(role_reference.provenance_type, "formation_deed_sole_holder")
         for field, value in assertion.items():
             self.assertEqual(getattr(role_reference, field), value)
 

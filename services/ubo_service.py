@@ -25,6 +25,13 @@ HISTORICAL_RELATIONSHIP_PATTERN = re.compile(
     r"ausgeschieden|beendet|aufgehoben)\b",
     re.I,
 )
+OWNERSHIP_COMPLETENESS_AMBIGUITIES = frozenset(
+    {
+        "ownership:direct_layer_incomplete",
+        "ownership:ultimate_chain_incomplete",
+        "ownership:upstream_corporate_chain_unresolved",
+    }
+)
 
 
 def _weakest_confidence(*values: str | None) -> str:
@@ -87,27 +94,67 @@ def build_ubo_analysis(
     share_capital: float | None,
     capital_evidence: str | None,
     ambiguities: list[str],
+    historical: bool = False,
+    not_applicable: bool = False,
 ) -> Any:
-    """Derive UBOs deterministically from the normalized relationship graph."""
+    """Derive UBOs and ownership-chain completeness deterministically.
 
-    if not any(entity.entity_type in {"company", "foundation", "trust"} for entity in entities):
+    ``historical`` and ``not_applicable`` are optional so existing callers keep
+    their positional contract while document-aware callers can prevent a
+    historical or inapplicable source from becoming a current UBO conclusion.
+    """
+
+    eligible_entities = [
+        entity
+        for entity in entities
+        if entity.entity_type in {"company", "foundation", "trust"}
+    ]
+    if not eligible_entities or not_applicable:
+        target_entity = resolve_target_entity(entities, relationships) if eligible_entities else None
+        terminal_ambiguities = sorted(set(ambiguities))
+        not_applicable_notes = (
+            [
+                "Partner liability amounts describe legal liability, not economic ownership; "
+                "no ownership percentage was inferred."
+            ]
+            if not_applicable
+            else []
+        )
         return UBOAnalysis.model_validate(
             {
-                "target_entity": None,
+                "target_entity": target_entity.name if target_entity else None,
                 "methodology_version": "python-ubo-engine-v2",
                 "ubo_list": [],
                 "ownership_ubos": [],
                 "foundation_ubos": [],
                 "control_ubos": [],
                 "fallback_ubos": [],
+                "fallback_candidates": [],
+                "direct_ownership_layer_complete": False,
+                "ultimate_ownership_chain_complete": False,
+                "resolved_direct_ownership_percent": 0.0,
+                "resolved_ultimate_ownership_percent": 0.0,
+                "unresolved_upstream_entities": [],
+                "ubo_resolution_status": (
+                    "not_applicable" if not_applicable else "unresolved"
+                ),
                 "chains": [],
-                "notes": [],
-                "unresolved_ambiguities": [],
+                "notes": not_applicable_notes,
+                "unresolved_ambiguities": terminal_ambiguities,
             }
         )
 
     alias_index = build_entity_alias_index(entities)
+    input_ambiguities = list(ambiguities)
     analysis_ambiguities = list(ambiguities)
+
+    def has_fact_safety_ambiguities() -> bool:
+        """Separate fact reliability from graph-completeness reporting."""
+
+        return any(
+            ambiguity not in OWNERSHIP_COMPLETENESS_AMBIGUITIES
+            for ambiguity in analysis_ambiguities
+        )
     normalized_relationships = [normalize_relationship(relationship) for relationship in relationships]
     historical_general_partner_relationships = [
         relationship
@@ -244,9 +291,146 @@ def build_ubo_analysis(
         resolved_target_key = canonicalize_name(target_entity.name) if target_entity is not None else None
         if target_entity is None or resolved_target_key == partnership_target_key:
             target_entity = partnership_target
+
+    def percentage_layer_is_complete(total: float) -> bool:
+        """Accept only a narrow rounding tolerance around a complete 100%."""
+
+        return 99.5 <= total <= 100.5
+
+    unresolved_upstream_by_key: dict[str, str] = {}
+
+    def mark_unresolved_upstream(entity_name: str) -> None:
+        """Keep one stable display name for each unresolved corporate owner."""
+
+        key = canonicalize_name(entity_name)
+        if key:
+            unresolved_upstream_by_key.setdefault(key, entity_name)
+
+    resolved_direct_ownership_percent = 0.0
+    direct_ownership_overallocated = False
+    direct_ownership_layer_complete = False
+    target_has_ownership_evidence = False
+    direct_corporate_owners: list[Entity] = []
+    target_key = canonicalize_name(target_entity.name) if target_entity else ""
+    if target_entity and target_entity.entity_type == "company":
+        target_numeric_edges = incoming_ownership.get(target_key, [])
+        target_unknown_edges = unknown_incoming_ownership.get(target_key, [])
+        target_has_ownership_evidence = bool(target_numeric_edges or target_unknown_edges)
+        direct_layer_unsafe = bool(target_unknown_edges)
+
+        for relationship in target_unknown_edges:
+            owner = resolve_entity_reference(
+                relationship.from_entity_name,
+                alias_index=alias_index,
+                preferred_types=("person", "company", "foundation", "trust"),
+            )
+            if owner is not None and owner.entity_type == "company":
+                mark_unresolved_upstream(owner.name)
+
+        for relationship in target_numeric_edges:
+            # An extracted effective-indirect summary can help resolve an
+            # ultimate owner but does not prove the target's direct layer.
+            if relationship.ownership_basis == "indirect":
+                direct_layer_unsafe = True
+                continue
+            owner = resolve_entity_reference(
+                relationship.from_entity_name,
+                alias_index=alias_index,
+                preferred_types=("person", "company", "foundation", "trust"),
+            )
+            if owner is None:
+                direct_layer_unsafe = True
+                continue
+            if canonicalize_name(owner.name) in conflicting_summary_source_keys:
+                direct_layer_unsafe = True
+                if owner.entity_type == "company":
+                    mark_unresolved_upstream(owner.name)
+                continue
+            resolved_direct_ownership_percent += float(relationship.ownership_percent)
+            if owner.entity_type == "company":
+                direct_corporate_owners.append(owner)
+
+        resolved_direct_ownership_percent = round(resolved_direct_ownership_percent, 4)
+        direct_ownership_overallocated = resolved_direct_ownership_percent > 100.5
+        if direct_ownership_overallocated:
+            # Conflicting current ownership assertions remain available in the
+            # graph, but their impossible aggregate is not a resolved fact.
+            analysis_ambiguities.append("ownership:direct_layer_exceeds_100")
+            direct_layer_unsafe = True
+            resolved_direct_ownership_percent = 0.0
+        direct_ownership_layer_complete = (
+            target_has_ownership_evidence
+            and not direct_layer_unsafe
+            and percentage_layer_is_complete(resolved_direct_ownership_percent)
+        )
+        if not direct_ownership_layer_complete:
+            analysis_ambiguities.append("ownership:direct_layer_incomplete")
+
+    overallocated_corporate_layer_keys: set[str] = set()
+
+    def inspect_corporate_upstream(company: Entity, active: set[str]) -> None:
+        """Mark corporate branches whose natural-person ownership is incomplete."""
+
+        company_key = canonicalize_name(company.name)
+        if company_key in active:
+            mark_unresolved_upstream(company.name)
+            return
+
+        active = active | {company_key}
+        numeric_edges = incoming_ownership.get(company_key, [])
+        unknown_edges = unknown_incoming_ownership.get(company_key, [])
+        safe_direct_edges: list[tuple[Relationship, Entity]] = []
+        branch_unsafe = bool(unknown_edges)
+
+        for relationship in numeric_edges:
+            owner = resolve_entity_reference(
+                relationship.from_entity_name,
+                alias_index=alias_index,
+                preferred_types=("person", "company", "foundation", "trust"),
+            )
+            if owner is None:
+                branch_unsafe = True
+                continue
+            if canonicalize_name(owner.name) in conflicting_summary_source_keys:
+                branch_unsafe = True
+                continue
+            if relationship.ownership_basis == "indirect":
+                # A collapsed summary does not expose every legal link in the
+                # ultimate chain, even if its effective percentage is useful.
+                branch_unsafe = True
+            else:
+                safe_direct_edges.append((relationship, owner))
+            if owner.entity_type == "company":
+                inspect_corporate_upstream(owner, active)
+
+        safe_direct_total = sum(
+            float(relationship.ownership_percent)
+            for relationship, _owner in safe_direct_edges
+        )
+        if safe_direct_total > 100.5:
+            # Keep the contradictory source edges in the graph, but do not let
+            # a small downstream stake dilute their impossible allocation below
+            # the final aggregate guard.
+            overallocated_corporate_layer_keys.add(company_key)
+            analysis_ambiguities.append("ownership:corporate_layer_exceeds_100")
+            branch_unsafe = True
+        if (
+            branch_unsafe
+            or not safe_direct_edges
+            or not percentage_layer_is_complete(safe_direct_total)
+        ):
+            mark_unresolved_upstream(company.name)
+
+    for direct_corporate_owner in direct_corporate_owners:
+        inspect_corporate_upstream(direct_corporate_owner, set())
+
+    if unresolved_upstream_by_key:
+        analysis_ambiguities.append("ownership:upstream_corporate_chain_unresolved")
+
     chains: list[dict[str, Any]] = []
     ownership_totals: defaultdict[str, float] = defaultdict(float)
     ownership_chain_strings: defaultdict[str, list[str]] = defaultdict(list)
+    ownership_chain_bases: defaultdict[str, list[str]] = defaultdict(list)
     ownership_chain_confidences: defaultdict[str, list[str]] = defaultdict(list)
     foundation_chain_strings: defaultdict[str, list[str]] = defaultdict(list)
     control_chain_strings: defaultdict[str, list[str]] = defaultdict(list)
@@ -263,6 +447,10 @@ def build_ubo_analysis(
     ) -> None:
         target_key = canonicalize_name(target_name)
         if target_key in visited:
+            return
+        if target_key in overallocated_corporate_layer_keys:
+            # This branch failed its own ownership-layer invariant. Publishing
+            # derived people or paths from it would select contradictory facts.
             return
         visited = visited | {target_key}
         for relationship in incoming_ownership.get(target_key, []):
@@ -293,7 +481,12 @@ def build_ubo_analysis(
             if owner_entity.entity_type == "person":
                 person_name = owner_entity.name
                 next_path = [person_name, *path]
-                basis = "direct" if len(next_path) == 2 else "indirect"
+                basis = (
+                    "direct"
+                    if len(next_path) == 2
+                    and relationship.ownership_basis != "indirect"
+                    else "indirect"
+                )
                 chains.append(
                     {
                         "ubo_name": person_name,
@@ -304,6 +497,7 @@ def build_ubo_analysis(
                 )
                 ownership_totals[person_name] += effective_percent
                 ownership_chain_strings[person_name].append(" -> ".join(next_path))
+                ownership_chain_bases[person_name].append(basis)
                 ownership_chain_confidences[person_name].append(edge_confidence)
             else:
                 if owner_entity.entity_type in {"foundation", "trust"}:
@@ -373,16 +567,52 @@ def build_ubo_analysis(
             continue
         foundation_exposure[foundation_names[foundation_key]] = total_exposure
 
+    resolved_ultimate_ownership_percent = round(sum(ownership_totals.values()), 4)
+    ultimate_ownership_overallocated = resolved_ultimate_ownership_percent > 100.5
+    if ultimate_ownership_overallocated:
+        analysis_ambiguities.append("ownership:ultimate_chain_exceeds_100")
+    if direct_ownership_overallocated or ultimate_ownership_overallocated:
+        # An impossible allocation cannot support a current numeric UBO
+        # conclusion. Preserve the source relationships in the graph and
+        # abstain in the derived analysis instead of clamping or choosing one.
+        resolved_ultimate_ownership_percent = 0.0
+        ownership_totals.clear()
+        ownership_chain_strings.clear()
+        ownership_chain_bases.clear()
+        ownership_chain_confidences.clear()
+        chains.clear()
+    ultimate_ownership_chain_complete = bool(
+        target_entity
+        and target_entity.entity_type == "company"
+        and direct_ownership_layer_complete
+        and not unresolved_upstream_by_key
+        and not ownership_cycle_detected
+        and not conflicting_summary_source_keys
+        and percentage_layer_is_complete(resolved_ultimate_ownership_percent)
+    )
+    if (
+        target_entity
+        and target_entity.entity_type == "company"
+        and not ultimate_ownership_chain_complete
+    ):
+        analysis_ambiguities.append("ownership:ultimate_chain_incomplete")
+
     ownership_ubos: list[dict[str, Any]] = []
     for person_name, total_percent in sorted(ownership_totals.items()):
         if total_percent < 25:
             continue
         basis = (
             "direct_ownership"
-            if all(len(chain.split(" -> ")) == 2 for chain in ownership_chain_strings[person_name])
+            if ownership_chain_bases[person_name]
+            and all(chain_basis == "direct" for chain_basis in ownership_chain_bases[person_name])
             else "indirect_ownership"
         )
-        policy_confidence = "high" if share_capital is not None and not analysis_ambiguities else ("medium" if not analysis_ambiguities else "low")
+        fact_safety_ambiguities = has_fact_safety_ambiguities()
+        policy_confidence = (
+            "high"
+            if share_capital is not None and not fact_safety_ambiguities
+            else ("medium" if not fact_safety_ambiguities else "low")
+        )
         confidence = _weakest_confidence(
             policy_confidence,
             *ownership_chain_confidences[person_name],
@@ -449,7 +679,7 @@ def build_ubo_analysis(
                     control_basis="foundation_control",
                     chains=[chain_str],
                     confidence=_weakest_confidence(
-                        "medium" if analysis_ambiguities else "high",
+                        "medium" if has_fact_safety_ambiguities() else "high",
                         normalized.confidence,
                         person.confidence,
                     ),
@@ -492,7 +722,7 @@ def build_ubo_analysis(
                 control_basis="other_control",
                 chains=[chain_str],
                 confidence=_weakest_confidence(
-                    "low" if analysis_ambiguities else "medium",
+                    "low" if has_fact_safety_ambiguities() else "medium",
                     normalized.confidence,
                     person.confidence,
                 ),
@@ -624,7 +854,7 @@ def build_ubo_analysis(
                         control_basis="other_control",
                         chains=chain_strings,
                         confidence=_weakest_confidence(
-                            "low" if analysis_ambiguities else "medium",
+                            "low" if has_fact_safety_ambiguities() else "medium",
                             normalized.confidence,
                             controller_entity.confidence,
                             *path_confidences,
@@ -632,11 +862,18 @@ def build_ubo_analysis(
                     )
                 )
 
-    seen_ubo_keys = {canonicalize_name(item["person_name"]) for item in ownership_ubos + foundation_ubos + control_ubos}
-    fallback_ubos: list[dict[str, Any]] = []
-    if not seen_ubo_keys and target_entity and not analysis_ambiguities:
-        for relationship in relationships:
-            normalized = normalize_relationship(relationship)
+    seen_ubo_keys = {
+        canonicalize_name(item["person_name"])
+        for item in ownership_ubos + foundation_ubos + control_ubos
+    }
+    fallback_candidates_by_key: dict[str, dict[str, Any]] = {}
+    candidate_blockers = [
+        ambiguity
+        for ambiguity in analysis_ambiguities
+        if ambiguity not in OWNERSHIP_COMPLETENESS_AMBIGUITIES
+    ]
+    if not seen_ubo_keys and target_entity and not input_ambiguities and not candidate_blockers:
+        for normalized in active_relationships:
             if normalized.relationship_type != "managing_director_of":
                 continue
             if canonicalize_name(normalized.to_entity_name) != canonicalize_name(target_entity.name):
@@ -648,26 +885,27 @@ def build_ubo_analysis(
             )
             if not person or person.entity_type != "person":
                 continue
-            chains.append(
-                {
-                    "ubo_name": person.name,
-                    "path": [person.name, target_entity.name],
-                    "effective_ownership_percent": None,
-                    "basis": "control_only",
-                }
+            candidate = make_ubo_item(
+                person_name=person.name,
+                percent=None,
+                control_basis="senior_managing_official",
+                chains=[f"{person.name} -> {target_entity.name}"],
+                confidence="low",
+                # The list location conveys candidate status. Marking this as
+                # an actual fallback UBO would let legacy consumers finalize a
+                # person whose legal fallback decision has not been made.
+                is_fallback_ubo=False,
             )
-            fallback_ubos.append(
-                make_ubo_item(
-                    person_name=person.name,
-                    percent=None,
-                    control_basis="senior_managing_official",
-                    chains=[f"{person.name} -> {target_entity.name}"],
-                    confidence="low",
-                    is_fallback_ubo=True,
-                )
+            fallback_candidates_by_key.setdefault(
+                canonicalize_name(person.name),
+                candidate,
             )
 
-    all_ubo_items = ownership_ubos + foundation_ubos + control_ubos + fallback_ubos
+    fallback_candidates = list(fallback_candidates_by_key.values())
+    # Kept as an empty compatibility field: a senior managing official is a
+    # review candidate until a separate legal decision finalizes the fallback.
+    fallback_ubos: list[dict[str, Any]] = []
+    all_ubo_items = ownership_ubos + foundation_ubos + control_ubos
     deduped_ubo_items: dict[str, dict[str, Any]] = {}
     for item in all_ubo_items:
         key = canonicalize_name(item["person_name"])
@@ -704,12 +942,36 @@ def build_ubo_analysis(
         notes.append("Stammkapital erkannt.")
     if foundation_ubos:
         notes.append("Foundation-related UBOs classified under WiEReG foundation control rules.")
-    if fallback_ubos:
+    if fallback_candidates:
         notes.append(
-            "Senior managing official fallback applied because no ownership or control UBO could be established."
+            "Senior managing official fallback candidate identified; no ownership or control UBO was finalized."
         )
 
     unresolved = add_fn_ambiguity_notes(entities, analysis_ambiguities)
+
+    substantive_ubos = bool(ownership_ubos or foundation_ubos or control_ubos)
+    resolution_blockers = [
+        ambiguity
+        for ambiguity in unresolved
+        if ambiguity not in OWNERSHIP_COMPLETENESS_AMBIGUITIES
+    ]
+    if historical:
+        ubo_resolution_status = "historical_only"
+    elif substantive_ubos:
+        ownership_conclusion_complete = (
+            ultimate_ownership_chain_complete
+            if target_has_ownership_evidence
+            else True
+        )
+        ubo_resolution_status = (
+            "determined"
+            if ownership_conclusion_complete and not resolution_blockers
+            else "partial"
+        )
+    elif fallback_candidates:
+        ubo_resolution_status = "fallback_candidate"
+    else:
+        ubo_resolution_status = "unresolved"
 
     def ubo_sort_key(item: dict[str, Any]) -> tuple[Any, ...]:
         return (
@@ -738,6 +1000,16 @@ def build_ubo_analysis(
             "foundation_ubos": sorted(foundation_ubos, key=ubo_sort_key),
             "control_ubos": sorted(control_ubos, key=ubo_sort_key),
             "fallback_ubos": sorted(fallback_ubos, key=ubo_sort_key),
+            "fallback_candidates": sorted(fallback_candidates, key=ubo_sort_key),
+            "direct_ownership_layer_complete": direct_ownership_layer_complete,
+            "ultimate_ownership_chain_complete": ultimate_ownership_chain_complete,
+            "resolved_direct_ownership_percent": resolved_direct_ownership_percent,
+            "resolved_ultimate_ownership_percent": resolved_ultimate_ownership_percent,
+            "unresolved_upstream_entities": sorted(
+                unresolved_upstream_by_key.values(),
+                key=canonicalize_name,
+            ),
+            "ubo_resolution_status": ubo_resolution_status,
             "chains": ordered_chains,
             "notes": sorted(set(note for note in notes if note)),
             "unresolved_ambiguities": unresolved,

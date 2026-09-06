@@ -7,7 +7,7 @@ import unicodedata
 from datetime import datetime, timezone
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from domain.logging_utils import project_public_error
 from services.registry.schemas import RegistryCheckResult
@@ -32,6 +32,20 @@ _PRIMARY_PROVENANCE_FIELDS = (
     "evidence_text",
     "extraction_method",
 )
+
+
+def _validate_iso_calendar_date(value: str | None, *, field_label: str) -> str | None:
+    """Accept only unambiguous ISO dates that exist in the calendar."""
+
+    if value is None:
+        return None
+    if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+        raise ValueError(f"{field_label} must use ISO YYYY-MM-DD format")
+    try:
+        datetime.strptime(value, "%Y-%m-%d")
+    except ValueError as exc:
+        raise ValueError(f"{field_label} must be a valid calendar date") from exc
+    return value
 
 
 def _deduplicate_public_references_on_input(value: Any) -> Any:
@@ -83,6 +97,11 @@ class ExtractionStatusEventContract(_PublicContractModel):
     extraction_method: str | None = None
     evidence_references: list[ExtractionEvidenceReferenceContract] = Field(default_factory=list)
     confidence: str | None = None
+
+    @field_validator("event_date")
+    @classmethod
+    def validate_event_date(cls, value: str | None) -> str | None:
+        return _validate_iso_calendar_date(value, field_label="status event date")
 
     @model_validator(mode="before")
     @classmethod
@@ -238,6 +257,16 @@ class ExtractionUBOChainContract(_PublicContractModel):
     basis: str | None = None
 
 
+_UBO_PERSON_LIST_FIELDS = (
+    "ubo_list",
+    "ownership_ubos",
+    "foundation_ubos",
+    "control_ubos",
+    "fallback_ubos",
+    "fallback_candidates",
+)
+
+
 class ExtractionAmbiguityDetailContract(_PublicContractModel):
     code: str
     message: str
@@ -252,6 +281,20 @@ class ExtractionUBOAnalysisContract(_PublicContractModel):
     foundation_ubos: list[ExtractionUBOItemContract] = Field(default_factory=list)
     control_ubos: list[ExtractionUBOItemContract] = Field(default_factory=list)
     fallback_ubos: list[ExtractionUBOItemContract] = Field(default_factory=list)
+    fallback_candidates: list[ExtractionUBOItemContract] = Field(default_factory=list)
+    direct_ownership_layer_complete: bool = False
+    ultimate_ownership_chain_complete: bool = False
+    resolved_direct_ownership_percent: float = Field(default=0.0, ge=0.0, le=100.5)
+    resolved_ultimate_ownership_percent: float = Field(default=0.0, ge=0.0, le=100.5)
+    unresolved_upstream_entities: list[str] = Field(default_factory=list)
+    ubo_resolution_status: Literal[
+        "determined",
+        "partial",
+        "unresolved",
+        "fallback_candidate",
+        "historical_only",
+        "not_applicable",
+    ] = "unresolved"
     chains: list[ExtractionUBOChainContract] = Field(default_factory=list)
     notes: list[str] = Field(default_factory=list)
     unresolved_ambiguities: list[str] = Field(default_factory=list)
@@ -262,6 +305,119 @@ class ExtractionUBOAnalysisContract(_PublicContractModel):
     unsupported_regions: list[str] = Field(default_factory=list)
     weak_evidence_flags: list[str] = Field(default_factory=list)
     ambiguity_details: list[ExtractionAmbiguityDetailContract] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def validate_explicit_resolution_state(self) -> "ExtractionUBOAnalysisContract":
+        """Keep explicit completeness and resolution states internally consistent."""
+
+        supplied_fields = self.model_fields_set
+        if (
+            "direct_ownership_layer_complete" in supplied_fields
+            and self.direct_ownership_layer_complete
+            and not 99.5 <= self.resolved_direct_ownership_percent <= 100.5
+        ):
+            raise ValueError(
+                "complete direct ownership requires resolved direct ownership near 100 percent"
+            )
+
+        if (
+            "ultimate_ownership_chain_complete" in supplied_fields
+            and self.ultimate_ownership_chain_complete
+        ):
+            if not self.direct_ownership_layer_complete:
+                raise ValueError(
+                    "complete ultimate ownership requires a complete direct ownership layer"
+                )
+            if not 99.5 <= self.resolved_ultimate_ownership_percent <= 100.5:
+                raise ValueError(
+                    "complete ultimate ownership requires resolved ultimate ownership "
+                    "near 100 percent"
+                )
+            if self.unresolved_upstream_entities:
+                raise ValueError(
+                    "complete ultimate ownership cannot contain unresolved upstream entities"
+                )
+
+        # Historical payloads can contain legacy UBO lists without the additive
+        # resolution status. Their default must not reinterpret those results.
+        if "ubo_resolution_status" not in supplied_fields:
+            return self
+
+        finalized_lists = (
+            self.ubo_list,
+            self.ownership_ubos,
+            self.foundation_ubos,
+            self.control_ubos,
+            self.fallback_ubos,
+        )
+        has_finalized_ubo = any(finalized_lists)
+        has_candidates = bool(self.fallback_candidates)
+
+        if self.ubo_resolution_status == "fallback_candidate":
+            if not has_candidates:
+                raise ValueError(
+                    "fallback_candidate resolution requires at least one fallback candidate"
+                )
+            if has_finalized_ubo or self.chains:
+                raise ValueError(
+                    "fallback_candidate resolution cannot expose finalized UBO conclusions"
+                )
+            if any(candidate.is_fallback_ubo for candidate in self.fallback_candidates):
+                raise ValueError("fallback candidates cannot be marked as finalized fallback UBOs")
+        elif self.ubo_resolution_status != "historical_only" and has_candidates:
+            raise ValueError(
+                "fallback candidates require fallback_candidate or historical_only resolution"
+            )
+
+        if self.ubo_resolution_status == "determined":
+            categorized_final_lists = (
+                self.ownership_ubos,
+                self.foundation_ubos,
+                self.control_ubos,
+            )
+            if not any(categorized_final_lists):
+                raise ValueError(
+                    "determined resolution requires a categorized final UBO basis"
+                )
+
+            completeness_fields = {
+                "direct_ownership_layer_complete",
+                "ultimate_ownership_chain_complete",
+                "resolved_direct_ownership_percent",
+                "resolved_ultimate_ownership_percent",
+                "unresolved_upstream_entities",
+            }
+            if (
+                self.ownership_ubos
+                and supplied_fields.intersection(completeness_fields)
+                and not self.ultimate_ownership_chain_complete
+            ):
+                raise ValueError(
+                    "determined ownership basis requires a complete ultimate ownership chain"
+                )
+
+        if self.ubo_resolution_status in {"determined", "partial"} and not self.ubo_list:
+            raise ValueError(
+                f"{self.ubo_resolution_status} resolution requires a finalized UBO list"
+            )
+        if self.ubo_resolution_status == "unresolved" and (
+            has_finalized_ubo or self.chains
+        ):
+            raise ValueError(
+                "unresolved resolution cannot expose finalized UBO conclusions or chains"
+            )
+        if self.ubo_resolution_status == "not_applicable" and (
+            has_finalized_ubo
+            or has_candidates
+            or self.chains
+            or self.direct_ownership_layer_complete
+            or self.ultimate_ownership_chain_complete
+            or self.resolved_direct_ownership_percent
+            or self.resolved_ultimate_ownership_percent
+            or self.unresolved_upstream_entities
+        ):
+            raise ValueError("not_applicable resolution cannot expose UBO conclusions")
+        return self
 
 
 class ExtractionProcessingErrorContract(_PublicContractModel):
@@ -337,6 +493,11 @@ class IdentityHolderContract(_PublicContractModel):
     page: int | None = Field(default=None, ge=1)
     confidence_dimensions: ExtractionConfidenceDimensionsContract | None = None
 
+    @field_validator("birth_date")
+    @classmethod
+    def validate_birth_date(cls, value: str | None) -> str | None:
+        return _validate_iso_calendar_date(value, field_label="birth date")
+
 
 class IdentityDocumentContract(_PublicContractModel):
     id: str | None = None
@@ -365,7 +526,16 @@ def _has_meaningful_content(value: Any) -> bool:
     """Distinguish an actual result component from an empty legacy projection."""
 
     if isinstance(value, BaseModel):
-        return _has_meaningful_content(value.model_dump(mode="python", exclude_none=True))
+        # Additive model defaults are schema shape, not extracted facts.  In
+        # particular, a default UBO resolution state must not turn an otherwise
+        # empty legacy result stub into a substantive result component.
+        return _has_meaningful_content(
+            value.model_dump(
+                mode="python",
+                exclude_none=True,
+                exclude_defaults=True,
+            )
+        )
     if isinstance(value, dict):
         return any(_has_meaningful_content(item) for item in value.values())
     if isinstance(value, (list, tuple, set)):
@@ -473,6 +643,7 @@ def _validate_ubo_target_identity(
         "foundation_ubos",
         "control_ubos",
         "fallback_ubos",
+        "fallback_candidates",
         "chains",
     )
     has_conclusion = any(ubo.get(field_name) not in (None, [], ()) for field_name in conclusion_fields)
@@ -511,6 +682,47 @@ def _validate_ubo_target_identity(
     }
     if _normalize_public_name(target_name) not in allowed_names:
         raise ValueError(f"{context} target_entity must match its referenced entity or alias")
+
+    for list_name in _UBO_PERSON_LIST_FIELDS:
+        for item_index, item in enumerate(ubo.get(list_name) or []):
+            item_payload = _contract_dict(item)
+            ubo_entity_id = item_payload.get("ubo_entity_id")
+            if ubo_entity_id is None:
+                # The identifier was added after the original list shape. An
+                # omitted/null value remains readable for stored legacy jobs.
+                continue
+            matching_people = [
+                entity
+                for entity in entities
+                if str(_contract_dict(entity).get("id") or "") == str(ubo_entity_id)
+                and _contract_dict(entity).get("type") == "person"
+            ]
+            if len(matching_people) != 1:
+                raise ValueError(
+                    f"{context} {list_name}[{item_index}] ubo_entity_id must reference "
+                    "exactly one scoped person entity"
+                )
+            person_entity = _contract_dict(matching_people[0])
+            person_names = {
+                normalized
+                for value in (
+                    person_entity.get("name"),
+                    person_entity.get("display_name"),
+                    person_entity.get("canonical_name"),
+                )
+                if (normalized := _normalize_public_name(value))
+            }
+            for name_field in ("person_name", "canonical_name"):
+                item_name = item_payload.get(name_field)
+                if name_field == "canonical_name" and item_name is None:
+                    # This field remains optional for stored items created
+                    # before canonical person labels were projected.
+                    continue
+                if _normalize_public_name(item_name) not in person_names:
+                    raise ValueError(
+                        f"{context} {list_name}[{item_index}] {name_field} must match "
+                        "its referenced person entity"
+                    )
 
 
 def _validate_source_document_references(
@@ -592,6 +804,57 @@ class CorporateTargetContract(_PublicContractModel):
     ubo_analysis: ExtractionUBOAnalysisContract = Field(default_factory=ExtractionUBOAnalysisContract)
     quality: ExtractionQualityContract = Field(default_factory=ExtractionQualityContract)
     registry_subject: RegistrySubjectContract | None = None
+    # This target-local status is authoritative. The dossier summary below is
+    # only a distribution and must not overwrite a stronger individual result.
+    result_status: Literal["complete", "partial", "review", "failed"] | None = None
+
+    @model_validator(mode="after")
+    def validate_explicit_ubo_completeness(self) -> "CorporateTargetContract":
+        """Prevent additive target summaries from overstating incomplete UBO work."""
+
+        ubo_fields = self.ubo_analysis.model_fields_set
+        resolution_incomplete = (
+            "ubo_resolution_status" in ubo_fields
+            and self.ubo_analysis.ubo_resolution_status
+            in {"partial", "unresolved", "fallback_candidate", "historical_only"}
+        )
+        unresolved_upstream = (
+            "unresolved_upstream_entities" in ubo_fields
+            and bool(self.ubo_analysis.unresolved_upstream_entities)
+        )
+        has_ownership_basis = bool(self.ubo_analysis.ownership_ubos) or any(
+            basis in {"direct_ownership", "indirect_ownership"}
+            for item in self.ubo_analysis.ubo_list
+            for basis in item.control_basis
+        )
+        ownership_chain_incomplete = (
+            has_ownership_basis
+            and "ultimate_ownership_chain_complete" in ubo_fields
+            and not self.ubo_analysis.ultimate_ownership_chain_complete
+        )
+        if not (
+            resolution_incomplete
+            or unresolved_upstream
+            or ownership_chain_incomplete
+        ):
+            return self
+
+        if (
+            "result_status" in self.model_fields_set
+            and self.result_status == "complete"
+        ):
+            raise ValueError("incomplete UBO resolution cannot have complete target status")
+        if (
+            "evidence_coverage" in self.quality.model_fields_set
+            and self.quality.evidence_coverage == "complete"
+        ):
+            raise ValueError("incomplete UBO resolution cannot have complete evidence coverage")
+        if (
+            "confidence" in self.quality.model_fields_set
+            and self.quality.confidence == "high"
+        ):
+            raise ValueError("incomplete UBO resolution cannot have high overall confidence")
+        return self
 
 
 class CorporateDocumentContract(_PublicContractModel):
@@ -600,11 +863,84 @@ class CorporateDocumentContract(_PublicContractModel):
     source_document_id: str
     source_file: str | None = None
     document_class: str | None = None
+    document_kind: str | None = None
+    issued_at: str | None = None
+    as_of_date: str | None = None
+    registration_date: str | None = None
+    is_historical: bool = False
+    freshness_status: Literal["current", "stale", "historical", "future_dated", "unknown"] | None = None
+    freshness_age_days: int | None = Field(default=None, ge=0)
+    source_label: str | None = None
     pipeline: str | None = None
     target_entity_ids: list[str] = Field(default_factory=list)
     target_scope_ids: list[str] = Field(default_factory=list)
     quality: ExtractionQualityContract | None = None
     processing_errors: list[ExtractionProcessingErrorContract] = Field(default_factory=list)
+
+    @field_validator("issued_at", "as_of_date", "registration_date")
+    @classmethod
+    def validate_iso_calendar_date(cls, value: str | None) -> str | None:
+        return _validate_iso_calendar_date(value, field_label="document date")
+
+    @model_validator(mode="after")
+    def validate_explicit_formation_history(self) -> "CorporateDocumentContract":
+        """Keep explicitly supplied document semantics internally consistent."""
+
+        supplied_fields = self.model_fields_set
+        class_is_formation = self.document_class == "formation_deed"
+        kind_is_formation = self.document_kind == "formation_deed"
+        if {"document_class", "document_kind"}.issubset(supplied_fields) and (
+            class_is_formation != kind_is_formation
+        ):
+            raise ValueError("formation document_class and document_kind must agree")
+
+        formation_is_explicit = (
+            "document_class" in supplied_fields and class_is_formation
+        ) or ("document_kind" in supplied_fields and kind_is_formation)
+        if formation_is_explicit:
+            if "is_historical" in supplied_fields and not self.is_historical:
+                raise ValueError("formation documents must be historical")
+            if (
+                "freshness_status" in supplied_fields
+                and self.freshness_status != "historical"
+            ):
+                raise ValueError("formation documents must have historical freshness")
+
+        if {"is_historical", "freshness_status"}.issubset(supplied_fields):
+            if self.is_historical and self.freshness_status == "current":
+                raise ValueError("historical documents cannot have current freshness")
+            if not self.is_historical and self.freshness_status == "historical":
+                raise ValueError("current documents cannot have historical freshness")
+        return self
+
+
+class CorporateDossierResultCountsContract(_PublicContractModel):
+    """Counts of independently reviewable target or unresolved-document scopes."""
+
+    complete: int = Field(default=0, ge=0)
+    partial: int = Field(default=0, ge=0)
+    review: int = Field(default=0, ge=0)
+    failed: int = Field(default=0, ge=0)
+
+
+class CorporateDossierConfidenceCountsContract(_PublicContractModel):
+    """Distribution of authoritative target confidence values."""
+
+    high: int = Field(default=0, ge=0)
+    medium: int = Field(default=0, ge=0)
+    low: int = Field(default=0, ge=0)
+    unknown: int = Field(default=0, ge=0)
+
+
+def _dossier_result_status_from_counts(counts: dict[str, int]) -> str:
+    """Return the canonical aggregate label for one result distribution."""
+
+    populated_statuses = [status for status, count in counts.items() if count]
+    if not populated_statuses:
+        return "empty"
+    if len(populated_statuses) == 1:
+        return populated_statuses[0]
+    return "mixed"
 
 
 class CorporateDossierContract(_PublicContractModel):
@@ -618,6 +954,41 @@ class CorporateDossierContract(_PublicContractModel):
     target_count: int = Field(default=0, ge=0)
     entity_count: int = Field(default=0, ge=0)
     relationship_count: int = Field(default=0, ge=0)
+    result_scope_count: int = Field(default=0, ge=0)
+    result_status: Literal["complete", "partial", "review", "failed", "mixed", "empty"] = "empty"
+    result_counts: CorporateDossierResultCountsContract = Field(
+        default_factory=CorporateDossierResultCountsContract
+    )
+    confidence_counts: CorporateDossierConfidenceCountsContract = Field(
+        default_factory=CorporateDossierConfidenceCountsContract
+    )
+
+    @model_validator(mode="after")
+    def validate_explicit_result_distribution(self) -> "CorporateDossierContract":
+        """Validate only additive summary members supplied by the caller.
+
+        Existing stored responses predate these fields.  Their Pydantic
+        defaults therefore remain acceptable, while newly emitted summaries
+        cannot disagree internally.
+        """
+
+        supplied_fields = self.model_fields_set
+        if "result_counts" not in supplied_fields:
+            return self
+
+        counts = self.result_counts.model_dump(mode="python")
+        counted_scopes = sum(counts.values())
+        if (
+            "result_scope_count" in supplied_fields
+            and counted_scopes != self.result_scope_count
+        ):
+            raise ValueError("dossier result_counts must sum to result_scope_count")
+
+        if "result_status" in supplied_fields:
+            expected_status = _dossier_result_status_from_counts(counts)
+            if self.result_status != expected_status:
+                raise ValueError("dossier result_status must summarize result_counts")
+        return self
 
 
 class CorporateExtractionResultContract(_PublicContractModel):
@@ -661,6 +1032,7 @@ class CorporateExtractionResultContract(_PublicContractModel):
             "foundation_ubos",
             "control_ubos",
             "fallback_ubos",
+            "fallback_candidates",
             "chains",
         )
         if any(ubo_analysis.get(field) not in (None, [], ()) for field in conclusion_fields):
@@ -928,6 +1300,88 @@ class CorporateExtractionResultContract(_PublicContractModel):
         if resolved_document_ids.intersection(self.dossier.unresolved_source_document_ids):
             raise ValueError("a corporate document cannot be both resolved and unresolved")
 
+        # Result-summary fields are additive. Validate only fields present in
+        # the input so historical stored payloads retain their prior meaning.
+        dossier_fields = self.dossier.model_fields_set
+        summary_fields = {"result_counts", "result_status"}
+        if dossier_fields.intersection(summary_fields) and any(
+            "result_status" not in target.model_fields_set
+            or target.result_status is None
+            for target in self.targets
+        ):
+            raise ValueError(
+                "explicit dossier result summary requires every target result_status"
+            )
+        expected_scope_count = len(self.targets) + len(
+            self.dossier.unresolved_source_document_ids
+        )
+        if (
+            "result_scope_count" in dossier_fields
+            and self.dossier.result_scope_count != expected_scope_count
+        ):
+            raise ValueError(
+                "dossier result_scope_count must equal targets plus unresolved documents"
+            )
+
+        known_result_counts = {
+            "complete": 0,
+            "partial": 0,
+            "review": 0,
+            "failed": 0,
+        }
+        unknown_target_statuses = 0
+        for target in self.targets:
+            if target.result_status is None:
+                unknown_target_statuses += 1
+            else:
+                known_result_counts[target.result_status] += 1
+        document_by_id = {
+            document.source_document_id: document for document in self.documents
+        }
+        for source_document_id in self.dossier.unresolved_source_document_ids:
+            document = document_by_id[source_document_id]
+            unresolved_status = "failed" if document.processing_errors else "review"
+            known_result_counts[unresolved_status] += 1
+
+        if "result_counts" in dossier_fields:
+            actual_result_counts = self.dossier.result_counts.model_dump(mode="python")
+            if sum(actual_result_counts.values()) != expected_scope_count:
+                raise ValueError(
+                    "dossier result_counts must count targets plus unresolved documents"
+                )
+            if actual_result_counts != known_result_counts:
+                raise ValueError(
+                    "dossier result_counts must match known target and unresolved-document statuses"
+                )
+        elif (
+            "result_status" in dossier_fields
+            and unknown_target_statuses == 0
+            and self.dossier.result_status
+            != _dossier_result_status_from_counts(known_result_counts)
+        ):
+            raise ValueError(
+                "dossier result_status must summarize target and unresolved-document statuses"
+            )
+
+        if "confidence_counts" in dossier_fields:
+            expected_confidence_counts = {
+                "high": 0,
+                "medium": 0,
+                "low": 0,
+                "unknown": 0,
+            }
+            for target in self.targets:
+                confidence = target.quality.confidence
+                bucket = confidence if confidence in {"high", "medium", "low"} else "unknown"
+                expected_confidence_counts[bucket] += 1
+            if (
+                self.dossier.confidence_counts.model_dump(mode="python")
+                != expected_confidence_counts
+            ):
+                raise ValueError(
+                    "dossier confidence_counts must match target confidence values"
+                )
+
         global_ubo = self.ubo_analysis
         is_dossier_ambiguous = len(self.targets) != 1 or bool(self.dossier.unresolved_source_document_ids)
         if is_dossier_ambiguous:
@@ -957,6 +1411,7 @@ class CorporateExtractionResultContract(_PublicContractModel):
                 "foundation_ubos",
                 "control_ubos",
                 "fallback_ubos",
+                "fallback_candidates",
                 "chains",
             )
             if any(global_ubo.get(field) not in (None, [], ()) for field in conclusion_fields):
@@ -983,6 +1438,7 @@ class CorporateExtractionResultContract(_PublicContractModel):
                 "foundation_ubos",
                 "control_ubos",
                 "fallback_ubos",
+                "fallback_candidates",
                 "chains",
             )
             has_global_ubo_projection = global_ubo_target_id is not None or any(
@@ -999,6 +1455,28 @@ class CorporateExtractionResultContract(_PublicContractModel):
                         raise ValueError(
                             "single-target global UBO basis must match the target-scoped analysis"
                         )
+            additive_mirror_fields = (
+                "fallback_candidates",
+                "direct_ownership_layer_complete",
+                "ultimate_ownership_chain_complete",
+                "resolved_direct_ownership_percent",
+                "resolved_ultimate_ownership_percent",
+                "unresolved_upstream_entities",
+                "ubo_resolution_status",
+            )
+            for field_name in additive_mirror_fields:
+                # An omitted global field is a valid legacy projection. Once a
+                # producer emits it, its value must be the target-local value
+                # (including that field's legacy-compatible semantic default).
+                if field_name not in global_ubo.model_fields_set:
+                    continue
+                if _contract_value(global_ubo.get(field_name)) != _contract_value(
+                    target_ubo.get(field_name)
+                ):
+                    raise ValueError(
+                        f"single-target global UBO field {field_name} must match "
+                        "the target-scoped analysis"
+                    )
         return self
 
 
@@ -1178,6 +1656,7 @@ class ExtractionResultContract(_PublicContractModel):
                 "foundation_ubos",
                 "control_ubos",
                 "fallback_ubos",
+                "fallback_candidates",
                 "chains",
             )
             if any(root_ubo.get(field) not in (None, [], ()) for field in conclusion_fields):

@@ -15,7 +15,7 @@ from starlette.requests import Request
 
 from api.error_handlers import http_exception_handler, unhandled_exception_handler
 from api.response_schemas import project_public_extraction_result
-from config.runtime import ExtractionJob, UploadedFilePayload
+from config.runtime import ExtractionJob, JOB_PROTOCOL_VERSION, UploadedFilePayload
 from domain import logging_utils
 from schemas import ChunkExtractionResult
 from services.extraction_service import (
@@ -27,7 +27,12 @@ from services.extraction_service import (
 from services.ingestion_service import build_visual_page_from_image
 from services.job_handlers import build_job_error_payload, process_extraction_job
 from services.job_worker import _process_claimed_job
-from services.job_service import serialize_job, update_job
+from services.job_service import (
+    build_job_result_version_metadata,
+    job_from_payload,
+    serialize_job,
+    update_job,
+)
 from services.openai_service import UpstreamServiceError, serialize_processing_error
 from services.upload_service import read_upload_bytes
 
@@ -64,6 +69,46 @@ def _public_entity(*, name: str = "Synthetic GmbH") -> dict:
         **provenance,
         "evidence_references": [dict(provenance)],
     }
+
+
+def _opaque_entity_id(
+    entity_type: str = "person",
+    *,
+    digest: str = "1" * 24,
+    collision: int | None = None,
+    scoped: bool = False,
+) -> str:
+    value = f"entity_{entity_type}_{digest}"
+    if collision is not None:
+        value = f"{value}_{collision}"
+    return f"document_0001::{value}" if scoped else value
+
+
+def _opaque_relationship_id(*, scoped: bool = False) -> str:
+    value = f"relationship_owns_{'2' * 24}"
+    return f"document_0001::{value}" if scoped else value
+
+
+def _public_relationship(**overrides) -> dict:
+    provenance = {
+        "source_document_id": "document-1",
+        "source_file": "synthetic.txt",
+        "page": 1,
+        "evidence_text": "Synthetic relationship source assertion",
+        "extraction_method": "deterministic_parser",
+    }
+    relationship = {
+        "id": _opaque_relationship_id(),
+        "from": "Synthetic Holder",
+        "to": "Synthetic Company",
+        "from_entity_id": _opaque_entity_id("person"),
+        "to_entity_id": _opaque_entity_id("company", digest="3" * 24),
+        "type": "owns",
+        **provenance,
+        "evidence_references": [dict(provenance)],
+    }
+    relationship.update(overrides)
+    return relationship
 
 
 class JobContractSafetyTests(unittest.IsolatedAsyncioTestCase):
@@ -556,6 +601,389 @@ class JobContractSafetyTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(payload["result"], {"entities": []})
         self.assertNotIn("error", payload)
+
+    def test_unversioned_name_and_birth_bearing_holder_id_is_fail_closed(self) -> None:
+        raw_holder_id = "holder_synthetic_person_1990_01_02"
+        job = _job(
+            status="completed",
+            result={
+                "document_result_type": "identity",
+                "identity_result": {
+                    "holders": [
+                        {
+                            "id": raw_holder_id,
+                            "name": "Synthetic Holder",
+                            "birth_date": "1990-01-02",
+                        }
+                    ]
+                },
+            },
+        )
+
+        payload = serialize_job(job)
+
+        self.assertEqual(payload["status"], "failed")
+        self.assertNotIn("result", payload)
+        self.assertEqual(payload["error"]["code"], "incompatible_result")
+        self.assertNotIn(raw_holder_id, json.dumps(payload))
+
+    def test_unversioned_missing_and_null_extraction_ids_remain_readable(self) -> None:
+        job = _job(
+            status="completed",
+            result={
+                "document_result_type": "identity",
+                "identity_result": {
+                    "holders": [{"name": "Synthetic Holder"}],
+                    "documents": [{"id": None, "name": "Synthetic Document"}],
+                },
+            },
+        )
+
+        payload = serialize_job(job)
+
+        self.assertEqual(payload["status"], "completed")
+        self.assertNotIn("error", payload)
+        self.assertNotIn("id", payload["result"]["identity_result"]["holders"][0])
+        self.assertIsNone(payload["result"]["identity_result"]["documents"][0]["id"])
+
+    def test_unversioned_current_local_scoped_and_collision_ids_are_accepted(self) -> None:
+        valid_ids = (
+            _opaque_entity_id("person", digest="a" * 24),
+            _opaque_entity_id("person", digest="b" * 24, scoped=True),
+            _opaque_entity_id("person", digest="c" * 24, collision=2),
+            _opaque_entity_id(
+                "person",
+                digest="d" * 24,
+                collision=3,
+                scoped=True,
+            ),
+        )
+        for holder_id in valid_ids:
+            with self.subTest(holder_id=holder_id):
+                payload = serialize_job(
+                    _job(
+                        status="completed",
+                        result={
+                            "document_result_type": "identity",
+                            "identity_result": {
+                                "holders": [
+                                    {"id": holder_id, "name": "Synthetic Holder"}
+                                ]
+                            },
+                        },
+                    )
+                )
+
+                self.assertEqual(payload["status"], "completed")
+                self.assertEqual(
+                    payload["result"]["identity_result"]["holders"][0]["id"],
+                    holder_id,
+                )
+                self.assertNotIn("error", payload)
+
+        for relationship_id in (
+            _opaque_relationship_id(),
+            _opaque_relationship_id(scoped=True),
+        ):
+            with self.subTest(relationship_id=relationship_id):
+                payload = serialize_job(
+                    _job(
+                        status="completed",
+                        result={
+                            "document_result_type": "other",
+                            "other_result": {
+                                "relationships": [
+                                    _public_relationship(id=relationship_id)
+                                ]
+                            },
+                        },
+                    )
+                )
+
+                self.assertEqual(payload["status"], "completed")
+                self.assertNotIn("error", payload)
+
+    def test_unversioned_nonproducer_scope_and_relationship_suffixes_fail_closed(self) -> None:
+        nested_scope_id = (
+            "document_0001::document_0002::"
+            + _opaque_entity_id("person", digest="a" * 24)
+        )
+        relationship_suffix_ids = (
+            f"{_opaque_relationship_id(scoped=True)}_2",
+            f"{_opaque_relationship_id(scoped=True)}::2",
+        )
+        results = [
+            {
+                "document_result_type": "identity",
+                "identity_result": {
+                    "holders": [
+                        {"id": nested_scope_id, "name": "Synthetic Holder"}
+                    ]
+                },
+            },
+            *(
+                {
+                    "document_result_type": "other",
+                    "other_result": {
+                        "relationships": [
+                            _public_relationship(id=relationship_id)
+                        ]
+                    },
+                }
+                for relationship_id in relationship_suffix_ids
+            ),
+        ]
+
+        for result in results:
+            with self.subTest(document_result_type=result["document_result_type"]):
+                payload = serialize_job(_job(status="completed", result=result))
+
+                self.assertEqual(payload["status"], "failed")
+                self.assertNotIn("result", payload)
+                self.assertEqual(payload["error"]["code"], "incompatible_result")
+
+    def test_unversioned_raw_relationship_endpoint_is_fail_closed(self) -> None:
+        relationship = _public_relationship(
+            from_entity_id="holder_synthetic_person_1990_01_02"
+        )
+        projected = project_public_extraction_result(
+            {
+                "document_result_type": "other",
+                "other_result": {"relationships": [relationship]},
+            }
+        )
+        self.assertEqual(
+            projected["other_result"]["relationships"][0]["from_entity_id"],
+            relationship["from_entity_id"],
+        )
+
+        payload = serialize_job(
+            _job(status="completed", result=projected)
+        )
+
+        self.assertEqual(payload["status"], "failed")
+        self.assertNotIn("result", payload)
+        self.assertEqual(payload["error"]["code"], "incompatible_result")
+
+    def test_unversioned_raw_ubo_reference_is_fail_closed(self) -> None:
+        raw_person_id = "person_synthetic_holder_1990_01_02"
+        target_id = _opaque_entity_id("company", digest="3" * 24)
+        person = {
+            **_public_entity(name="Synthetic Holder"),
+            "id": raw_person_id,
+            "type": "person",
+            "canonical_name": "synthetic holder",
+        }
+        target = {
+            **_public_entity(name="Synthetic Company"),
+            "id": target_id,
+            "canonical_name": "synthetic company",
+        }
+        ubo_item = {
+            "person_name": "Synthetic Holder",
+            "canonical_name": "synthetic holder",
+            "ubo_entity_id": raw_person_id,
+        }
+        projected = project_public_extraction_result(
+            {
+                "document_result_type": "other",
+                "other_result": {
+                    "entities": [person, target],
+                    "graph": {"target_entity_id": target_id},
+                    "ubo_analysis": {
+                        "target_entity": "Synthetic Company",
+                        "target_entity_id": target_id,
+                        "ubo_list": [ubo_item],
+                    },
+                },
+            }
+        )
+        self.assertEqual(
+            projected["other_result"]["ubo_analysis"]["ubo_list"][0]["ubo_entity_id"],
+            raw_person_id,
+        )
+
+        payload = serialize_job(_job(status="completed", result=projected))
+
+        self.assertEqual(payload["status"], "failed")
+        self.assertNotIn("result", payload)
+        self.assertEqual(payload["error"]["code"], "incompatible_result")
+
+    def test_unversioned_non_null_legacy_ids_are_fail_closed(self) -> None:
+        entity = {
+            **_public_entity(),
+            "id": _opaque_entity_id("company", digest="3" * 24),
+            "legacy_id": "internal-company-name",
+        }
+        relationship = _public_relationship(legacy_id="internal-relationship")
+        for result in (
+            {
+                "document_result_type": "other",
+                "other_result": {"entities": [entity]},
+            },
+            {
+                "document_result_type": "other",
+                "other_result": {"relationships": [relationship]},
+            },
+        ):
+            with self.subTest(result_fields=tuple(result["other_result"])):
+                payload = serialize_job(_job(status="completed", result=result))
+
+                self.assertEqual(payload["status"], "failed")
+                self.assertNotIn("result", payload)
+                self.assertEqual(payload["error"]["code"], "incompatible_result")
+
+    def test_unversioned_registry_provider_and_client_ids_are_not_guarded(self) -> None:
+        client_correlation_id = "client-selected-target-raw-id"
+        provider_source = {
+            "source_id": "provider/name-bearing-source-id",
+            "category": "commercial_registry_aggregator",
+            "provider_name": "Synthetic Registry Provider",
+            "authority": "commercial",
+            "retrieval_method": "api",
+            "source_record_reference": "provider-company-record-42",
+            "environment": "test",
+        }
+        registry_check = {
+            "overall_status": "insufficient_data",
+            "confidence_score": 0.0,
+            "registry_check_available": True,
+            "target_entity_id": client_correlation_id,
+            "requested_target_entity_id": client_correlation_id,
+            "source_snapshot": {
+                "snapshot_id": "provider-snapshot-raw-id",
+                "source": provider_source,
+                "subject_entity_reference": "provider-subject-raw-id",
+                "retrieved_at": "2026-01-02T12:00:00+00:00",
+                "observations": [
+                    {
+                        "observation_id": "provider-observation-raw-id",
+                        "normalized_field": "company.name",
+                        "normalized_value": "Synthetic Company",
+                        "source": provider_source,
+                        "retrieved_at": "2026-01-02T12:00:00+00:00",
+                        "extraction_method": "api_projection",
+                        "evidence_locator": {
+                            "record_identifier": "provider-record-raw-id"
+                        },
+                    }
+                ],
+                "availability": "available",
+            },
+        }
+        result = {
+            "document_result_type": "corporate",
+            "registry_check": registry_check,
+            "corporate_result": {
+                "registry_check": registry_check,
+                "graph": {"target_resolution_status": "unresolved"},
+            },
+        }
+
+        payload = serialize_job(_job(status="completed", result=result))
+
+        self.assertEqual(payload["status"], "completed")
+        self.assertNotIn("error", payload)
+        snapshot = payload["result"]["registry_check"]["source_snapshot"]
+        self.assertEqual(snapshot["snapshot_id"], "provider-snapshot-raw-id")
+        self.assertEqual(
+            snapshot["observations"][0]["observation_id"],
+            "provider-observation-raw-id",
+        )
+        self.assertEqual(
+            payload["result"]["registry_check"]["requested_target_entity_id"],
+            client_correlation_id,
+        )
+
+    def test_prior_versioned_result_is_not_reexposed_after_privacy_migration(self) -> None:
+        job = _job(status="completed", result={"entities": []})
+        job.result_version = "synthetic-prior-version"
+        job.extractor_version = "synthetic-prior-version"
+        job.response_schema_version = "synthetic-prior-version"
+        job.pipeline_version = "synthetic-prior-version"
+        job.postprocess_version = "synthetic-prior-version"
+
+        payload = serialize_job(job)
+
+        self.assertEqual(payload["status"], "failed")
+        self.assertNotIn("result", payload)
+        self.assertEqual(payload["error"]["code"], "incompatible_result")
+
+        job.protocol_version = JOB_PROTOCOL_VERSION
+        versioned_payload = serialize_job(
+            job,
+            protocol_version=JOB_PROTOCOL_VERSION,
+        )
+        self.assertEqual(versioned_payload["status"], "failed")
+        self.assertNotIn("result", versioned_payload)
+        self.assertEqual(
+            versioned_payload["error"]["code"],
+            "incompatible_result",
+        )
+
+    def test_conflicting_duplicate_version_metadata_is_fail_closed(self) -> None:
+        metadata = build_job_result_version_metadata()
+        job = _job(
+            status="completed",
+            result={"entities": [], **metadata},
+        )
+        for field_name in (
+            "result_version",
+            "extractor_version",
+            "response_schema_version",
+            "pipeline_version",
+            "postprocess_version",
+        ):
+            setattr(job, field_name, metadata[field_name])
+        job.result["pipeline_version"] = "synthetic-prior-version"
+
+        payload = serialize_job(job)
+
+        self.assertEqual(payload["status"], "failed")
+        self.assertNotIn("result", payload)
+        self.assertEqual(payload["error"]["code"], "incompatible_result")
+
+    def test_empty_explicit_version_metadata_is_not_treated_as_legacy(self) -> None:
+        job = _job(
+            status="completed",
+            result={"entities": [], "result_version": ""},
+        )
+
+        payload = serialize_job(job)
+
+        self.assertEqual(payload["status"], "failed")
+        self.assertNotIn("result", payload)
+        self.assertEqual(payload["error"]["code"], "incompatible_result")
+
+    def test_empty_row_version_survives_load_and_fails_closed(self) -> None:
+        metadata = build_job_result_version_metadata()
+        version_fields = (
+            "result_version",
+            "extractor_version",
+            "response_schema_version",
+            "pipeline_version",
+            "postprocess_version",
+        )
+        for field_name in version_fields:
+            with self.subTest(field_name=field_name):
+                stored_payload = {
+                    "job_id": "synthetic-job",
+                    "client_id": "synthetic-client",
+                    "request_id": "synthetic-request",
+                    "status": "completed",
+                    "created_at": "2026-01-01T00:00:00+00:00",
+                    "updated_at": "2026-01-01T00:00:00+00:00",
+                    "result": {"entities": [], **metadata},
+                    field_name: "",
+                }
+
+                job = job_from_payload(stored_payload)
+                payload = serialize_job(job)
+
+                self.assertEqual(getattr(job, field_name), "")
+                self.assertEqual(payload["status"], "failed")
+                self.assertNotIn("result", payload)
+                self.assertEqual(payload["error"]["code"], "incompatible_result")
 
 
 if __name__ == "__main__":

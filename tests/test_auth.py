@@ -1880,7 +1880,10 @@ class ExtractHardeningTests(unittest.TestCase):
             )
             return {
                 entity["jurisdiction"]: entity["id"]
-                for entity in main.build_response_payload(result)["entities"]
+                for entity in main.build_response_payload(
+                    result,
+                    public_id_key=b"synthetic-conflict-dossier-key",
+                )["entities"]
             }
 
         forward_ids = public_ids(entities)
@@ -3135,7 +3138,7 @@ class ExtractHardeningTests(unittest.TestCase):
         notes = main.add_fn_ambiguity_notes(entities, [])
         self.assertEqual(len(notes), 1)
 
-    def test_post_process_builds_control_only_ubo_for_management_without_ownership(self):
+    def test_post_process_keeps_management_fallback_as_candidate_without_ownership(self):
         segments = [main.DocumentSegment(source_file="fb.txt", page=1, text="Geschaeftsfuehrer Max Mustermann")]
         final_output = FinalUBOResult(
             entities=[
@@ -3155,8 +3158,13 @@ class ExtractHardeningTests(unittest.TestCase):
             ubo_analysis=UBOAnalysis(ubo_list=[], chains=[], notes=[], unresolved_ambiguities=[]),
         )
         processed = main.post_process_final_output(final_output, segments, [])
-        self.assertEqual(processed.ubo_analysis.fallback_ubos[0].control_basis, ["senior_managing_official"])
-        self.assertIsNone(processed.ubo_analysis.ubo_list[0].total_effective_ownership_percent)
+        self.assertEqual(processed.ubo_analysis.fallback_ubos, [])
+        self.assertEqual(processed.ubo_analysis.ubo_list, [])
+        self.assertEqual(
+            processed.ubo_analysis.fallback_candidates[0].control_basis,
+            ["senior_managing_official"],
+        )
+        self.assertEqual(processed.ubo_analysis.ubo_resolution_status, "fallback_candidate")
 
     def test_build_ubo_analysis_marks_two_direct_owners_as_ubos(self):
         entities = [
@@ -4566,8 +4574,13 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertNotIn("default", entity_schema["properties"]["jurisdiction"])
 
     def test_response_payload_uses_frontend_contract_only(self):
-        payload = main.build_response_payload(FinalUBOResult.model_validate(awaitable_final_payload()))
-        self.assertEqual(payload["entities"][0]["id"], "company_acme_gmbh")
+        payload = main.build_response_payload(
+            FinalUBOResult.model_validate(awaitable_final_payload()),
+            public_id_key=b"synthetic-frontend-contract-key",
+        )
+        entity_ids = {entity["name"]: entity["id"] for entity in payload["entities"]}
+        self.assertRegex(entity_ids["Acme GmbH"], r"^entity_company_[0-9a-f]{24}$")
+        self.assertRegex(entity_ids["Alice Example"], r"^entity_person_[0-9a-f]{24}$")
         self.assertEqual(payload["entities"][0]["type"], "company")
         self.assertEqual(payload["entities"][0]["display_name"], "Acme GmbH")
         self.assertNotIn("entity_id", payload["entities"][0])
@@ -4575,8 +4588,8 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertTrue(payload["relationships"][0]["id"].startswith("relationship_owns_"))
         self.assertEqual(payload["relationships"][0]["from"], "Alice Example")
         self.assertEqual(payload["relationships"][0]["to"], "Acme GmbH")
-        self.assertEqual(payload["relationships"][0]["from_entity_id"], "person_alice_example")
-        self.assertEqual(payload["relationships"][0]["to_entity_id"], "company_acme_gmbh")
+        self.assertEqual(payload["relationships"][0]["from_entity_id"], entity_ids["Alice Example"])
+        self.assertEqual(payload["relationships"][0]["to_entity_id"], entity_ids["Acme GmbH"])
         self.assertEqual(payload["relationships"][0]["type"], "owns")
         self.assertTrue(payload["relationships"][0]["is_structural"])
         self.assertEqual(payload["relationships"][0]["resolution_status"], "resolved")
@@ -4585,13 +4598,13 @@ class ExtractHardeningTests(unittest.TestCase):
         self.assertNotIn("from_entity_name", payload["relationships"][0])
         self.assertNotIn("to_entity_name", payload["relationships"][0])
         self.assertNotIn("relationship_type", payload["relationships"][0])
-        self.assertEqual(payload["graph"]["target_entity_id"], "company_acme_gmbh")
+        self.assertEqual(payload["graph"]["target_entity_id"], entity_ids["Acme GmbH"])
         self.assertEqual(payload["graph"]["target_resolution_status"], "resolved")
         self.assertEqual(payload["graph"]["graph_type"], "ownership")
         self.assertEqual(payload["graph"]["entity_resolution_confidence"], "high")
         self.assertEqual(payload["graph"]["relationship_resolution_confidence"], "high")
 
-    def test_response_payload_includes_stable_ubo_entity_ids(self):
+    def test_response_payload_includes_consistent_opaque_ubo_entity_ids(self):
         result = FinalUBOResult.model_validate(
             {
                 "entities": [
@@ -4631,8 +4644,16 @@ class ExtractHardeningTests(unittest.TestCase):
             }
         )
 
-        payload = main.build_response_payload(result)
-        self.assertEqual(payload["ubo_analysis"]["ubo_list"][0]["ubo_entity_id"], "person_alice_example")
+        payload = main.build_response_payload(
+            result,
+            public_id_key=b"synthetic-ubo-contract-key",
+        )
+        person_id = next(
+            entity["id"]
+            for entity in payload["entities"]
+            if entity["name"] == "Alice Example"
+        )
+        self.assertEqual(payload["ubo_analysis"]["ubo_list"][0]["ubo_entity_id"], person_id)
 
     def test_response_payload_marks_non_structural_relationships_explicitly(self):
         result = FinalUBOResult.model_validate(
@@ -4916,8 +4937,8 @@ class ExtractHardeningTests(unittest.TestCase):
         payload = main.build_response_payload(result)
         owns_edge = next(rel for rel in payload["relationships"] if rel["type"] == "owns")
         registered_edge = next(rel for rel in payload["relationships"] if rel["type"] == "registered_at")
-        self.assertTrue(owns_edge["to_entity_id"].startswith("company_"))
-        self.assertTrue(registered_edge["to_entity_id"].startswith("address_"))
+        self.assertTrue(owns_edge["to_entity_id"].startswith("entity_company_"))
+        self.assertTrue(registered_edge["to_entity_id"].startswith("entity_address_"))
         self.assertEqual(payload["graph"]["target_entity_id"], owns_edge["to_entity_id"])
 
     def test_repair_relationship_targets_moves_ownership_edge_off_address(self):

@@ -7,6 +7,7 @@ document-shape details.
 
 from __future__ import annotations
 
+from datetime import date
 import re
 import uuid
 from typing import Any
@@ -23,6 +24,7 @@ from config.jurisdictions import (
 from config.runtime import DocumentSegment, ParsedMoneyAmount
 from domain.normalization import (
     canonicalize_name,
+    company_matching_aliases,
     normalize_company_display_name,
     normalize_whitespace,
     tokens_contained_loosely,
@@ -540,11 +542,171 @@ def extract_share_capital(segments: list[DocumentSegment]) -> tuple[float | None
     return share_capital_parser.decimal_to_float(result.amount), result.evidence_text
 
 
+AUSTRIAN_PERSON_REGISTRY_START = re.compile(r"\bPERSONEN\b")
+AUSTRIAN_PERSON_REGISTRY_HISTORY_BOUNDARY = re.compile(
+    r"^(?:\d+\s+)?(?:VOLLZUGS(?:ÜBERSICHT|UEBERSICHT)|HISTORIE|REGISTERHISTORIE|"
+    r"HISTORY|HISTORISCHE\s+(?:EINTRÄGE|EINTRAEGE|DATEN|ANGABEN)|"
+    r"HISTORICAL\s+(?:ENTRIES|DATA|INFORMATION)|FRÜHERE\s+EINTRÄGE|"
+    r"FRUEHERE\s+EINTRAEGE|GELÖSCHTE\s+EINTRÄGE|GELOESCHTE\s+EINTRAEGE|"
+    r"LÖSCHUNGEN|LOESCHUNGEN)\b",
+    re.I,
+)
+AUSTRIAN_PERSON_REGISTRY_STOP = re.compile(
+    r"^(?:\d+\s+)?(?:VOLLZUGS(?:ÜBERSICHT|UEBERSICHT)|STICHTAG|"
+    r"GERICHTSGEBÜHR|GERICHTSGEBUEHR|FIRMENBUCH\s+ABGEFRAGT|INFORMATION\s+DER|"
+    r"FIRMA|RECHTSFORM|SITZ|GESCHÄFTSANSCHRIFT|GESCHAEFTSANSCHRIFT|"
+    r"GESCHÄFTSFÜHRER|GESCHAEFTSFUEHRER|VERWALTUNGSRAT|REVISIONSSTELLE|"
+    r"GESELLSCHAFTER(?:/IN)?|STAMMKAPITAL|KAPITAL|INSOLVENZ|AUFLÖSUNG|AUFLOESUNG|"
+    r"ZWECK|VERTRETUNGSBEFUGNIS)\b",
+    re.I,
+)
+AUSTRIAN_PERSON_REGISTRY_ROW = re.compile(
+    r"^[|;:©\s]*(?:\d{1,2}[.)]?\s+)?(?P<label>[A-Z])(?P=label)?[.)]?\s+(?P<tail>.+)$",
+)
+AUSTRIAN_PERSON_REGISTRY_FN = re.compile(
+    r"\b(?:FN|EN)\s*(?P<number>\d{1,8})\s*(?P<suffix>[a-z])\b",
+    re.I,
+)
+
+
+def parse_austrian_person_registry_entries(
+    segments: list[DocumentSegment],
+) -> list[dict[str, Any]]:
+    """Recover company FNs only from their bounded ``PERSONEN`` row.
+
+    Austrian contribution tables carry economic facts, while the later
+    ``PERSONEN`` section carries identities.  Joining the two through exact
+    document-local company aliases avoids borrowing the subject FN or a
+    neighbouring person's metadata.
+    """
+
+    recovered: list[dict[str, Any]] = []
+    current_scope: tuple[str | None, str | None] | None = None
+    section_active = False
+    current_row: dict[str, Any] | None = None
+    historical_document_scopes: set[tuple[str | None, str | None]] = set()
+
+    def flush_row() -> None:
+        nonlocal current_row
+        if current_row is None:
+            return
+        tail = normalize_whitespace(current_row["tail"])
+        candidate_name = re.split(r"\bFN\s*\d", tail, maxsplit=1, flags=re.I)[0]
+        candidate_name = normalize_company_display_name(
+            strip_registry_enumerator(candidate_name, allow_alpha_marker=False).strip(" ,;:()-")
+        )
+        evidence_text = normalize_whitespace(" ".join(current_row["lines"]))
+        registrations = {
+            f"FN {match.group('number')} {match.group('suffix').lower()}"
+            for match in AUSTRIAN_PERSON_REGISTRY_FN.finditer(evidence_text)
+        }
+        if detect_legal_form(candidate_name) and len(registrations) == 1:
+            recovered.append(
+                {
+                    "name": candidate_name,
+                    "registration_number": next(iter(registrations)),
+                    "source_document_id": current_row["source_document_id"],
+                    "source_file": current_row["source_file"],
+                    "page": current_row["page"],
+                    "evidence_text": evidence_text[:800],
+                }
+            )
+        current_row = None
+
+    for segment in segments:
+        scope = (getattr(segment, "source_document_id", None), segment.source_file)
+        if scope in historical_document_scopes:
+            continue
+        if current_scope is not None and scope != current_scope:
+            flush_row()
+            section_active = False
+        current_scope = scope
+        for raw_line in segment.text.splitlines():
+            line = normalize_whitespace(raw_line)
+            if not line:
+                continue
+            if AUSTRIAN_PERSON_REGISTRY_HISTORY_BOUNDARY.match(line):
+                flush_row()
+                section_active = False
+                historical_document_scopes.add(scope)
+                break
+            if AUSTRIAN_PERSON_REGISTRY_START.search(line):
+                flush_row()
+                section_active = True
+                continue
+            if section_active and AUSTRIAN_PERSON_REGISTRY_STOP.match(line):
+                flush_row()
+                section_active = False
+                continue
+            if not section_active:
+                continue
+            row_match = AUSTRIAN_PERSON_REGISTRY_ROW.match(line)
+            if row_match:
+                flush_row()
+                current_row = {
+                    "tail": row_match.group("tail"),
+                    "lines": [line],
+                    "source_document_id": getattr(segment, "source_document_id", None),
+                    "source_file": segment.source_file,
+                    "page": segment.page,
+                }
+                continue
+            if current_row is not None:
+                current_row["lines"].append(line)
+    flush_row()
+    return recovered
+
+
+def find_matching_austrian_person_registry_number(
+    name: str,
+    *,
+    source_document_id: str | None,
+    source_file: str | None,
+    registry_entries: list[dict[str, Any]],
+) -> str | None:
+    """Bind one complete FN to one exact company identity in the same source.
+
+    The helper is intentionally role-agnostic: Austrian contribution and
+    partnership sections both reference identities defined later in the
+    bounded ``PERSONEN`` section.  Callers must supply the source identity of
+    the originating fact so a subject or neighbouring document cannot donate
+    its register number.
+    """
+
+    if not detect_legal_form(name):
+        return None
+    aliases = company_matching_aliases(name)
+    if not aliases:
+        return None
+    registrations = {
+        entry["registration_number"]
+        for entry in registry_entries
+        if (
+            (source_document_id and entry.get("source_document_id") == source_document_id)
+            or (
+                not source_document_id
+                and source_file
+                and entry.get("source_file") == source_file
+            )
+        )
+        and aliases & company_matching_aliases(entry.get("name") or "")
+    }
+    return next(iter(registrations)) if len(registrations) == 1 else None
+
+
 def extract_shareholder_contributions(segments: list[DocumentSegment]) -> list[dict[str, Any]]:
-    return [
-        share_capital_parser.contribution_to_public_dict(entry)
-        for entry in share_capital_parser.extract_shareholder_contributions_details(segments)
-    ]
+    registry_entries = parse_austrian_person_registry_entries(segments)
+    contributions: list[dict[str, Any]] = []
+    for entry in share_capital_parser.extract_shareholder_contributions_details(segments):
+        payload = share_capital_parser.contribution_to_public_dict(entry)
+        payload["registration_number"] = find_matching_austrian_person_registry_number(
+            entry.name,
+            source_document_id=entry.source_document_id,
+            source_file=entry.source_file,
+            registry_entries=registry_entries,
+        )
+        contributions.append(payload)
+    return contributions
 
 
 def infer_entity_type_from_name(name: str) -> str:
@@ -795,6 +957,17 @@ REGISTER_ROLE_STOP_PATTERN = re.compile(
     r"stammkapital|kapital|personen|vollzugsuebersicht|information\s+der|business\s+register|"
     r"vertretungsbefugnis|prokurist(?:/in)?|aufsichtsrat|liquidator(?:/in)?|insolvenz|aufloesung|"
     r"zweck|bemerkungen|stichtag|eroeffnung\s+des|aenderung\s+der\s+bezeichnung|die\s+gesellschaft\s+ist)\b",
+    re.I,
+)
+REGISTER_HISTORY_SECTION_PATTERN = re.compile(
+    r"^(?:\d+\s+)?(?:vollzugs(?:uebersicht|ubersicht)|historie|registerhistorie|history|"
+    r"historische\s+(?:eintraege|daten|angaben)|historical\s+(?:entries|data|information)|"
+    r"fruehere\s+eintraege|geloeschte\s+eintraege|loeschungen)\b",
+    re.I,
+)
+REGISTER_ROLE_HISTORICAL_LINE_PATTERN = re.compile(
+    r"\b(?:geloescht|loeschung|ausgeschieden|aufgehoben|ehemalig|frueher|historisch|"
+    r"former|previous|deleted|removed|ceased|terminated|no\s+longer)\b",
     re.I,
 )
 REGISTER_ROLE_CONTINUATION_PATTERN = re.compile(
@@ -1048,13 +1221,22 @@ def parse_register_role_assignments(segments: list[DocumentSegment]) -> list[dic
 
     recovered: list[dict[str, Any]] = []
     seen: set[tuple[str, str, str | None]] = set()
+    historical_document_scopes: set[tuple[str | None, str | None]] = set()
 
     for segment in segments:
+        document_scope = (
+            getattr(segment, "source_document_id", None),
+            segment.source_file,
+        )
+        if document_scope in historical_document_scopes:
+            continue
         # OCR may flatten an entire register page into one line. Reintroduce
-        # only explicit uppercase section boundaries; lower-case role mentions
-        # inside purpose clauses must not start a person block.
+        # only explicit uppercase section boundaries.  History boundaries are
+        # included so a flattened trailing register history cannot reopen a
+        # current role section later on the same physical line.
         bounded_text = re.sub(
-            r"\s+(?=(?:GESCHÄFTSFÜHRER|GESCHAEFTSFUEHRER|MASSEVERWALTER|INSOLVENZVERWALTER|"
+            r"\s+(?=(?:VOLLZUGSÜBERSICHT|VOLLZUGSUEBERSICHT|HISTORIE|REGISTERHISTORIE|HISTORY|"
+            r"GESCHÄFTSFÜHRER|GESCHAEFTSFUEHRER|MASSEVERWALTER|INSOLVENZVERWALTER|"
             r"STELLVERTRETER|REVISIONSSTELLE|ABSCHLUSSPRÜFER|ABSCHLUSSPRUEFER|GESELLSCHAFTER|"
             r"RECHTSFORM|GESCHÄFTSANSCHRIFT|GESCHAEFTSANSCHRIFT|VERTRETUNGSBEFUGNIS|ZWECK)\b)",
             "\n",
@@ -1098,6 +1280,25 @@ def parse_register_role_assignments(segments: list[DocumentSegment]) -> list[dic
             pending_confidence = confidence
 
         for line in lines:
+            normalized_line = transliterate_text(_strip_role_line_marker(line))
+            if REGISTER_HISTORY_SECTION_PATTERN.match(normalized_line):
+                # The Vollzugs-/history section is document-wide and terminal
+                # for current role truth, including when it starts on one page
+                # and historical role rows continue on later pages.
+                flush_pending()
+                current_role = None
+                historical_document_scopes.add(document_scope)
+                break
+            if REGISTER_ROLE_HISTORICAL_LINE_PATTERN.search(normalized_line):
+                # A deletion/cessation continuation qualifies the pending row
+                # as former.  Discard it before it can become a current person
+                # or a managing-official fallback candidate.
+                pending_name = None
+                pending_role = None
+                pending_lines = []
+                pending_confidence = "medium"
+                continue
+
             header = _match_register_role_header(line)
             if header:
                 header_role, tail = header
@@ -1127,7 +1328,6 @@ def parse_register_role_assignments(segments: list[DocumentSegment]) -> list[dic
                 current_role = None
                 continue
 
-            normalized_line = transliterate_text(_strip_role_line_marker(line))
             if REGISTER_ROLE_STOP_PATTERN.match(normalized_line):
                 flush_pending()
                 current_role = None
@@ -1242,6 +1442,30 @@ COMPANY_STATUS_ANCHOR_PATTERNS: dict[str, re.Pattern[str]] = {
     ),
     "dissolved": re.compile(r"gesellschaft\s+ist", re.I),
 }
+AUSTRIAN_STATUS_DATE_PATTERN = re.compile(
+    r"\b(?P<day>\d{1,2})\.(?P<month>\d{1,2})\.(?P<year>\d{4})\b"
+)
+AUSTRIAN_COURT_DECISION_PATTERN = re.compile(
+    r"\bbeschluss\s+vom\s+(?P<date>\d{1,2}\.\d{1,2}\.\d{4})\b",
+    re.I,
+)
+
+
+def _iso_austrian_status_date(value: str | None) -> str | None:
+    """Validate and normalize a documentary Austrian date to ISO format."""
+
+    match = AUSTRIAN_STATUS_DATE_PATTERN.fullmatch(value or "")
+    if match is None:
+        return None
+    try:
+        parsed = date(
+            int(match.group("year")),
+            int(match.group("month")),
+            int(match.group("day")),
+        )
+    except ValueError:
+        return None
+    return parsed.isoformat()
 
 
 def parse_company_status_details(
@@ -1255,6 +1479,7 @@ def parse_company_status_details(
     seen: set[tuple[str, str, str | None]] = set()
     for segment in segments:
         lines = [normalize_whitespace(line) for line in segment.text.splitlines() if normalize_whitespace(line)]
+        used_decision_lines: set[int] = set()
         for index, line in enumerate(lines):
             normalized_line = transliterate_text(line)
             for status_type, status, pattern in COMPANY_STATUS_PATTERNS:
@@ -1267,22 +1492,60 @@ def parse_company_status_details(
                 if not pattern.search(normalized_evidence):
                     # Permit a narrowly wrapped statement, but only after its
                     # role-specific opening phrase was anchored on this line.
-                    evidence_lines = lines[index : index + 3]
+                    # A later court decision starts a different legal event and
+                    # must never donate its date to this status.
+                    evidence_lines = [line]
+                    for following_line in lines[index + 1 : index + 3]:
+                        if AUSTRIAN_COURT_DECISION_PATTERN.search(following_line):
+                            break
+                        evidence_lines.append(following_line)
                     normalized_evidence = transliterate_text(normalize_whitespace(" ".join(evidence_lines)))
                     if not pattern.search(normalized_evidence):
                         continue
+                inline_date_match = AUSTRIAN_STATUS_DATE_PATTERN.search(
+                    normalize_whitespace(" ".join(evidence_lines))
+                )
+                decision_index: int | None = None
+                decision_date: str | None = None
+                if inline_date_match is None:
+                    # Official extracts often print ``Beschluss vom DATE`` on
+                    # the immediately preceding physical line.  Bind it once,
+                    # locally and backwards; never search forward across the
+                    # next decision boundary.
+                    for candidate_index in range(index - 1, max(-1, index - 4), -1):
+                        if candidate_index in used_decision_lines:
+                            continue
+                        decision_match = AUSTRIAN_COURT_DECISION_PATTERN.search(
+                            lines[candidate_index]
+                        )
+                        if decision_match:
+                            decision_index = candidate_index
+                            decision_date = decision_match.group("date")
+                            break
+                        if any(
+                            anchor.search(transliterate_text(lines[candidate_index]))
+                            for anchor in COMPANY_STATUS_ANCHOR_PATTERNS.values()
+                        ):
+                            break
+                if decision_index is not None:
+                    evidence_lines = [lines[decision_index], *evidence_lines]
+                    used_decision_lines.add(decision_index)
                 evidence_text = normalize_whitespace(" ".join(evidence_lines))
                 if subject_name and not explicit_company_claim_is_bound_to_subject(
                     evidence_text,
                     subject_name,
                 ):
                     continue
-                date_match = re.search(r"\b\d{1,2}\.\d{1,2}\.\d{4}\b", evidence_text)
+                raw_event_date = (
+                    inline_date_match.group(0)
+                    if inline_date_match is not None
+                    else decision_date
+                )
                 recovered.append(
                     {
                         "status_type": status_type,
                         "status": status,
-                        "event_date": date_match.group(0) if date_match else None,
+                        "event_date": _iso_austrian_status_date(raw_event_date),
                         "source_file": segment.source_file,
                         "source_document_id": getattr(segment, "source_document_id", None),
                         "page": segment.page,

@@ -89,7 +89,10 @@ class CompanyStatusEvent(BaseModel):
 
     status_type: str | None = None
     status: str | None = None
-    event_date: str | None = None
+    event_date: str | None = Field(
+        default=None,
+        description="Explicit documentary event date; emit ISO YYYY-MM-DD when normalized.",
+    )
     source_document_id: str | None = None
     source_file: str | None = None
     page: int | None = Field(default=None, ge=1)
@@ -281,6 +284,20 @@ class UBOAnalysis(BaseModel):
     foundation_ubos: list[UBOListItem] = Field(default_factory=list)
     control_ubos: list[UBOListItem] = Field(default_factory=list)
     fallback_ubos: list[UBOListItem] = Field(default_factory=list)
+    fallback_candidates: list[UBOListItem] = Field(default_factory=list)
+    direct_ownership_layer_complete: bool = False
+    ultimate_ownership_chain_complete: bool = False
+    resolved_direct_ownership_percent: float = Field(default=0.0, ge=0)
+    resolved_ultimate_ownership_percent: float = Field(default=0.0, ge=0)
+    unresolved_upstream_entities: list[str] = Field(default_factory=list)
+    ubo_resolution_status: Literal[
+        "determined",
+        "partial",
+        "unresolved",
+        "fallback_candidate",
+        "historical_only",
+        "not_applicable",
+    ] = "unresolved"
     chains: list[UBOChain] = Field(default_factory=list)
     notes: list[str] = Field(default_factory=list)
     unresolved_ambiguities: list[str] = Field(default_factory=list)

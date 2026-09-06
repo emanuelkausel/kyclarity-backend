@@ -57,6 +57,53 @@ class PaidShareCapitalTests(unittest.TestCase):
         self.assertEqual(entries[0].paid_amount, Decimal("17500.00"))
         self.assertEqual(entries[0].currency, "EUR")
 
+    def test_register_history_cannot_reopen_current_contribution_table(self):
+        segments = [
+            SyntheticSegment(
+                source_file="synthetic-register-a.txt",
+                source_document_id="document_current_a",
+                page=1,
+                text=(
+                    "GESELLSCHAFTER/IN STAMMEINLAGE HIERAUF GELEISTET\n"
+                    "A Current Owner Synthetic GmbH EUR 10.000,00 EUR 10.000,00\n"
+                    "SUMMEN EUR 10.000,00 EUR 10.000,00\n"
+                    "VOLLZUGSÜBERSICHT\n"
+                    "HISTORIE\n"
+                    "GESELLSCHAFTER/IN STAMMEINLAGE HIERAUF GELEISTET\n"
+                    "B Former Owner Synthetic GmbH EUR 10.000,00 EUR 10.000,00"
+                ),
+            ),
+            SyntheticSegment(
+                source_file="synthetic-register-a.txt",
+                source_document_id="document_current_a",
+                page=2,
+                text=(
+                    "GESELLSCHAFTER/IN STAMMEINLAGE HIERAUF GELEISTET\n"
+                    "C Another Former Synthetic GmbH EUR 10.000,00 EUR 10.000,00"
+                ),
+            ),
+            SyntheticSegment(
+                source_file="synthetic-register-b.txt",
+                source_document_id="document_current_b",
+                page=1,
+                text=(
+                    "GESELLSCHAFTER/IN STAMMEINLAGE HIERAUF GELEISTET\n"
+                    "A Independent Current Synthetic GmbH EUR 20.000,00 EUR 20.000,00\n"
+                    "SUMMEN EUR 20.000,00 EUR 20.000,00"
+                ),
+            ),
+        ]
+
+        entries = extract_shareholder_contributions_details(segments)
+
+        self.assertEqual(
+            [(entry.name, entry.source_document_id) for entry in entries],
+            [
+                ("Current Owner Synthetic GmbH", "document_current_a"),
+                ("Independent Current Synthetic GmbH", "document_current_b"),
+            ],
+        )
+
     def test_labeled_amounts_override_terminal_paid_value(self):
         row = (
             "A Sample Owner GmbH übernimmt eine Stammeinlage von EUR 35.000,00; "
@@ -69,6 +116,15 @@ class PaidShareCapitalTests(unittest.TestCase):
         self.assertEqual(parsed.subscribed_amount.amount, Decimal("35000.00"))
         self.assertEqual(parsed.paid_amount.amount, Decimal("10000.00"))
         self.assertEqual(subscribed.amount, Decimal("35000.00"))
+
+    def test_formation_clause_parses_inverted_paid_label_word_order(self):
+        parsed = parse_contribution_line_amounts(
+            "Morgan Example übernimmt eine Stammeinlage von EUR 35.000,00 und "
+            "leistet hierauf eine bare Einzahlung von EUR 10.000,00."
+        )
+
+        self.assertEqual(parsed.subscribed_amount.amount, Decimal("35000.00"))
+        self.assertEqual(parsed.paid_amount.amount, Decimal("10000.00"))
 
     def test_consecutive_ordered_money_lines_complete_one_holder_row(self):
         segments = [
@@ -90,6 +146,52 @@ class PaidShareCapitalTests(unittest.TestCase):
         self.assertEqual(len(entries), 1)
         self.assertEqual(entries[0].amount, Decimal("35000.00"))
         self.assertEqual(entries[0].paid_amount, Decimal("10000.00"))
+
+    def test_dotted_leader_money_lines_complete_ordered_paid_cells(self):
+        entries = extract_shareholder_contributions_details(
+            [
+                SyntheticSegment(
+                    source_file="synthetic-scanned-table.txt",
+                    page=2,
+                    text=(
+                        "GESELLSCHAFTER/IN STAMMEINLAGE HIERAUF GELEISTET\n"
+                        "A Northwind Synthetic GmbH\n"
+                        "1 ........................ EUR 12.000,00\n"
+                        "1 ........................ EUR 12.000,00\n"
+                        "STAMMKAPITAL EUR 12.000,00"
+                    ),
+                )
+            ]
+        )
+
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0].amount, Decimal("12000.00"))
+        self.assertEqual(entries[0].paid_amount, Decimal("12000.00"))
+
+    def test_unmarked_shareholder_row_is_not_consumed_as_prior_paid_cell(self):
+        entries = extract_shareholder_contributions_details(
+            [
+                SyntheticSegment(
+                    source_file="synthetic-consecutive-shareholders.txt",
+                    page=2,
+                    text=(
+                        "GESELLSCHAFTER/IN STAMMEINLAGE HIERAUF GELEISTET\n"
+                        "Northwind Synthetic GmbH EUR 7.000,00\n"
+                        "Contoso Synthetic GmbH EUR 3.000,00\n"
+                        "STAMMKAPITAL EUR 10.000,00"
+                    ),
+                )
+            ]
+        )
+
+        self.assertEqual(len(entries), 2)
+        self.assertEqual(
+            [(entry.name, entry.amount, entry.paid_amount) for entry in entries],
+            [
+                ("Northwind Synthetic GmbH", Decimal("7000.00"), None),
+                ("Contoso Synthetic GmbH", Decimal("3000.00"), None),
+            ],
+        )
 
     def test_paid_amount_does_not_reduce_ownership_percentage(self):
         decisions = compute_share_percentage_decisions(

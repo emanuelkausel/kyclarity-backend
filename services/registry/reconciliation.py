@@ -375,7 +375,7 @@ def automatic_firmenakte_eligibility(
     target = target_matches[0]
     if target.get("type") != "company":
         return None, "target_not_company"
-    if not isinstance(quality, dict) or quality.get("evidence_coverage") != "complete":
+    if not isinstance(quality, dict):
         return None, "evidence_incomplete"
     if payload.get("partial") is True or payload.get("processing_errors"):
         return None, "extraction_incomplete"
@@ -387,6 +387,27 @@ def automatic_firmenakte_eligibility(
     ubo_analysis = payload.get("ubo_analysis")
     if isinstance(ubo_analysis, dict):
         ambiguity_values.extend(ubo_analysis.get("unresolved_ambiguities") or [])
+    informational_ownership_codes = {
+        "ownership:direct_layer_incomplete",
+        "ownership:ultimate_chain_incomplete",
+        "ownership:upstream_corporate_chain_unresolved",
+    }
+    partial_ownership_only = False
+    if quality.get("evidence_coverage") != "complete":
+        # Missing upstream ownership documents reduce UBO coverage, but do not
+        # make an otherwise unique Austrian target unsafe to verify.  Every
+        # other partial/degraded reason remains fail-closed before credentials
+        # or transport are constructed.
+        if (
+            quality.get("evidence_coverage") != "partial"
+            or not ambiguity_values
+            or any(
+                not isinstance(value, str) or value not in informational_ownership_codes
+                for value in ambiguity_values
+            )
+        ):
+            return None, "evidence_incomplete"
+        partial_ownership_only = True
     if any(
         isinstance(value, str)
         and "target" in value.casefold()
@@ -410,6 +431,21 @@ def automatic_firmenakte_eligibility(
             pass
     if jurisdiction not in {"at", "aut", "austria", "österreich", "osterreich"} and not has_austrian_fnr:
         return None, "target_not_austrian"
+
+    if partial_ownership_only and not has_austrian_fnr:
+        graph_dimensions = graph.get("confidence_dimensions")
+        quality_dimensions = quality.get("confidence_dimensions")
+        target_factual_confidence = None
+        if isinstance(graph_dimensions, dict):
+            target_factual_confidence = graph_dimensions.get(
+                "target_entity_factual_confidence"
+            )
+        if target_factual_confidence is None and isinstance(quality_dimensions, dict):
+            target_factual_confidence = quality_dimensions.get(
+                "target_entity_factual_confidence"
+            )
+        if target_factual_confidence != "high":
+            return None, "target_identity_weak"
 
     company_name = target.get("name")
     if not (isinstance(company_name, str) and company_name.strip()) and not (

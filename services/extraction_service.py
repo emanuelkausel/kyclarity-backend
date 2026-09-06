@@ -12,6 +12,7 @@ import asyncio
 import json
 import logging
 import re
+import secrets
 import time
 import unicodedata
 from pathlib import Path
@@ -110,6 +111,7 @@ from services.postprocess_service import (
     maybe_public_field,
     post_process_final_output,
 )
+from services.document_metadata import build_document_metadata
 from services.registry.reconciliation import extracted_company_from_corporate_payload, maybe_attach_registry_check
 from services.routing_service import (
     adaptive_chunk_segments,
@@ -852,6 +854,7 @@ def _stamp_result_document_provenance(
                     payload["confidence"] = "low"
                     stripped_fact_fields.append("relationship_economic_fields")
 
+        status_event_references: list[dict[str, Any]] = []
         if isinstance(fact, Entity) and isinstance(payload.get("status_details"), dict):
             status_details = payload["status_details"]
             stamped_events: list[dict[str, Any]] = []
@@ -885,15 +888,36 @@ def _stamp_result_document_provenance(
                 ):
                     stripped_fact_fields.append("entity_status_event")
                     continue
-                stamped_events.append(
-                    {
-                        **event,
-                        "source_document_id": source_document_id,
-                        "source_file": source_file,
-                        "page": event_page,
-                        "evidence_text": event_evidence[:800] if has_event_evidence else None,
-                    }
-                )
+                stamped_event = {
+                    **event,
+                    "source_document_id": source_document_id,
+                    "source_file": source_file,
+                    "page": event_page,
+                    "evidence_text": event_evidence[:800] if has_event_evidence else None,
+                }
+                stamped_events.append(stamped_event)
+                if all(
+                    stamped_event.get(field_name) not in (None, "")
+                    for field_name in (
+                        "source_document_id",
+                        "source_file",
+                        "page",
+                        "evidence_text",
+                    )
+                ) and payload.get("extraction_method"):
+                    # Status events are independent material assertions. Keep
+                    # every retained event dereferenceable after the parent
+                    # summary selects only one event as its top-level source.
+                    status_event_references.append(
+                        EvidenceReference(
+                            source_document_id=stamped_event["source_document_id"],
+                            source_file=stamped_event["source_file"],
+                            page=stamped_event["page"],
+                            evidence_text=stamped_event["evidence_text"],
+                            extraction_method=payload["extraction_method"],
+                            provenance_type="source",
+                        ).model_dump(mode="json")
+                    )
             status_details["events"] = stamped_events
             if requires_local_evidence_binding:
                 if not stamped_events:
@@ -981,6 +1005,35 @@ def _stamp_result_document_provenance(
                     "extraction_method": reference_method,
                 }
             )
+        source_assertion_keys = {
+            tuple(
+                reference.get(field_name)
+                for field_name in (
+                    "source_document_id",
+                    "source_file",
+                    "page",
+                    "evidence_text",
+                )
+            )
+            for reference in references
+        }
+        for event_reference in status_event_references:
+            event_source_key = tuple(
+                event_reference.get(field_name)
+                for field_name in (
+                    "source_document_id",
+                    "source_file",
+                    "page",
+                    "evidence_text",
+                )
+            )
+            if event_source_key in source_assertion_keys:
+                continue
+            # A parser may already have recorded the event with a more
+            # specific method than the parent document fact. Keep that trusted
+            # method instead of manufacturing an ambiguous second reference.
+            source_assertion_keys.add(event_source_key)
+            references.append(event_reference)
         if evidence_text and (
             not requires_local_evidence_binding
             or _evidence_is_bound_to_document(evidence_text, segments)
@@ -1035,27 +1088,41 @@ def _stamp_result_document_provenance(
     )
 
 
-def _aggregate_dossier_quality(document_payloads: list[dict[str, Any]]) -> dict[str, Any]:
-    """Combine document quality without treating multiple targets as ambiguity."""
+def _aggregate_dossier_quality(
+    document_payloads: list[dict[str, Any]],
+    *,
+    distribution_aware: bool = False,
+) -> dict[str, Any]:
+    """Combine quality without treating multiple targets as ambiguity.
+
+    Component aggregation retains the conservative legacy weakest-value rule.
+    A multi-target dossier may opt into a neutral representative confidence:
+    heterogeneous target confidences become ``medium`` and their exact
+    distribution remains available in ``dossier.confidence_counts``.
+    """
 
     qualities = [payload.get("quality") or {} for payload in document_payloads]
     confidence_order = {"low": 0, "medium": 1, "high": 2}
     strength_order = {"weak": 0, "moderate": 1, "strong": 2}
     coverage_order = {"minimal": 0, "partial": 1, "complete": 2}
 
-    def weakest(field: str, order: dict[str, int], default: str) -> str:
+    def aggregate_value(field: str, order: dict[str, int], default: str) -> str:
         values = [str(quality.get(field) or default) for quality in qualities]
+        if distribution_aware and field == "confidence" and len(set(values)) > 1:
+            return "medium"
         return min(values, key=lambda value: order.get(value, -1)) if values else default
 
-    def weakest_dimension(field: str) -> str | None:
+    def aggregate_dimension(field: str) -> str | None:
         values = [
             str((quality.get("confidence_dimensions") or {}).get(field))
             for quality in qualities
             if (quality.get("confidence_dimensions") or {}).get(field) in confidence_order
         ]
+        if distribution_aware and len(set(values)) > 1:
+            return "medium"
         return min(values, key=lambda value: confidence_order[value]) if values else None
 
-    overall_confidence = weakest("confidence", confidence_order, "low")
+    overall_confidence = aggregate_value("confidence", confidence_order, "low")
 
     return {
         "confidence": overall_confidence,
@@ -1068,8 +1135,8 @@ def _aggregate_dossier_quality(document_payloads: list[dict[str, Any]]) -> dict[
                 if isinstance(reason, str) and reason
             }
         ),
-        "evidence_strength": weakest("evidence_strength", strength_order, "weak"),
-        "evidence_coverage": weakest("evidence_coverage", coverage_order, "minimal"),
+        "evidence_strength": aggregate_value("evidence_strength", strength_order, "weak"),
+        "evidence_coverage": aggregate_value("evidence_coverage", coverage_order, "minimal"),
         "ambiguity_flags": sorted(
             {
                 flag
@@ -1080,16 +1147,103 @@ def _aggregate_dossier_quality(document_payloads: list[dict[str, Any]]) -> dict[
         ),
         "confidence_dimensions": {
             "overall_confidence": overall_confidence,
-            "entity_factual_confidence": weakest_dimension("entity_factual_confidence"),
-            "relationship_factual_confidence": weakest_dimension("relationship_factual_confidence"),
-            "ubo_factual_confidence": weakest_dimension("ubo_factual_confidence"),
+            "entity_factual_confidence": aggregate_dimension("entity_factual_confidence"),
+            "relationship_factual_confidence": aggregate_dimension("relationship_factual_confidence"),
+            "ubo_factual_confidence": aggregate_dimension("ubo_factual_confidence"),
             # No dossier-level target is selected in a multi-target response.
             "target_resolution_confidence": "low",
-            "relationship_endpoint_resolution_confidence": weakest_dimension(
+            "relationship_endpoint_resolution_confidence": aggregate_dimension(
                 "relationship_endpoint_resolution_confidence"
             ),
         },
         "scope": "dossier",
+    }
+
+
+def _classify_target_result(
+    target: dict[str, Any],
+    *,
+    document_entries: list[dict[str, Any]] | None = None,
+) -> str:
+    """Classify one target without replacing its detailed quality/UBO fields."""
+
+    graph = target.get("graph") or {}
+    if graph.get("target_resolution_status") not in {None, "resolved"} or not target.get(
+        "target_entity_id"
+    ):
+        return "failed"
+
+    quality = target.get("quality") or {}
+    ubo_analysis = target.get("ubo_analysis") or {}
+    ubo_status = str(ubo_analysis.get("ubo_resolution_status") or "").strip()
+    if ubo_status == "historical_only" or any(
+        bool(document.get("is_historical")) for document in (document_entries or [])
+    ):
+        # Historical evidence can be internally coherent, but it is a review
+        # result rather than a partially executed current-state extraction.
+        return "review"
+    if quality.get("degraded_mode") or quality.get("evidence_coverage") in {"minimal", "partial"}:
+        return "partial"
+    if ubo_status in {"partial", "unresolved"}:
+        return "partial"
+    if (
+        ubo_status in {"fallback_candidate", "not_applicable"}
+        or ubo_analysis.get("fallback_ubos")
+    ):
+        return "review"
+    if quality.get("ambiguity_flags") or quality.get("confidence") in {"low", "medium"}:
+        return "review"
+    return "complete"
+
+
+def _build_dossier_result_summary(
+    *,
+    targets: list[dict[str, Any]],
+    documents: list[dict[str, Any]],
+    unresolved_source_document_ids: list[str],
+) -> dict[str, Any]:
+    """Summarize independent scopes while keeping each target authoritative."""
+
+    counts = {"complete": 0, "partial": 0, "review": 0, "failed": 0}
+    confidence_counts = {"high": 0, "medium": 0, "low": 0, "unknown": 0}
+    document_by_id = {
+        str(document.get("source_document_id")): document
+        for document in documents
+        if document.get("source_document_id")
+    }
+    for target in targets:
+        source_documents = [
+            document_by_id[source_document_id]
+            for source_document_id in target.get("source_document_ids") or []
+            if source_document_id in document_by_id
+        ]
+        status = str(target.get("result_status") or "")
+        if status not in counts:
+            status = _classify_target_result(target, document_entries=source_documents)
+            target["result_status"] = status
+        counts[status] += 1
+        confidence = str((target.get("quality") or {}).get("confidence") or "unknown")
+        confidence_counts[confidence if confidence in {"high", "medium", "low"} else "unknown"] += 1
+
+    # An unresolved document is its own review scope. A processing failure is
+    # distinguished from a successfully read but ambiguous target.
+    for source_document_id in unresolved_source_document_ids:
+        document = document_by_id.get(source_document_id) or {}
+        status = "failed" if document.get("processing_errors") else "review"
+        counts[status] += 1
+
+    populated_statuses = [status for status, count in counts.items() if count]
+    if not populated_statuses:
+        result_status = "empty"
+    elif len(populated_statuses) == 1:
+        result_status = populated_statuses[0]
+    else:
+        result_status = "mixed"
+    return {
+        "result_scope_count": sum(counts.values()),
+        "result_status": result_status,
+        "result_counts": counts,
+        "confidence_counts": confidence_counts,
     }
 
 
@@ -1471,7 +1625,11 @@ def _build_multi_target_corporate_payload(
         )
     )
 
-    quality = _aggregate_dossier_quality([item["payload"] for item in document_payloads])
+    quality_inputs = targets or [item["payload"] for item in document_payloads]
+    quality = _aggregate_dossier_quality(
+        quality_inputs,
+        distribution_aware=bool(targets),
+    )
     if target_resolution_status == "multiple_targets":
         resolution_note = "Dossier contains multiple independent targets; use corporate_result.targets[].ubo_analysis."
         global_graph_status = "dossier_multiple_targets"
@@ -1491,6 +1649,13 @@ def _build_multi_target_corporate_payload(
         "foundation_ubos": [],
         "control_ubos": [],
         "fallback_ubos": [],
+        "fallback_candidates": [],
+        "direct_ownership_layer_complete": False,
+        "ultimate_ownership_chain_complete": False,
+        "resolved_direct_ownership_percent": 0.0,
+        "resolved_ultimate_ownership_percent": 0.0,
+        "unresolved_upstream_entities": [],
+        "ubo_resolution_status": "unresolved",
         "chains": [],
         "notes": [resolution_note],
         "unresolved_ambiguities": [],
@@ -1540,6 +1705,16 @@ def _build_multi_target_corporate_payload(
         if corporate_source_document_ids is not None
         else [item["source_document_id"] for item in document_payloads]
     )
+    unresolved_source_document_ids = [
+        source_document_id
+        for source_document_id in scoped_corporate_document_ids
+        if source_document_id not in resolved_source_document_ids
+    ]
+    dossier_result_summary = _build_dossier_result_summary(
+        targets=targets,
+        documents=documents,
+        unresolved_source_document_ids=unresolved_source_document_ids,
+    )
     return {
         "entities": dossier_entities,
         "relationships": dossier_relationships,
@@ -1562,14 +1737,11 @@ def _build_multi_target_corporate_payload(
                 for target in targets
                 if (scope_id := target.get("target_scope_id"))
             ],
-            "unresolved_source_document_ids": [
-                source_document_id
-                for source_document_id in scoped_corporate_document_ids
-                if source_document_id not in resolved_source_document_ids
-            ],
+            "unresolved_source_document_ids": unresolved_source_document_ids,
             "target_count": len(targets),
             "entity_count": len(dossier_entities),
             "relationship_count": len(dossier_relationships),
+            **dossier_result_summary,
         },
     }
 
@@ -2792,6 +2964,11 @@ async def extract_payload_from_uploads(file_payloads: list) -> dict[str, Any]:
     if not file_payloads:
         raise HTTPException(status_code=400, detail="No files uploaded.")
 
+    # One request-scoped key keeps opaque entity IDs stable across the legacy
+    # root, target, document, and dossier projections without persisting an
+    # identity-linking secret beyond this extraction result.
+    dossier_public_id_key = secrets.token_bytes(32)
+
     corporate_results: list[ChunkExtractionResult] = []
     other_results: list[ChunkExtractionResult] = []
     identity_results: list[ChunkExtractionResult] = []
@@ -3463,14 +3640,18 @@ async def extract_payload_from_uploads(file_payloads: list) -> dict[str, Any]:
         segments: list,
         *,
         include_provenance: bool = False,
+        historical: bool | None = None,
+        historical_source_document_ids: set[str] | None = None,
     ) -> dict[str, Any] | None:
         if not results:
             return None
         stage_started = time.perf_counter()
-        deduped_entities = deduplicate_entities([entity for result in results for entity in result.entities])
-        deduped_relationships = deduplicate_relationships(
-            [relationship for result in results for relationship in result.relationships]
-        )
+        raw_entities = [entity for result in results for entity in result.entities]
+        raw_relationships = [
+            relationship for result in results for relationship in result.relationships
+        ]
+        deduped_entities = deduplicate_entities(raw_entities)
+        deduped_relationships = deduplicate_relationships(raw_relationships)
         dedupe_duration_ms = round((time.perf_counter() - stage_started) * 1000, 2)
         merge_started = time.perf_counter()
         merged_entities = merge_entities(deduped_entities) if deduped_entities else []
@@ -3480,7 +3661,18 @@ async def extract_payload_from_uploads(file_payloads: list) -> dict[str, Any]:
         initial_output = FinalUBOResult.model_validate(
             {
                 "entities": [entity.model_dump(mode="json") for entity in merged_entities],
-                "relationships": [relationship.model_dump(mode="json") for relationship in merged_relationships],
+                # Mixed historical/current groups must retain assertion-level
+                # source boundaries until post-processing builds the separate
+                # current UBO graph. The ordinary path keeps its established
+                # eager merge for performance and compatibility.
+                "relationships": [
+                    relationship.model_dump(mode="json")
+                    for relationship in (
+                        raw_relationships
+                        if historical_source_document_ids
+                        else merged_relationships
+                    )
+                ],
                 "ubo_analysis": {
                     "target_entity": None,
                     "methodology_version": "python-ubo-engine-v2",
@@ -3500,10 +3692,20 @@ async def extract_payload_from_uploads(file_payloads: list) -> dict[str, Any]:
         if fast_chart_partial:
             final_output = build_fast_chart_partial_output(initial_output, ambiguities)
         else:
-            final_output = post_process_final_output(initial_output, segments, ambiguities)
+            final_output = post_process_final_output(
+                initial_output,
+                segments,
+                ambiguities,
+                historical=historical,
+                historical_source_document_ids=historical_source_document_ids,
+            )
         finalize_duration_ms = round((time.perf_counter() - finalize_started) * 1000, 2)
         response_started = time.perf_counter()
-        payload = build_response_payload(final_output, include_provenance=include_provenance)
+        payload = build_response_payload(
+            final_output,
+            include_provenance=include_provenance,
+            public_id_key=dossier_public_id_key,
+        )
         payload["relationships"] = _disambiguate_duplicate_relationship_ids(
             payload.get("relationships") or []
         )
@@ -3551,7 +3753,7 @@ async def extract_payload_from_uploads(file_payloads: list) -> dict[str, Any]:
                 },
             }
         )
-        return build_response_payload(empty_result)
+        return build_response_payload(empty_result, public_id_key=dossier_public_id_key)
 
     corporate_payload: dict[str, Any] | None = None
     other_payload: dict[str, Any] | None = None
@@ -3569,6 +3771,7 @@ async def extract_payload_from_uploads(file_payloads: list) -> dict[str, Any]:
             record_results,
             record_segments,
             include_provenance=True,
+            historical=record["document_class"] == "formation_deed",
         )
         record_errors = record["processing_errors"]
         record_component_payloads = [record_payload] if record_payload is not None else []
@@ -3595,6 +3798,7 @@ async def extract_payload_from_uploads(file_payloads: list) -> dict[str, Any]:
                     for segment in (record["segments"].get("identity") or [])
                     if segment.text
                 ],
+                public_id_key=dossier_public_id_key,
             )
             record_component_payloads.append(record_identity_payload)
         record_other_results = record["results"].get("other") or []
@@ -3603,6 +3807,7 @@ async def extract_payload_from_uploads(file_payloads: list) -> dict[str, Any]:
                 record_other_results,
                 record["segments"].get("other") or [],
                 include_provenance=True,
+                historical=False,
             )
             if record_other_payload is not None:
                 record_component_payloads.append(record_other_payload)
@@ -3631,6 +3836,16 @@ async def extract_payload_from_uploads(file_payloads: list) -> dict[str, Any]:
             record_payload["evidence_strength"] = corporate_record_quality["evidence_strength"]
             record_payload["evidence_coverage"] = corporate_record_quality["evidence_coverage"]
             record_payload["ambiguity_flags"] = corporate_record_quality["ambiguity_flags"]
+        metadata_segments = [
+            segment
+            for segment_collection in record.get("segments", {}).values()
+            for segment in segment_collection
+        ]
+        document_metadata = build_document_metadata(
+            document_class=record["document_class"],
+            segments=metadata_segments,
+            source_file=record.get("source_file"),
+        )
         document_entry = {
             "source_document_id": record["source_document_id"],
             "source_file": maybe_public_field(
@@ -3638,6 +3853,7 @@ async def extract_payload_from_uploads(file_payloads: list) -> dict[str, Any]:
                 Path(record["source_file"]).name if record.get("source_file") else None,
             ),
             "document_class": record["document_class"],
+            **document_metadata,
             "pipeline": record["pipeline"],
             "target_entity_ids": [],
             "target_scope_ids": [],
@@ -3680,7 +3896,27 @@ async def extract_payload_from_uploads(file_payloads: list) -> dict[str, Any]:
         group_payload = (
             grouped_items[0]["payload"]
             if len(grouped_items) == 1
-            else build_graph_section(grouped_results, grouped_segments, include_provenance=True)
+            else build_graph_section(
+                grouped_results,
+                grouped_segments,
+                include_provenance=True,
+                historical=all(
+                    item["document_entry"]["document_class"] == "formation_deed"
+                    for item in grouped_items
+                ),
+                historical_source_document_ids=(
+                    {
+                        item["source_document_id"]
+                        for item in grouped_items
+                        if item["document_entry"]["document_class"] == "formation_deed"
+                    }
+                    if any(
+                        item["document_entry"]["document_class"] != "formation_deed"
+                        for item in grouped_items
+                    )
+                    else None
+                ),
+            )
         )
         if group_payload is None:
             continue
@@ -3721,6 +3957,10 @@ async def extract_payload_from_uploads(file_payloads: list) -> dict[str, Any]:
             "quality": target_quality,
             "registry_subject": registry_subject.model_dump(mode="json") if registry_subject is not None else None,
         }
+        target_entry["result_status"] = _classify_target_result(
+            target_entry,
+            document_entries=[item["document_entry"] for item in grouped_items],
+        )
         if target_aliases:
             target_entry["aliases"] = target_aliases
         targets.append(target_entry)
@@ -3757,19 +3997,41 @@ async def extract_payload_from_uploads(file_payloads: list) -> dict[str, Any]:
         corporate_payload = build_graph_section(
             _align_grouped_target_aliases(grouped_items),
             [segment for item in grouped_items for segment in item["segments"]],
+            historical=all(
+                item["document_entry"]["document_class"] == "formation_deed"
+                for item in grouped_items
+            ),
+            historical_source_document_ids=(
+                {
+                    item["source_document_id"]
+                    for item in grouped_items
+                    if item["document_entry"]["document_class"] == "formation_deed"
+                }
+                if any(
+                    item["document_entry"]["document_class"] != "formation_deed"
+                    for item in grouped_items
+                )
+                else None
+            ),
         )
         if corporate_payload is not None:
             corporate_payload["documents"] = documents
             corporate_payload["targets"] = targets
+            unresolved_source_document_ids: list[str] = []
             corporate_payload["dossier"] = {
                 "scope": "all_documents",
                 "source_document_ids": [document["source_document_id"] for document in documents],
                 "target_entity_ids": [targets[0]["target_entity_id"]],
                 "target_scope_ids": [targets[0]["target_scope_id"]],
-                "unresolved_source_document_ids": [],
+                "unresolved_source_document_ids": unresolved_source_document_ids,
                 "target_count": 1,
                 "entity_count": len(corporate_payload.get("entities") or []),
                 "relationship_count": len(corporate_payload.get("relationships") or []),
+                **_build_dossier_result_summary(
+                    targets=targets,
+                    documents=documents,
+                    unresolved_source_document_ids=unresolved_source_document_ids,
+                ),
             }
     elif len(corporate_source_document_ids) > 1:
         if len(targets) > 1:
@@ -3793,6 +4055,10 @@ async def extract_payload_from_uploads(file_payloads: list) -> dict[str, Any]:
             build_graph_section(
                 document_payload_items[0]["results"],
                 document_payload_items[0]["segments"],
+                historical=(
+                    document_payload_items[0]["document_entry"]["document_class"]
+                    == "formation_deed"
+                ),
             )
             if document_payload_items
             else build_graph_section(corporate_results, corporate_segments)
@@ -3809,6 +4075,11 @@ async def extract_payload_from_uploads(file_payloads: list) -> dict[str, Any]:
                 "target_count": 0,
                 "entity_count": len(corporate_payload.get("entities") or []),
                 "relationship_count": len(corporate_payload.get("relationships") or []),
+                **_build_dossier_result_summary(
+                    targets=[],
+                    documents=documents,
+                    unresolved_source_document_ids=unresolved_corporate_document_ids,
+                ),
             }
     if corporate_payload is None and corporate_source_document_ids:
         # A corporate upload that failed before producing graph facts remains a
@@ -3822,7 +4093,7 @@ async def extract_payload_from_uploads(file_payloads: list) -> dict[str, Any]:
             target_resolution_status="unresolved",
             corporate_source_document_ids=corporate_source_document_ids,
         )
-    other_payload = build_graph_section(other_results, other_segments)
+    other_payload = build_graph_section(other_results, other_segments, historical=False)
     if identity_results:
         identity_entities = merge_entities(
             deduplicate_entities([entity for result in identity_results for entity in result.entities])
@@ -3832,6 +4103,7 @@ async def extract_payload_from_uploads(file_payloads: list) -> dict[str, Any]:
             identity_entities,
             identity_notes,
             supporting_texts=[segment.text for segment in identity_segments if segment.text],
+            public_id_key=dossier_public_id_key,
         )
 
     involved_operational_classes = {
@@ -3852,7 +4124,12 @@ async def extract_payload_from_uploads(file_payloads: list) -> dict[str, Any]:
         # be inferred merely to satisfy the response envelope.
         failed_class = next(iter(involved_operational_classes))
         if failed_class == "identity":
-            identity_payload = build_identity_response_payload([], [], supporting_texts=[])
+            identity_payload = build_identity_response_payload(
+                [],
+                [],
+                supporting_texts=[],
+                public_id_key=dossier_public_id_key,
+            )
         elif failed_class == "other":
             other_payload = build_failed_graph_section()
 

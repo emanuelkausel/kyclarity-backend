@@ -5,7 +5,7 @@ from __future__ import annotations
 import unittest
 from unittest.mock import patch
 
-from api.response_schemas import project_public_extraction_result
+from api.response_schemas import ExtractionResultContract, project_public_extraction_result
 from config.runtime import DocumentSegment
 from domain.deduplication import (
     deduplicate_entities,
@@ -577,6 +577,114 @@ class EvidenceBindingRegressionTests(unittest.TestCase):
         self.assertIsNone(stamped.entities[0].status)
         self.assertIsNone(stamped.entities[0].status_details)
         self.assertIn("provenance:unsupported_llm_entity_status_event_removed", stamped.ambiguities)
+
+    def test_two_bound_status_events_retain_complete_public_provenance(self) -> None:
+        insolvency_evidence = "Bankruptcy opened for Synthetic Target GmbH."
+        lifecycle_evidence = "Synthetic Target GmbH was dissolved."
+        source_text = f"{insolvency_evidence}\n{lifecycle_evidence}"
+        result = ChunkExtractionResult(
+            entities=[
+                _entity(
+                    "synthetic-target",
+                    "company",
+                    "Synthetic Target GmbH",
+                    source_document_id=None,
+                    source_file=None,
+                    evidence_text=source_text,
+                    extraction_method=None,
+                    status="bankruptcy",
+                    status_details={
+                        "events": [
+                            {
+                                "status_type": "insolvency",
+                                "status": "bankruptcy",
+                                "event_date": "2029-01-02",
+                                "evidence_text": insolvency_evidence,
+                                "confidence": "high",
+                            },
+                            {
+                                "status_type": "company_lifecycle",
+                                "status": "dissolved",
+                                "event_date": "2029-02-03",
+                                "evidence_text": lifecycle_evidence,
+                                "confidence": "high",
+                            },
+                        ],
+                        "observed_statuses": ["bankruptcy", "dissolved"],
+                        "status_conflict": True,
+                        "status_resolution": "bankruptcy",
+                    },
+                )
+            ],
+            relationships=[],
+            ambiguities=[],
+        )
+
+        stamped = _stamp_result_document_provenance(
+            result,
+            source_document_id="document_0001",
+            source_file="synthetic-status.txt",
+            segments=[
+                DocumentSegment(
+                    source_file="synthetic-status.txt",
+                    page=1,
+                    text=source_text,
+                )
+            ],
+            fallback_method="llm_text",
+        )
+        stamped_references = stamped.entities[0].evidence_references
+        self.assertEqual(len(stamped_references), 2)
+        self.assertEqual(
+            {reference.evidence_text for reference in stamped_references},
+            {insolvency_evidence, lifecycle_evidence},
+        )
+        final_result = _empty_final_result(stamped.entities, [])
+        final_result.ubo_analysis.target_entity = "Synthetic Target GmbH"
+        response_payload = build_response_payload(
+            final_result,
+            include_provenance=True,
+            public_id_key=b"synthetic-status-provenance-key",
+        )
+        projected = project_public_extraction_result(
+            {
+                "document_result_type": "other",
+                "other_result": response_payload,
+            }
+        )
+        validated = ExtractionResultContract.model_validate(projected)
+
+        events = validated.other_result.entities[0].status_details.events
+        self.assertEqual([event.status for event in events], ["bankruptcy", "dissolved"])
+        self.assertEqual(len({event.evidence_text for event in events}), 2)
+        for event in events:
+            primary = tuple(
+                getattr(event, field_name)
+                for field_name in (
+                    "source_document_id",
+                    "source_file",
+                    "page",
+                    "evidence_text",
+                    "extraction_method",
+                )
+            )
+            self.assertTrue(all(value is not None for value in primary))
+            self.assertEqual(
+                [
+                    tuple(
+                        getattr(reference, field_name)
+                        for field_name in (
+                            "source_document_id",
+                            "source_file",
+                            "page",
+                            "evidence_text",
+                            "extraction_method",
+                        )
+                    )
+                    for reference in event.evidence_references
+                ],
+                [primary],
+            )
 
 
 class AtomicProvenanceRegressionTests(unittest.TestCase):

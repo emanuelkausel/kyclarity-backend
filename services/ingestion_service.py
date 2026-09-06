@@ -42,6 +42,7 @@ from config.runtime import (
 )
 from domain.logging_utils import log_event
 from domain.normalization import normalize_whitespace
+from parsers.corporate_sections import is_formation_document
 from services.parser_service import (
     extract_identity_visible_name_candidates_from_text,
     extract_ownership_row_hints,
@@ -1047,9 +1048,25 @@ def classify_document_structure(
         reasons.append("organigram or legend terminology detected")
         return "organigram_or_structure_chart", reasons
 
+    if is_formation_document(segments, filename=filename, classification=True):
+        # Formation instruments can contain register, shareholder and capital
+        # terms, but they describe the incorporation state rather than a
+        # current register excerpt.  Resolve that semantic class first while
+        # leaving the operational corporate routing unchanged downstream.
+        reasons.append("formation-deed terminology detected")
+        return "formation_deed", reasons
+
     if _current_subject_is_partnership(segments, collect_document_subject_scope(segments)):
         reasons.append("partnership legal form detected for the current subject")
         return "partnership_register", reasons
+
+    if corporate_register_context:
+        # An official register excerpt does not become a shareholder list or
+        # capital table merely because those sections occur inside it.  The
+        # document-level class must describe the source as a whole so date and
+        # freshness metadata remain truthful.
+        reasons.append("commercial register headings detected")
+        return "corporate_register_excerpt", reasons
 
     contribution_markers = has_register_ownership_markers(full_text) or bool(
         re.search(r"\b(stammeinlage|hierauf geleistet|kapitalanteil|share capital|capital contribution)\b", normalized)
@@ -1062,10 +1079,6 @@ def classify_document_structure(
     if re.search(r"\b(shareholder list|gesellschafterliste|gesellschafter/in|shareholder|owner list)\b", normalized):
         reasons.append("shareholder list markers detected")
         return "shareholder_list", reasons
-
-    if corporate_register_context:
-        reasons.append("commercial register headings detected")
-        return "corporate_register_excerpt", reasons
 
     if re.search(r"\b(privatstiftung|stiftung|foundation|trust|treuhand|beneficiary|settlor|trustee)\b", normalized):
         reasons.append("foundation/trust terminology detected")

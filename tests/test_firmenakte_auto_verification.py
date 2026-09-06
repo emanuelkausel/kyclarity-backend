@@ -510,6 +510,120 @@ class AutomaticFirmenakteVerificationTests(unittest.TestCase):
             self.assertEqual(calls, 0)
             self.assertNotIn("registry_check", result_payload)
 
+    def test_partial_ownership_completeness_only_remains_eligible_without_transport(self):
+        ownership_completeness_codes = (
+            "ownership:direct_layer_incomplete",
+            "ownership:ultimate_chain_incomplete",
+            "ownership:upstream_corporate_chain_unresolved",
+        )
+        code_sets = tuple((code,) for code in ownership_completeness_codes) + (
+            ownership_completeness_codes,
+        )
+
+        for codes in code_sets:
+            with self.subTest(codes=codes):
+                payload = self.corporate_payload(registration_number="FN 123456 a")
+                payload["quality"]["evidence_coverage"] = "partial"
+                payload["quality"]["ambiguity_flags"] = list(codes[:1])
+                payload["ubo_analysis"]["unresolved_ambiguities"] = list(codes[1:])
+
+                extracted, reason = automatic_firmenakte_eligibility(payload)
+
+                self.assertIsNotNone(extracted)
+                self.assertEqual(reason, "eligible")
+
+        high_confidence_payload = self.corporate_payload()
+        high_confidence_payload["quality"].update(
+            evidence_coverage="partial",
+            ambiguity_flags=list(ownership_completeness_codes),
+        )
+        high_confidence_payload["graph"]["confidence_dimensions"] = {
+            "target_entity_factual_confidence": "high"
+        }
+        extracted, reason = automatic_firmenakte_eligibility(high_confidence_payload)
+        self.assertIsNotNone(extracted)
+        self.assertEqual(reason, "eligible")
+
+    def test_partial_eligibility_exceptions_stop_before_credentials_and_transport(self):
+        ownership_completeness_codes = [
+            "ownership:direct_layer_incomplete",
+            "ownership:ultimate_chain_incomplete",
+            "ownership:upstream_corporate_chain_unresolved",
+        ]
+        cases = []
+
+        def add(name: str, expected_reason: str, mutate) -> None:
+            payload = self.corporate_payload()
+            payload["quality"].update(
+                evidence_coverage="partial",
+                ambiguity_flags=list(ownership_completeness_codes),
+            )
+            mutate(payload)
+            cases.append((name, expected_reason, payload))
+
+        add(
+            "additional_ambiguity",
+            "evidence_incomplete",
+            lambda p: p["quality"]["ambiguity_flags"].append("ubo:fallback_candidate"),
+        )
+        add(
+            "degraded",
+            "extraction_degraded",
+            lambda p: p["quality"].update(degraded_mode=True),
+        )
+        add(
+            "processing_error",
+            "extraction_incomplete",
+            lambda p: p.update(processing_errors=[{"type": "synthetic_processing_error"}]),
+        )
+        add(
+            "minimal_coverage",
+            "evidence_incomplete",
+            lambda p: p["quality"].update(evidence_coverage="minimal"),
+        )
+        add(
+            "low_confidence_name_only_target",
+            "target_identity_weak",
+            lambda p: p["graph"].update(
+                confidence_dimensions={"target_entity_factual_confidence": "low"}
+            ),
+        )
+
+        for name, expected_reason, payload in cases:
+            with self.subTest(name=name):
+                extracted, reason = automatic_firmenakte_eligibility(deepcopy(payload))
+                self.assertIsNone(extracted)
+                self.assertEqual(reason, expected_reason)
+
+                with patch(
+                    "services.registry.reconciliation.ENABLE_AT_REGISTRY_AUTO_ENRICHMENT",
+                    True,
+                ), patch(
+                    "services.registry.reconciliation.ENABLE_AT_REGISTRY_CHECK",
+                    True,
+                ), patch(
+                    "services.registry.reconciliation.ENABLE_FIRMENAKTE_PROVIDER",
+                    True,
+                ), patch(
+                    "services.registry.reconciliation.AT_REGISTRY_PROVIDER",
+                    "firmenakte",
+                ), patch(
+                    "services.registry.reconciliation.get_runtime_state_store",
+                    side_effect=AssertionError("ineligible result must not access state"),
+                ), patch(
+                    "services.registry.reconciliation.FirmenakteClient.from_environment",
+                    side_effect=AssertionError("ineligible result must not access credentials"),
+                ), patch(
+                    "services.registry.reconciliation.run_automatic_firmenakte_verification",
+                    side_effect=AssertionError("ineligible result must not call transport"),
+                ) as transport:
+                    result_payload = asyncio.run(
+                        maybe_attach_registry_check(deepcopy(payload))
+                    )
+
+                transport.assert_not_awaited()
+                self.assertNotIn("registry_check", result_payload)
+
     def test_ineligible_results_touch_neither_transport_credential_nor_marker(self):
         cases = []
 

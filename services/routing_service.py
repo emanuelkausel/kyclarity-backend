@@ -41,9 +41,6 @@ from domain.logging_utils import log_event
 from domain.normalization import normalize_whitespace
 from domain.privacy import privacy_transform_text_for_upstream
 from parsers.corporate_sections import (
-    parse_formation_deed_authorizations,
-    parse_formation_deed_notarial_actors,
-    parse_formation_deed_notarial_venue_organizations,
     parse_formation_deed_ownerships,
     parse_liechtenstein_ownerships,
     parse_liechtenstein_role_assignments,
@@ -54,11 +51,13 @@ from services.parser_service import (
     build_parser_relationship,
     extract_ownership_row_hints,
     extract_shareholder_contributions,
+    find_matching_austrian_person_registry_number,
     has_register_ownership_markers,
     infer_entity_type_from_name,
     normalize_ownership_percent,
-    parse_identity_document_entities,
+    parse_austrian_person_registry_entries,
     parse_company_status_details,
+    parse_identity_document_entities,
     parse_register_address,
     parse_register_role_assignments,
     parse_register_subject_entity,
@@ -79,6 +78,7 @@ REGISTER_ROLE_RELATIONSHIP_TYPES = {
 OWNERSHIP_DOCUMENT_CLASSES = {
     "corporate_register_excerpt",
     "corporate_support_document",
+    "formation_deed",
     "shareholder_list",
     "share_capital_table",
     "partnership_register",
@@ -88,6 +88,7 @@ OWNERSHIP_DOCUMENT_CLASSES = {
 SUBJECT_ADDRESS_DOCUMENT_CLASSES = {
     "corporate_register_excerpt",
     "corporate_support_document",
+    "formation_deed",
     "shareholder_list",
     "share_capital_table",
     "partnership_register",
@@ -841,7 +842,13 @@ def should_deescalate_hybrid_to_text(
 
     if not segments or not visual_pages:
         return False
-    if document_class not in {"corporate_register_excerpt", "shareholder_list", "share_capital_table", "partnership_register"}:
+    if document_class not in {
+        "corporate_register_excerpt",
+        "formation_deed",
+        "shareholder_list",
+        "share_capital_table",
+        "partnership_register",
+    }:
         return False
     full_text = collect_document_text(segments)
     ownership_segments = [
@@ -1049,6 +1056,7 @@ def build_deterministic_document_facts(plan) -> tuple[object | None, bool, list[
 
     parser_first_classes = {
         "corporate_register_excerpt",
+        "formation_deed",
         "shareholder_list",
         "share_capital_table",
         "partnership_register",
@@ -1263,19 +1271,6 @@ def build_deterministic_document_facts(plan) -> tuple[object | None, bool, list[
                 }
                 for assignment in parse_register_role_assignments(subject_segments)
             ]
-            role_assignments.extend(
-                {
-                    "name": assignment.name,
-                    "entity_type": assignment.entity_type,
-                    "relationship_type": assignment.relationship_type,
-                    "evidence_text": assignment.evidence_text,
-                    "source_file": assignment.source_file,
-                    "source_document_id": assignment.source_document_id,
-                    "page": assignment.page,
-                    "confidence": assignment.confidence,
-                }
-                for assignment in parse_formation_deed_authorizations(subject_segments)
-            )
 
         for assignment in role_assignments:
             role_entity = build_parser_entity(
@@ -1302,40 +1297,6 @@ def build_deterministic_document_facts(plan) -> tuple[object | None, bool, list[
                 )
             )
 
-        # A notarial substitute is a document actor, not a corporate officer.
-        # Preserve the explicitly named person while deliberately avoiding a
-        # graph edge to the company target.
-        for actor in parse_formation_deed_notarial_actors(subject_segments):
-            entities.append(
-                build_parser_entity(
-                    name=actor.name,
-                    evidence_text=actor.evidence_text,
-                    source_file=actor.source_file,
-                    source_document_id=actor.source_document_id,
-                    page=actor.page,
-                    entity_type=actor.entity_type,
-                    jurisdiction=subject_entity.jurisdiction,
-                    confidence=actor.confidence,
-                )
-            )
-
-        # A named notarial venue is document context only.  Retain its
-        # explicit organization identity without turning it into the target or
-        # inventing an ownership, status, or corporate-role edge.
-        for venue in parse_formation_deed_notarial_venue_organizations(subject_segments):
-            entities.append(
-                build_parser_entity(
-                    name=venue.name,
-                    evidence_text=venue.evidence_text,
-                    source_file=venue.source_file,
-                    source_document_id=venue.source_document_id,
-                    page=venue.page,
-                    entity_type=venue.entity_type,
-                    jurisdiction=subject_entity.jurisdiction,
-                    confidence=venue.confidence,
-                )
-            )
-
     special_ownerships = []
     liechtenstein_ownership_ambiguities: list[str] = []
     if subject_entity is not None:
@@ -1344,11 +1305,16 @@ def build_deterministic_document_facts(plan) -> tuple[object | None, bool, list[
             ambiguities=liechtenstein_ownership_ambiguities,
         )
         ambiguities.extend(liechtenstein_ownership_ambiguities)
-        special_ownerships = [
-            *parse_formation_deed_ownerships(
+        formation_ownerships = (
+            parse_formation_deed_ownerships(
                 subject_segments,
                 subject_name=subject_entity.name,
-            ),
+            )
+            if plan.document_class == "formation_deed"
+            else []
+        )
+        special_ownerships = [
+            *formation_ownerships,
             *liechtenstein_ownerships,
         ]
     if special_ownerships:
@@ -1379,6 +1345,11 @@ def build_deterministic_document_facts(plan) -> tuple[object | None, bool, list[
             }
             for assignment in special_ownerships
         ]
+    elif plan.document_class == "formation_deed":
+        # A formation deed needs a bounded operative ownership clause. The
+        # generic proximity parser can otherwise bind an unrelated actor to a
+        # later capital sentence and incorrectly suppress candidate recovery.
+        contributions = []
     elif not liechtenstein_ownership_ambiguities:
         contributions = extract_shareholder_contributions(plan.segments)
     else:
@@ -1422,6 +1393,7 @@ def build_deterministic_document_facts(plan) -> tuple[object | None, bool, list[
                 source_document_id=contribution_document_id,
                 page=contribution_page,
                 entity_type=infer_entity_type_from_name(owner_name),
+                registration_number=contribution.get("registration_number"),
                 jurisdiction=subject_entity.jurisdiction,
                 confidence=contribution_confidence,
                 extraction_method=contribution_method,
@@ -1449,10 +1421,34 @@ def build_deterministic_document_facts(plan) -> tuple[object | None, bool, list[
 
     if plan.document_class == "partnership_register" and subject_entity is not None:
         partnership_relationships, partnership_notes = extract_partnership_role_relationships(plan.segments, entities, relationships)
+        registry_entries = parse_austrian_person_registry_entries(subject_segments)
         known_entity_names = {normalize_whitespace(entity.name).casefold() for entity in entities}
         for relationship in partnership_relationships:
             normalized_source_name = normalize_whitespace(relationship.from_entity_name).casefold()
+            registration_number = (
+                find_matching_austrian_person_registry_number(
+                    relationship.from_entity_name,
+                    source_document_id=relationship.source_document_id,
+                    source_file=relationship.source_file,
+                    registry_entries=registry_entries,
+                )
+                if relationship.relationship_type == "general_partner_of"
+                else None
+            )
             if normalized_source_name in known_entity_names:
+                # A role actor can already have been materialized by another
+                # deterministic section. Enrich only a missing identifier;
+                # never overwrite a separately sourced registration number.
+                if registration_number is not None:
+                    for index, entity in enumerate(entities):
+                        if (
+                            normalize_whitespace(entity.name).casefold()
+                            == normalized_source_name
+                            and entity.registration_number is None
+                        ):
+                            entities[index] = entity.model_copy(
+                                update={"registration_number": registration_number}
+                            )
                 continue
             entities.append(
                 build_parser_entity(
@@ -1462,6 +1458,7 @@ def build_deterministic_document_facts(plan) -> tuple[object | None, bool, list[
                     source_document_id=relationship.source_document_id,
                     page=relationship.page,
                     entity_type=infer_entity_type_from_name(relationship.from_entity_name),
+                    registration_number=registration_number,
                     jurisdiction=subject_entity.jurisdiction,
                     confidence=relationship.confidence,
                     extraction_method=relationship.extraction_method,
@@ -1491,8 +1488,22 @@ def build_deterministic_document_facts(plan) -> tuple[object | None, bool, list[
         }
         for relationship in relationships
     )
-    sufficient = has_subject and has_structured_relationships
-    if has_subject and not has_structured_relationships:
+    has_formation_ownership = any(
+        relationship.relationship_type in {"owns", "shareholder_of"}
+        for relationship in relationships
+    )
+    if plan.document_class == "formation_deed":
+        # A seat or registration edge establishes the deed's subject but not
+        # its ownership state. Keep candidate extraction enabled unless the
+        # deterministic deed parser recovered at least one explicit holder.
+        sufficient = has_subject and has_formation_ownership
+    else:
+        sufficient = has_subject and has_structured_relationships
+    if has_subject and plan.document_class == "formation_deed" and not has_formation_ownership:
+        ambiguities.append(
+            "parser_formation: subject entity found but no explicit ownership extracted"
+        )
+    elif has_subject and not has_structured_relationships:
         ambiguities.append("parser_register: subject entity found but no high-confidence structured relationships extracted")
 
     deduped_entities = merge_entities(deduplicate_entities(entities)) if entities else []

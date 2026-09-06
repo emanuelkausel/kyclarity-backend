@@ -10,6 +10,7 @@ from __future__ import annotations
 import difflib
 import re
 import uuid
+from datetime import date
 from typing import Any
 
 from config.runtime import PERSON_SUFFIX_TOKENS
@@ -35,18 +36,28 @@ def extract_embedded_date(text: str | None) -> str | None:
 
 
 def extract_birth_date_token(text: str | None) -> str | None:
-    """Prefer dates explicitly tied to birth markers over incidental event dates."""
+    """Return a date only when an established birth label introduces it."""
 
     if not text:
         return None
-    match = re.search(r"\bgeb\.?\s*(\d{2})[./-](\d{2})[./-](\d{4})\b", text, re.I)
+    match = re.search(
+        r"\b(?:geb\.?|geboren(?:\s+am)?|date\s+of\s+birth|birth\s+date|"
+        r"d\.?\s*o\.?\s*b\.?|born(?:\s+on)?|geburtsdatum)\s*[:.,-]?\s*"
+        r"(?:(\d{2})[./-](\d{2})[./-](\d{4})|(\d{4})[./-](\d{2})[./-](\d{2}))\b",
+        text,
+        re.I,
+    )
     if match:
-        day, month, year = match.groups()
-        return f"{year}_{month}_{day}"
-    match = re.search(r"\bgeboren\s+am\s+(\d{2})[./-](\d{2})[./-](\d{4})\b", text, re.I)
-    if match:
-        day, month, year = match.groups()
-        return f"{year}_{month}_{day}"
+        day, month, year, iso_year, iso_month, iso_day = match.groups()
+        try:
+            parsed = date(
+                int(year or iso_year),
+                int(month or iso_month),
+                int(day or iso_day),
+            )
+        except ValueError:
+            return None
+        return parsed.strftime("%Y_%m_%d")
     return None
 
 
@@ -57,11 +68,17 @@ def slugify_identifier(text: str | None) -> str:
 
 
 def person_birth_token(entity: Entity) -> str:
+    """Return only a date explicitly labelled as a birth date.
+
+    Register role rows contain many legally relevant event dates.  Treating an
+    arbitrary date in a person's evidence as a date of birth can merge distinct
+    people and previously leaked role-start dates into public identifiers.
+    """
+
     return (
-        extract_embedded_date(entity.name)
-        or extract_embedded_date(entity.canonical_name)
+        extract_birth_date_token(entity.name)
+        or extract_birth_date_token(entity.canonical_name)
         or extract_birth_date_token(entity.evidence_text)
-        or extract_embedded_date(entity.evidence_text)
         or ""
     )
 

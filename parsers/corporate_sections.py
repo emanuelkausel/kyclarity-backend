@@ -80,6 +80,17 @@ FORMATION_MARKER = re.compile(
     r"gr[uü]ndungserkl[aä]rung|gesellschaftsvertrag)\b",
     re.I,
 )
+FORMATION_CLASSIFICATION_HISTORY_BOUNDARY = re.compile(
+    r"\b(?:vollzugs(?:[uü]bersicht|uebersicht)|historie|registerhistorie|history|"
+    r"historische\s+(?:eintr[aä]ge|daten|angaben)|historical\s+(?:entries|data|information)|"
+    r"fr[uü]here\s+eintr[aä]ge|gel[oö]schte\s+eintr[aä]ge|l[oö]schungen)\b",
+    re.I,
+)
+OFFICIAL_REGISTER_HEADING = re.compile(
+    r"\b(?:firmenbuch|handelsregister|(?:liechtensteinisches\s+)?"
+    r"[oö]ffentlichkeitsregister|commercial\s+register)\b",
+    re.I,
+)
 SOLE_HOLDER_MARKER = re.compile(
     r"\b(?:allein(?:ige[rsnm]?\s+)?gesellschafter(?:in)?|sole\s+shareholder|"
     r"gesamte\s+stammeinlage|stammeinlage\s+zur\s+g[aä]nze|zur\s+g[aä]nze\s+[^.;]{0,80}stammeinlage)\b",
@@ -249,10 +260,44 @@ def explicit_company_claim_is_bound_to_subject(
     return not material_aliases or all(aliases & subject_aliases for aliases in material_aliases)
 
 
-def _is_formation_document(segments: Sequence[SegmentLike]) -> bool:
+def is_formation_document(
+    segments: Sequence[SegmentLike],
+    *,
+    filename: str | None = None,
+    classification: bool = False,
+) -> bool:
     """Recognize a formation deed even when OCR splits its title wording."""
 
+    filename_text = _compact(filename)
     document_text = _compact(" ".join(segment.text for segment in segments))
+    if classification:
+        if FORMATION_MARKER.search(filename_text):
+            return True
+        # Register excerpts can mention their historic formation instrument in
+        # later filing rows.  For classification, a text-only marker is valid
+        # only in the leading document/title context and together with a deed
+        # or explicit company-formation clause.
+        history_boundary = FORMATION_CLASSIFICATION_HISTORY_BOUNDARY.search(document_text)
+        title_context = (
+            document_text[: history_boundary.start()]
+            if history_boundary is not None
+            else document_text
+        )
+        leading_text = title_context[:1200]
+        formation_match = FORMATION_MARKER.search(leading_text)
+        register_match = OFFICIAL_REGISTER_HEADING.search(leading_text)
+        return bool(
+            formation_match
+            and not (
+                register_match
+                and register_match.start() < formation_match.start()
+            )
+            and (
+                re.search(r"\bnotariatsakt\b", leading_text, re.I)
+                or re.search(r"\bfirma\s+der\s+gesellschaft\s+lautet\b", leading_text, re.I)
+            )
+        )
+    document_text = _compact(f"{filename_text} {document_text}")
     if FORMATION_MARKER.search(document_text):
         return True
     # Not every notarial act is a formation deed.  The conjunction keeps this
@@ -392,16 +437,52 @@ def parse_formation_deed_ownerships(
 ) -> list[ParsedOwnershipAssignment]:
     """Recover a sole holder only from explicit, internally consistent clauses."""
 
-    if not _is_formation_document(segments):
+    if not is_formation_document(segments):
         return []
+
+    capital = extract_share_capital_details(segments)
+    sole_holders_by_scope: dict[tuple[str | None, str | None], dict[str, str]] = {}
+    sole_holders_by_page: dict[
+        tuple[str | None, str | None, int | None],
+        dict[str, tuple[str, str]],
+    ] = {}
+    direct_pattern = re.compile(
+        r"(?P<scope>allein(?:ige[rsnm]?\s+)?gesellschafter(?:in)?"
+        r"(?:\s+der\s+gesellschaft)?\s*(?:ist|wird|:)?\s*(?P<person>[^;]{3,180}))",
+        re.I,
+    )
+    for segment in segments:
+        scope_key = (_source_document_id(segment), segment.source_file)
+        scoped_holders = sole_holders_by_scope.setdefault(scope_key, {})
+        compact = _compact(segment.text)
+        for match in direct_pattern.finditer(compact):
+            person_scope = re.split(
+                r"\s+und\s+(?:[uü]bernimmt|zeichnet)\b|\b(?:[uü]bernimmt|zeichnet)\b",
+                match.group("person"),
+                maxsplit=1,
+                flags=re.I,
+            )[0]
+            name = _first_person_candidate(person_scope)
+            if name:
+                scoped_holders.setdefault(_transliterate(name), name)
+                sole_holders_by_page.setdefault(
+                    (*scope_key, segment.page),
+                    {},
+                ).setdefault(
+                    _transliterate(name),
+                    (name, _trim_to_clause(match.group("scope"))),
+                )
 
     candidates: list[ParsedOwnershipAssignment] = []
     for segment in segments:
         compact = _compact(segment.text)
+        scope_key = (_source_document_id(segment), segment.source_file)
+        scoped_holders = sole_holders_by_scope.get(scope_key, {})
         # Formation headings and operative clauses commonly live on different
-        # pages.  The document-wide heading establishes type; the ownership
-        # assertion must still be explicit and bounded on this physical page.
-        if not SOLE_HOLDER_MARKER.search(compact):
+        # pages. The document-wide heading and one uniquely named sole-holder
+        # declaration may therefore authenticate a separately wrapped
+        # subscription clause from the same source document.
+        if not SOLE_HOLDER_MARKER.search(compact) and len(scoped_holders) != 1:
             continue
 
         scoped_candidates: list[tuple[str, str]] = []
@@ -410,15 +491,74 @@ def parse_formation_deed_ownerships(
         # formulation because both the person and the all-capital qualifier
         # live in one short clause.
         for action in re.finditer(r"\b(?:[uü]bernimmt|zeichnet)\b", compact, re.I):
-            before = compact[max(0, action.start() - 140) : action.start()]
-            after = compact[action.end() : action.end() + 260]
-            if not CAPITAL_MARKER.search(after) or not TOTAL_CONTRIBUTION_MARKER.search(after):
+            before = compact[max(0, action.start() - 180) : action.start()]
+            after = compact[action.end() : action.end() + 500]
+            action_tail = re.split(
+                r"[;!?]|\.(?=\s+[A-Za-zÀ-ÖØ-öø-ÿ])",
+                after.lstrip(),
+                maxsplit=1,
+            )[0]
+            if not CAPITAL_MARKER.search(action_tail):
+                # ``übernimmt`` also governs applications, powers and other
+                # formation acts. A later capital sentence cannot turn that
+                # unrelated actor into a shareholder.
                 continue
-            name = _last_person_candidate(before)
+            bounded_action_tail = action_tail
+            continuation = after.lstrip()[len(action_tail) :]
+            paid_continuation = re.match(
+                r"\s*;\s*(?P<paid>(?:(?:sie|er)\s+leistet\s+hierauf|"
+                r"hierauf\s+geleistet|paid[ -]?up)\b.*?)"
+                r"(?=\s*(?:;|[!?]|\.(?=\s+[A-Za-zÀ-ÖØ-öø-ÿ])|$))",
+                continuation,
+                re.I,
+            )
+            if paid_continuation is not None:
+                # A directly adjacent, explicitly labelled paid-up clause is
+                # part of the same subscription fact. Do not cross another
+                # semicolon or sentence into an unrelated formation action.
+                bounded_action_tail = _compact(
+                    f"{action_tail}; {paid_continuation.group('paid')}"
+                )
+            immediate_before = re.split(r"[.!?;]", before)[-1]
+            name = _last_person_candidate(immediate_before)
+            fallback_claim = ""
+            page_holders = sole_holders_by_page.get((*scope_key, segment.page), {})
+            if name is None and len(page_holders) == 1:
+                name, fallback_claim = next(iter(page_holders.values()))
             if name:
-                name_position = before.rfind(name)
-                scoped_before = before[name_position:] if name_position >= 0 else before
-                scope = _trim_to_clause(f"{scoped_before} {action.group(0)} {after}")
+                name_position = immediate_before.rfind(name)
+                scoped_before = (
+                    immediate_before[name_position:]
+                    if name_position >= 0
+                    else fallback_claim
+                )
+                scope = _trim_to_clause(
+                    f"{scoped_before} {action.group(0)} {bounded_action_tail}"
+                )
+                amount, _paid_amount, currency = _money_from_evidence(scope)
+                total_marker = bool(TOTAL_CONTRIBUTION_MARKER.search(action_tail))
+                matches_declared_sole_holder = (
+                    len(scoped_holders) == 1
+                    and _transliterate(name) in scoped_holders
+                )
+                matches_total_capital = bool(
+                    amount is not None
+                    and capital.amount is not None
+                    and amount == capital.amount
+                    and (
+                        not currency
+                        or not capital.currency
+                        or currency.upper() == capital.currency.upper()
+                    )
+                )
+                # Some notarial templates state the sole-holder capacity and
+                # full subscribed amount in separate clauses.  Accept that
+                # layout only when the named holder is unique and the explicit
+                # subscription reconciles exactly to the document's capital.
+                if not total_marker and not (
+                    matches_declared_sole_holder and matches_total_capital
+                ):
+                    continue
                 scoped_candidates.append((name, scope))
 
         # Also support passive deed language: ``... wird zur Gänze von X
@@ -437,11 +577,6 @@ def parse_formation_deed_ownerships(
 
         # A direct role declaration remains sufficient even if the amount is
         # stated in the immediately adjacent capital sentence.
-        direct_pattern = re.compile(
-            r"(?P<scope>allein(?:ige[rsnm]?\s+)?gesellschafter(?:in)?"
-            r"(?:\s+der\s+gesellschaft)?\s*(?:ist|wird|:)?\s*(?P<person>[^;]{3,180}))",
-            re.I,
-        )
         for match in direct_pattern.finditer(compact):
             person_scope = re.split(
                 r"\s+und\s+(?:[uü]bernimmt|zeichnet)\b|\b(?:[uü]bernimmt|zeichnet)\b",
@@ -471,6 +606,17 @@ def parse_formation_deed_ownerships(
 
         for name, evidence in scoped_candidates:
             amount, paid_amount, currency = _money_from_evidence(evidence)
+            if re.search(r"\bgr[uü]ndungsprivilegiert", evidence, re.I) and not re.search(
+                r"\b(?:[uü]bernimmt|zeichnet)\b",
+                evidence,
+                re.I,
+            ):
+                # A formation-privileged amount is neither the subscribed
+                # contribution nor the paid amount.  Keep the explicit sole
+                # holder but do not relabel that distinct legal figure.
+                amount = None
+                paid_amount = None
+                currency = None
             candidates.append(
                 ParsedOwnershipAssignment(
                     name=name,
@@ -511,7 +657,7 @@ def parse_formation_deed_notarial_actors(segments: Sequence[SegmentLike]) -> lis
     parser intentionally emits an entity without manufacturing a relationship.
     """
 
-    if not _is_formation_document(segments):
+    if not is_formation_document(segments):
         return []
 
     recovered: dict[str, ParsedNamedActor] = {}
@@ -566,7 +712,7 @@ def parse_formation_deed_notarial_venue_organizations(
     corporate role.
     """
 
-    if not _is_formation_document(segments):
+    if not is_formation_document(segments):
         return []
 
     recovered: dict[str, ParsedNamedActor] = {}
@@ -612,7 +758,7 @@ def parse_formation_deed_notarial_venue_organizations(
 def parse_formation_deed_authorizations(segments: Sequence[SegmentLike]) -> list[ParsedRoleAssignment]:
     """Parse named representatives only inside a bounded power-of-attorney clause."""
 
-    if not _is_formation_document(segments):
+    if not is_formation_document(segments):
         return []
 
     recovered: dict[str, ParsedRoleAssignment] = {}
@@ -708,6 +854,7 @@ def parse_formation_deed_authorizations(segments: Sequence[SegmentLike]) -> list
 
 @dataclass(frozen=True)
 class _LayoutLine:
+    raw: str
     compact: str
     cells: tuple[str, ...]
 
@@ -723,15 +870,28 @@ def _layout_lines(text: str) -> list[_LayoutLine]:
             for part in re.split(r"\s*\|\s*|\t+|\s{2,}", raw_line.strip())
             if (cell := _compact(part))
         )
-        lines.append(_LayoutLine(compact=compact, cells=cells or (compact,)))
+        lines.append(
+            _LayoutLine(
+                raw=raw_line.strip(),
+                compact=compact,
+                cells=cells or (compact,),
+            )
+        )
     return lines
 
 
 SECTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
+        "delivery_address",
+        re.compile(
+            r"^(?:repr[aä]sentanz\s*/\s*zustelladresse|representative\s*/\s*delivery\s+address)\b",
+            re.I,
+        ),
+    ),
+    (
         "representative",
         re.compile(
-            r"^(?:repr[aä]sentanz|representative)(?:\s*/\s*(?:zustelladresse|delivery\s+address))?\b",
+            r"^(?:repr[aä]sentanz|representative)\b",
             re.I,
         ),
     ),
@@ -769,6 +929,56 @@ TABLE_HEADER_PATTERN = re.compile(
     r"^(?:name|funktion|function|zeichnungsart|art\s+der\s+zeichnung|anteil|betrag|betrag\s+chf|adresse)$",
     re.I,
 )
+LI_ROLE_DELETED_MARKER = re.compile(
+    r"\b(?:gel[oö]scht|geloescht|l[oö]schung|loeschung|deleted|removed|ceased)\b",
+    re.I,
+)
+
+
+def _pipe_cells_preserving_empty_values(line: _LayoutLine) -> tuple[str, ...] | None:
+    """Return aligned cells only when the source retained pipe boundaries."""
+
+    if "|" not in line.raw:
+        return None
+    return tuple(_compact(cell) for cell in line.raw.split("|"))
+
+
+def _li_role_grid_columns(cells: tuple[str, ...]) -> dict[str, int] | None:
+    """Resolve the official LI administration/change columns by their labels."""
+
+    normalized = [_transliterate(cell).strip(" .:-") for cell in cells]
+
+    def unique_index(pattern: str) -> int | None:
+        matches = [
+            index
+            for index, value in enumerate(normalized)
+            if re.fullmatch(pattern, value, re.I)
+        ]
+        return matches[0] if len(matches) == 1 else None
+
+    columns = {
+        "entered": unique_index(r"(?:ei|eintragung|entered)"),
+        "amended": unique_index(r"(?:ae|aenderung|amended)"),
+        "deleted": unique_index(r"(?:loe|lo|loeschung|deleted)"),
+        "name": unique_index(r"(?:angaben\s+zur\s+verwaltung|name)"),
+        "role": unique_index(r"(?:funktion|function)"),
+    }
+    if any(index is None for index in columns.values()):
+        return None
+    return {key: int(index) for key, index in columns.items()}
+
+
+def _li_pipe_row_starts_new_section(cells: tuple[str, ...]) -> bool:
+    """Distinguish a following labelled section from a malformed grid row."""
+
+    first_value = next((cell for cell in cells if cell), "")
+    return any(pattern.match(first_value) for _kind, pattern in SECTION_PATTERNS)
+
+
+def _li_deletion_cell_is_populated(value: str) -> bool:
+    """Treat every material deletion-column value as proof the row is former."""
+
+    return _compact(value).casefold() not in {"", "-", "–", "—", "0"}
 
 
 def _section_kind(line: _LayoutLine) -> tuple[str, str] | None:
@@ -870,51 +1080,75 @@ def parse_liechtenstein_role_assignments(segments: Sequence[SegmentLike]) -> lis
     for segment in segments:
         layout_lines = _layout_lines(segment.text)
 
-        # A combined capital/shareholder grid can carry a dedicated
-        # representation/delivery-address column.  Accept a c/o organization
-        # only when that explicit column heading occurs immediately before it;
-        # arbitrary postal addresses elsewhere remain out of scope.
-        representative_grid_rows = 0
-        representative_grid_active = False
-        for line in layout_lines:
-            if re.search(r"repr[aä]sentanz\s*/\s*zustelladresse", line.compact, re.I):
-                representative_grid_active = True
-                representative_grid_rows = 64
-                continue
-            if not representative_grid_active:
-                continue
-            section = _section_kind(line)
-            if section and section[0] not in {"representative", "delivery_address", "ownership", "capital"}:
-                representative_grid_active = False
-                continue
-            representative_grid_rows -= 1
-            if representative_grid_rows <= 0:
-                representative_grid_active = False
-            c_o_match = re.search(r"\bc\s*/\s*o\s+(?P<value>.+)$", line.compact, re.I)
-            if not c_o_match:
-                continue
-            organization = _organization_name(c_o_match.group("value"))
-            if organization:
-                key = (_transliterate(organization), "authorized_representative_of")
-                recovered.setdefault(
-                    key,
-                    ParsedRoleAssignment(
-                        name=organization,
-                        entity_type="company",
-                        relationship_type="authorized_representative_of",
-                        evidence_text=line.compact[:800],
-                        source_file=segment.source_file,
-                        source_document_id=_source_document_id(segment),
-                        page=segment.page,
-                    ),
-                )
-            break
-
         current_section: str | None = None
         pending_candidate: tuple[str, str, str] | None = None
+        role_grid_columns: dict[str, int] | None = None
         for line in layout_lines:
+            aligned_cells = _pipe_cells_preserving_empty_values(line)
+            detected_grid_columns = (
+                _li_role_grid_columns(aligned_cells)
+                if aligned_cells is not None
+                else None
+            )
+            if detected_grid_columns is not None:
+                role_grid_columns = detected_grid_columns
+                current_section = "administration"
+                pending_candidate = None
+                continue
+
+            if LI_ROLE_DELETED_MARKER.search(line.compact):
+                pending_candidate = None
+                continue
+
+            if aligned_cells is not None and role_grid_columns is not None:
+                if _li_pipe_row_starts_new_section(aligned_cells):
+                    role_grid_columns = None
+                else:
+                    required_index = max(role_grid_columns.values())
+                    if len(aligned_cells) <= required_index:
+                        # Once the official change columns are recognized, a
+                        # shifted row is unsafe to reinterpret positionally.
+                        pending_candidate = None
+                        continue
+                    if _li_deletion_cell_is_populated(
+                        aligned_cells[role_grid_columns["deleted"]]
+                    ):
+                        pending_candidate = None
+                        continue
+                    role = _exact_role_label(
+                        aligned_cells[role_grid_columns["role"]]
+                    )
+                    if role is None:
+                        pending_candidate = None
+                        continue
+                    role_kind, relationship_type = role
+                    parsed = _candidate_from_value(
+                        aligned_cells[role_grid_columns["name"]],
+                        role_kind=role_kind,
+                    )
+                    if parsed is not None:
+                        key = (_transliterate(parsed[0]), relationship_type)
+                        recovered.setdefault(
+                            key,
+                            ParsedRoleAssignment(
+                                name=parsed[0],
+                                entity_type=parsed[1],
+                                relationship_type=relationship_type,
+                                evidence_text=line.compact[:800],
+                                source_file=segment.source_file,
+                                source_document_id=_source_document_id(segment),
+                                page=segment.page,
+                            ),
+                        )
+                    pending_candidate = None
+                    continue
+
             section = _section_kind(line)
-            row_assignment = _row_role_assignment(line)
+            row_assignment = (
+                None
+                if section and section[0] == "delivery_address"
+                else _row_role_assignment(line)
+            )
             exact_role = _exact_role_label(line.compact)
 
             # A role-bearing table row is self-contained.  It is accepted in
@@ -1226,7 +1460,7 @@ def parse_liechtenstein_ownerships(
             if grid_columns and len(line.cells) > max(grid_columns.values()):
                 owner_cell = line.cells[grid_columns["owner"]]
                 header_bound_owner = _ownership_name(
-                    _LayoutLine(compact=owner_cell, cells=(owner_cell,))
+                    _LayoutLine(raw=owner_cell, compact=owner_cell, cells=(owner_cell,))
                 )
                 header_bound_contribution = parse_money_amount(line.cells[grid_columns["subscribed"]])
                 if header_bound_owner is not None and header_bound_contribution is not None:
@@ -1383,7 +1617,11 @@ def parse_liechtenstein_ownerships(
                 # A labelled ownership row may share the heading line.
                 if current_section != "ownership" or not section[1]:
                     continue
-                line = _LayoutLine(compact=section[1], cells=(section[1],))
+                line = _LayoutLine(
+                    raw=section[1],
+                    compact=section[1],
+                    cells=(section[1],),
+                )
             if current_section != "ownership":
                 continue
             if all(TABLE_HEADER_PATTERN.fullmatch(cell) for cell in line.cells):

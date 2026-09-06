@@ -586,10 +586,25 @@ class MultiTargetEdgeCaseTests(unittest.IsolatedAsyncioTestCase):
 
         forward_target = forward["corporate_result"]["targets"][0]
         reverse_target = reverse["corporate_result"]["targets"][0]
-        self.assertEqual(forward_target["target_entity_id"], reverse_target["target_entity_id"])
+        # Public entity IDs are intentionally scoped to one extraction
+        # dossier.  Identity continuity across two requests comes from the
+        # registration number and aliases, not a reusable personal-data hash.
+        self.assertNotEqual(forward_target["target_entity_id"], reverse_target["target_entity_id"])
+        self.assertRegex(
+            forward_target["target_entity_id"],
+            r"^entity_company_[0-9a-f]{24}$",
+        )
+        self.assertRegex(
+            reverse_target["target_entity_id"],
+            r"^entity_company_[0-9a-f]{24}$",
+        )
         self.assertEqual(
             forward_target["graph"]["target_entity_id"],
+            forward_target["target_entity_id"],
+        )
+        self.assertEqual(
             reverse_target["graph"]["target_entity_id"],
+            reverse_target["target_entity_id"],
         )
         self.assertEqual(
             forward_target["ubo_analysis"]["target_entity"],
@@ -1315,7 +1330,9 @@ class MultiTargetEdgeCaseTests(unittest.IsolatedAsyncioTestCase):
         target_scope_ids = {target["target_scope_id"] for target in corporate["targets"]}
 
         self.assertEqual(len(corporate["targets"]), 2)
-        self.assertEqual(len({target["target_entity_id"] for target in corporate["targets"]}), 1)
+        # Same display names with conflicting registrations are distinct
+        # entities and therefore receive distinct opaque IDs in one dossier.
+        self.assertEqual(len({target["target_entity_id"] for target in corporate["targets"]}), 2)
         self.assertEqual(len(target_scope_ids), 2)
         self.assertTrue(
             target_scope_ids.issubset({entity["id"] for entity in corporate["entities"]})

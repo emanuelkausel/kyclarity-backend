@@ -8,6 +8,7 @@ store itself.
 
 from __future__ import annotations
 
+import re
 from collections.abc import MutableMapping
 from dataclasses import asdict, replace
 from datetime import datetime, timezone
@@ -27,6 +28,7 @@ from config.runtime import (
     RETENTION_INCLUDE_SOURCE_FILE,
 )
 from domain.logging_utils import project_public_job_error
+from schemas import ENTITY_TYPES, RELATIONSHIP_TYPES
 from services.runtime_state_store import get_runtime_state_store
 from services.runtime_state_store import JobReservationDecision
 
@@ -252,13 +254,189 @@ def job_is_compatible_with_current_runtime(job: ExtractionJob | None) -> bool:
 
     if job is None or job.status != JOB_STATUS_COMPLETED:
         return False
-    return (
-        job.result_version == CURRENT_RESULT_VERSION
-        and job.extractor_version == CURRENT_EXTRACTOR_VERSION
-        and job.response_schema_version == CURRENT_RESPONSE_SCHEMA_VERSION
-        and job.pipeline_version == CURRENT_PIPELINE_VERSION
-        and job.postprocess_version == CURRENT_POSTPROCESS_VERSION
+    result = job.result if isinstance(job.result, dict) else {}
+    expected_versions = {
+        "result_version": CURRENT_RESULT_VERSION,
+        "extractor_version": CURRENT_EXTRACTOR_VERSION,
+        "response_schema_version": CURRENT_RESPONSE_SCHEMA_VERSION,
+        "pipeline_version": CURRENT_PIPELINE_VERSION,
+        "postprocess_version": CURRENT_POSTPROCESS_VERSION,
+    }
+    for field_name, expected_value in expected_versions.items():
+        observed_values = [
+            value
+            for value in (
+                getattr(job, field_name),
+                result.get(field_name),
+            )
+            if value is not None
+        ]
+        # Either persistence location may support a legacy migration, but every
+        # duplicate that exists must agree.  A current row value must never
+        # mask a stale embedded artifact (or vice versa).
+        if not observed_values or any(value != expected_value for value in observed_values):
+            return False
+    return True
+
+
+def _job_has_result_version_metadata(job: ExtractionJob) -> bool:
+    """Detect versioned rows while retaining support for truly legacy DTOs."""
+
+    result = job.result if isinstance(job.result, dict) else {}
+    version_fields = (
+        "result_version",
+        "extractor_version",
+        "response_schema_version",
+        "pipeline_version",
+        "postprocess_version",
     )
+    return (
+        any(
+            value is not None
+            for value in (
+                job.result_version,
+                job.extractor_version,
+                job.response_schema_version,
+                job.pipeline_version,
+                job.postprocess_version,
+            )
+        )
+        or any(field_name in result for field_name in version_fields)
+    )
+
+
+_ENTITY_ID_PATTERN = re.compile(
+    rf"entity_(?:{'|'.join(re.escape(value) for value in ENTITY_TYPES)})_"
+    r"[0-9a-f]{24}(?:_(?:[2-9]|[1-9][0-9]+))?"
+)
+_RELATIONSHIP_ID_PATTERN = re.compile(
+    rf"relationship_(?:{'|'.join(re.escape(value) for value in RELATIONSHIP_TYPES)})_"
+    r"[0-9a-f]{24}"
+)
+_DOSSIER_SCOPE_PATTERN = re.compile(
+    r"document_(?:[0-9]{4}|[1-9][0-9]{4,})::(?P<local_id>.+)"
+)
+
+
+def _require_current_extraction_id(value: Any, *, relationship: bool = False) -> None:
+    """Reject historical name-derived IDs that cannot be safely re-keyed.
+
+    Current response IDs are HMAC-derived locally, with an optional document
+    scope in dossier unions. Missing references remain valid for unresolved
+    legacy facts, but a present value must have a current non-identifying shape.
+    """
+
+    if value is None:
+        return
+    if not isinstance(value, str):
+        raise ValueError("Stored extraction result contains an invalid public identifier.")
+    scoped_match = _DOSSIER_SCOPE_PATTERN.fullmatch(value)
+    local_id = scoped_match.group("local_id") if scoped_match else value
+    expected_pattern = _RELATIONSHIP_ID_PATTERN if relationship else _ENTITY_ID_PATTERN
+    if expected_pattern.fullmatch(local_id) is None:
+        raise ValueError("Stored extraction result contains an unsafe historical identifier.")
+
+
+def _validate_graph_scope_public_ids(payload: Any) -> None:
+    """Validate public IDs in one root, target, or component graph scope."""
+
+    if not isinstance(payload, dict):
+        return
+    for entity in payload.get("entities") or []:
+        if not isinstance(entity, dict):
+            continue
+        _require_current_extraction_id(entity.get("id"))
+        if entity.get("legacy_id") is not None:
+            raise ValueError("Stored extraction result contains a legacy identifier.")
+    for relationship_item in payload.get("relationships") or []:
+        if not isinstance(relationship_item, dict):
+            continue
+        _require_current_extraction_id(
+            relationship_item.get("id"),
+            relationship=True,
+        )
+        _require_current_extraction_id(relationship_item.get("from_entity_id"))
+        _require_current_extraction_id(relationship_item.get("to_entity_id"))
+        if relationship_item.get("legacy_id") is not None:
+            raise ValueError("Stored extraction result contains a legacy identifier.")
+
+    graph = payload.get("graph")
+    if isinstance(graph, dict):
+        _require_current_extraction_id(graph.get("target_entity_id"))
+        for candidate in graph.get("target_candidates") or []:
+            if not isinstance(candidate, dict):
+                continue
+            for field_name in ("entity_id", "target_entity_id", "target_scope_id"):
+                _require_current_extraction_id(candidate.get(field_name))
+
+    ubo_analysis = payload.get("ubo_analysis")
+    if isinstance(ubo_analysis, dict):
+        _require_current_extraction_id(ubo_analysis.get("target_entity_id"))
+        for list_name in (
+            "ubo_list",
+            "ownership_ubos",
+            "foundation_ubos",
+            "control_ubos",
+            "fallback_ubos",
+            "fallback_candidates",
+        ):
+            for item in ubo_analysis.get(list_name) or []:
+                if isinstance(item, dict):
+                    _require_current_extraction_id(item.get("ubo_entity_id"))
+
+
+def _validate_corporate_public_ids(payload: Any) -> None:
+    """Validate corporate references without inspecting provider-owned IDs."""
+
+    if not isinstance(payload, dict):
+        return
+    _validate_graph_scope_public_ids(payload)
+    for target in payload.get("targets") or []:
+        if not isinstance(target, dict):
+            continue
+        _require_current_extraction_id(target.get("target_entity_id"))
+        _require_current_extraction_id(target.get("target_scope_id"))
+        _validate_graph_scope_public_ids(target)
+    for document in payload.get("documents") or []:
+        if not isinstance(document, dict):
+            continue
+        for field_name in ("target_entity_ids", "target_scope_ids"):
+            for reference_id in document.get(field_name) or []:
+                _require_current_extraction_id(reference_id)
+    dossier = payload.get("dossier")
+    if isinstance(dossier, dict):
+        for field_name in ("target_entity_ids", "target_scope_ids"):
+            for reference_id in dossier.get(field_name) or []:
+                _require_current_extraction_id(reference_id)
+
+
+def _validate_unversioned_job_result_public_ids(result: dict[str, Any]) -> None:
+    """Fail closed on unsafe extraction references in fully legacy job rows.
+
+    Provider-owned identifiers and client-supplied registry correlation IDs
+    intentionally remain outside this walk: neither namespace is produced by
+    the dossier-scoped public-ID mechanism.
+    """
+
+    _validate_corporate_public_ids(result)
+    _validate_corporate_public_ids(result.get("corporate_result"))
+    _validate_graph_scope_public_ids(result.get("other_result"))
+
+    identity_result = result.get("identity_result")
+    if not isinstance(identity_result, dict):
+        return
+    for field_name in ("holders", "documents"):
+        for item in identity_result.get(field_name) or []:
+            if isinstance(item, dict):
+                _require_current_extraction_id(item.get("id"))
+    graph = identity_result.get("graph")
+    if isinstance(graph, dict):
+        _require_current_extraction_id(graph.get("target_entity_id"))
+        for candidate in graph.get("target_candidates") or []:
+            if not isinstance(candidate, dict):
+                continue
+            for field_name in ("entity_id", "target_entity_id", "target_scope_id"):
+                _require_current_extraction_id(candidate.get(field_name))
 
 
 def serialize_job(
@@ -298,11 +476,32 @@ def serialize_job(
         payload["protocol_version"] = protocol_version
     projected_result: dict[str, Any] | None = None
     incompatible_result = False
-    if job.result is not None:
+    has_result_version_metadata = _job_has_result_version_metadata(job)
+    version_incompatible = (
+        job.status == JOB_STATUS_COMPLETED
+        and job.result is not None
+        and has_result_version_metadata
+        and not job_is_compatible_with_current_runtime(job)
+    )
+    if job.result is not None and not version_incompatible:
         try:
             projected_result = _project_job_result(job.result)
+            if (
+                job.status == JOB_STATUS_COMPLETED
+                and not has_result_version_metadata
+            ):
+                # A closed DTO projection removes unknown fields, but cannot
+                # prove that historical identifier strings were generated by
+                # the current privacy-preserving mechanism.
+                _validate_unversioned_job_result_public_ids(projected_result)
         except (TypeError, ValueError):
+            projected_result = None
             incompatible_result = True
+    elif version_incompatible:
+        # Name-bearing IDs and older UBO semantics cannot be safely adapted
+        # without the original request-scoped key. Treat a versioned stale
+        # artifact like any other incompatible result instead of re-exposing it.
+        incompatible_result = True
 
     # Results are final artifacts and may only appear on completed jobs. Old
     # contradictory rows are projected into a safe public state rather than
@@ -343,6 +542,16 @@ def serialize_job(
 
 
 def job_from_payload(payload: dict[str, Any]) -> ExtractionJob:
+    result = payload.get("result")
+    embedded_result = result if isinstance(result, dict) else {}
+
+    def load_version_field(field_name: str) -> Any:
+        # Persisted row metadata is authoritative whenever it is non-null.
+        # In particular, an empty value must survive loading so compatibility
+        # validation can reject it instead of falling back to embedded metadata.
+        row_value = payload.get(field_name)
+        return row_value if row_value is not None else embedded_result.get(field_name)
+
     return ExtractionJob(
         job_id=str(payload["job_id"]),
         client_id=str(payload["client_id"]),
@@ -355,14 +564,13 @@ def job_from_payload(payload: dict[str, Any]) -> ExtractionJob:
         completed_at=payload.get("completed_at"),
         failed_at=payload.get("failed_at"),
         retry_count=int(payload.get("retry_count") or 0),
-        result=payload.get("result"),
-        result_version=payload.get("result_version") or (payload.get("result") or {}).get("result_version"),
-        extractor_version=payload.get("extractor_version") or (payload.get("result") or {}).get("extractor_version"),
-        response_schema_version=payload.get("response_schema_version")
-        or (payload.get("result") or {}).get("response_schema_version"),
-        pipeline_version=payload.get("pipeline_version") or (payload.get("result") or {}).get("pipeline_version"),
-        postprocess_version=payload.get("postprocess_version") or (payload.get("result") or {}).get("postprocess_version"),
-        git_sha=payload.get("git_sha") or (payload.get("result") or {}).get("git_sha"),
+        result=result,
+        result_version=load_version_field("result_version"),
+        extractor_version=load_version_field("extractor_version"),
+        response_schema_version=load_version_field("response_schema_version"),
+        pipeline_version=load_version_field("pipeline_version"),
+        postprocess_version=load_version_field("postprocess_version"),
+        git_sha=load_version_field("git_sha"),
         last_error=payload.get("last_error"),
         concurrency_token=payload.get("concurrency_token"),
         spool_path=payload.get("spool_path"),

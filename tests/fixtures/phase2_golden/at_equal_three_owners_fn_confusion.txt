@@ -1,6 +1,7 @@
 SYNTHETIC TEST FIXTURE — NOT A REAL REGISTER EXCERPT
 FIRMENBUCH
 FN 610002 z
+STICHTAG: 18.01.2024
 OCR-KONTROLLZEILE: FN 6100022
 FIRMA
 Nordlicht Werkstatt Synthetic GmbH
@@ -17,5 +18,11 @@ B Aurora Marketing Synthetic GmbH EUR 12.000,00 EUR 12.000,00
 C Prisma Film Synthetic GesmbH EUR 12.000,00 EUR 12.000,00
 D Mara Beispiel EUR 12.000,00 EUR 12.000,00
 SUMMEN EUR 36.000,00 EUR 36.000,00
+PERSONEN
+B Aurora Marketing Synthetic GmbH
+1 (FN 710002 a)
+C Prisma Film Synthetic GesmbH
+2 (FN 710003 b)
+VOLLZUGSÜBERSICHT
 HISTORIE
 Frühere Verschmelzung mit Altbestand Synthetic GmbH & Co KG.

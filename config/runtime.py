@@ -99,7 +99,11 @@ REQUEST_ID_HEADER = "X-Request-ID"
 JOB_ID_HEADER = "X-Job-ID"
 UPLOAD_INTENT_DIGEST_HEADER = "X-Upload-Intent-Digest"
 FORCE_REPROCESS_HEADER = "X-Force-Reprocess"
-CURRENT_RESULT_VERSION = os.getenv("CURRENT_RESULT_VERSION", "2026-09-multi-target-v1").strip() or "2026-09-multi-target-v1"
+# Bump the compatibility fingerprint whenever persisted results could otherwise
+# be replayed with older identity or UBO semantics. The HTTP envelope remains
+# backward compatible; this only prevents unsafe idempotent reuse across the
+# correctness/privacy migration.
+CURRENT_RESULT_VERSION = os.getenv("CURRENT_RESULT_VERSION", "2026-09-correctness-v2").strip() or "2026-09-correctness-v2"
 CURRENT_EXTRACTOR_VERSION = os.getenv("CURRENT_EXTRACTOR_VERSION", CURRENT_RESULT_VERSION).strip() or CURRENT_RESULT_VERSION
 CURRENT_RESPONSE_SCHEMA_VERSION = os.getenv("CURRENT_RESPONSE_SCHEMA_VERSION", CURRENT_RESULT_VERSION).strip() or CURRENT_RESULT_VERSION
 CURRENT_PIPELINE_VERSION = os.getenv("CURRENT_PIPELINE_VERSION", CURRENT_RESULT_VERSION).strip() or CURRENT_RESULT_VERSION
@@ -229,6 +233,13 @@ PUBLIC_ERROR_INCLUDE_DETAILS = env_flag("PUBLIC_ERROR_INCLUDE_DETAILS", not IS_P
 RESPONSE_INCLUDE_EVIDENCE_TEXT = env_flag("RESPONSE_INCLUDE_EVIDENCE_TEXT", not IS_PRODUCTION_DEFAULT)
 RESPONSE_INCLUDE_LEGACY_IDS = env_flag("RESPONSE_INCLUDE_LEGACY_IDS", not IS_PRODUCTION_DEFAULT)
 RESPONSE_INCLUDE_SOURCE_FILE = env_flag("RESPONSE_INCLUDE_SOURCE_FILE", not IS_PRODUCTION_DEFAULT)
+# Register-document freshness is an operational risk policy, not a universal
+# legal truth. Deployments may therefore tune the threshold without changing
+# extraction logic or the public response shape.
+DOCUMENT_FRESHNESS_MAX_AGE_DAYS = env_positive_int(
+    "DOCUMENT_FRESHNESS_MAX_AGE_DAYS",
+    90,
+)
 HEALTH_DETAILS_ENABLED = env_flag("HEALTH_DETAILS_ENABLED", False)
 DEBUG_ENDPOINTS_ENABLED = env_flag("DEBUG_ENDPOINTS_ENABLED", False)
 DEBUG_ENDPOINTS_TOKEN = os.getenv("KYCLARITY_DEBUG_TOKEN", "").strip()
@@ -615,7 +626,7 @@ For entities, return objects with:
 - registered_seat: string or null
 - registered_address: string or null
 - status: string or null
-- status_details: object or null; when present use only events, observed_statuses, status_conflict, and status_resolution. Each event may contain status_type, status, event_date, source_document_id=null, source_file=null, page, evidence_text, and confidence.
+- status_details: object or null; when present use only events, observed_statuses, status_conflict, and status_resolution. Each event may contain status_type, status, event_date (ISO YYYY-MM-DD or null), source_document_id=null, source_file=null, page, evidence_text, and confidence.
 - source_document_id: null (assigned locally after extraction)
 - source_file: string or null
 - page: integer or null

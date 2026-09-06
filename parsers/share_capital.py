@@ -58,6 +58,14 @@ ADMINISTRATIVE_LINE_PATTERNS = (
     r"^[|;:\s]*vollzugs(?:[uü]bersicht|uebersicht)\b",
 )
 
+CURRENT_OWNERSHIP_HISTORY_BOUNDARY_PATTERN = re.compile(
+    r"\bvollzugs(?:[uü]bersicht|uebersicht)\b|"
+    r"^[|;:\s]*(?:\d+\s+)?(?:historie|registerhistorie|history|"
+    r"historische\s+(?:eintr[aä]ge|daten|angaben)|historical\s+(?:entries|data|information)|"
+    r"fr[uü]here\s+eintr[aä]ge|gel[oö]schte\s+eintr[aä]ge|l[oö]schungen)\b",
+    re.I,
+)
+
 OWNERSHIP_CONTEXT_PATTERNS = (
     *OWNERSHIP_TERMS,
     r"\bstammeinlage",
@@ -182,7 +190,9 @@ SUBSCRIBED_AMOUNT_LABEL_REGEX = re.compile(
     re.I,
 )
 PAID_AMOUNT_LABEL_REGEX = re.compile(
-    r"\b(?:hierauf\s+geleistet|paid(?:[\s-]+up)?\s+capital|capital\s+paid|amount\s+paid)\b",
+    r"\b(?:hierauf\s+geleistet|"
+    r"leistet\s+hierauf(?:\s+(?:eine|die))?(?:\s+bare)?\s+einzahlung(?:\s+(?:von|in\s+h[oö]he\s+von))?|"
+    r"paid(?:[\s-]+up)?\s+capital|capital\s+paid|amount\s+paid)\b",
     re.I,
 )
 # A currency-prefixed cell is the narrowest reliable signal for recovering
@@ -554,6 +564,37 @@ def _paid_amount_is_compatible(
     ):
         return False
     return paid_amount.amount <= subscribed_amount.amount + MONEY_RECONCILIATION_TOLERANCE
+
+
+def _is_money_only_or_decorative_cell(
+    value: str,
+    parsed_amount: ParsedMoneyAmount,
+) -> bool:
+    """Return whether an ordered table line contains only one money cell.
+
+    A following shareholder row may also contain one currency-bound amount.
+    Treat it as the prior row's paid cell only when removing that exact money
+    cell leaves no semantic text. Short row ordinals and OCR/table leaders are
+    layout residue, while any alphabetic token preserves the line for normal
+    shareholder-row parsing.
+    """
+
+    residue = re.sub(
+        re.escape(parsed_amount.raw_text),
+        " ",
+        normalize_whitespace(value),
+        count=1,
+        flags=re.I,
+    )
+    residue = normalize_whitespace(residue).strip(" |-:;")
+    if not residue:
+        return True
+    return bool(
+        re.fullmatch(
+            r"(?:\d{1,3}[.)]?\s*)?(?:[.\-_|…·]+\s*)+",
+            residue,
+        )
+    )
 
 
 def parse_contribution_line_amounts(
@@ -957,11 +998,14 @@ def extract_shareholder_contributions_details(segments: Sequence[SegmentLike]) -
     subscribed_then_paid_columns = False
     current_holder: dict[str, Any] | None = None
     previous_document_scope: tuple[str | None, str | None] | None = None
+    historical_document_scopes: set[tuple[str | None, str | None]] = set()
     for segment in segments:
         document_scope = (
             getattr(segment, "source_document_id", None),
             segment.source_file,
         )
+        if document_scope in historical_document_scopes:
+            continue
         if previous_document_scope is not None and document_scope != previous_document_scope:
             # Stateful row reconstruction may span pages, but never files. A
             # dangling holder name from one upload must not consume an amount
@@ -972,6 +1016,16 @@ def extract_shareholder_contributions_details(segments: Sequence[SegmentLike]) -
         previous_document_scope = document_scope
         lines = [normalize_whitespace(line) for line in segment.text.splitlines() if normalize_whitespace(line)]
         for line in lines:
+            if CURRENT_OWNERSHIP_HISTORY_BOUNDARY_PATTERN.search(line):
+                # Register execution/history sections are terminal for current
+                # ownership truth within this source document. A later copied
+                # shareholder header must not reopen the table, including on a
+                # following page; independent dossier documents remain separate.
+                historical_document_scopes.add(document_scope)
+                header_seen = False
+                subscribed_then_paid_columns = False
+                current_holder = None
+                break
             if is_administrative_line(line):
                 # Once the register leaves the contribution table, later fees
                 # and historical rows must not consume a dangling holder.
@@ -1004,6 +1058,43 @@ def extract_shareholder_contributions_details(segments: Sequence[SegmentLike]) -
                     re.I,
                 )
             )
+            pending_index = current_holder.get("contribution_index") if current_holder else None
+            if (
+                parsed_amount is not None
+                and subscribed_then_paid_columns
+                and pending_index is not None
+                and not explicit_row_marker
+                and _is_money_only_or_decorative_cell(line, parsed_amount)
+            ):
+                # Once a trusted header establishes subscribed-before-paid
+                # order, a following money-only/decorative cell completes that
+                # row. Semantic residue instead belongs to normal row parsing
+                # and may identify the next shareholder.
+                subscribed_entry = contributions[pending_index]
+                currency_compatible = not (
+                    subscribed_entry.currency
+                    and parsed_amount.currency
+                    and subscribed_entry.currency.upper() != parsed_amount.currency.upper()
+                )
+                paid_is_bounded = (
+                    parsed_amount.amount
+                    <= subscribed_entry.amount + MONEY_RECONCILIATION_TOLERANCE
+                )
+                if currency_compatible and paid_is_bounded:
+                    contributions[pending_index] = replace(
+                        subscribed_entry,
+                        paid_amount=parsed_amount.amount,
+                        evidence_text=normalize_whitespace(
+                            f"{subscribed_entry.evidence_text} {line}"
+                        ),
+                        decision_trace=(
+                            *subscribed_entry.decision_trace,
+                            "paid_amount_from_following_ordered_cell",
+                            *parsed_amount.decision_trace,
+                        ),
+                    )
+                current_holder = None
+                continue
             if looks_like_shareholder_name_line(line):
                 # OCR frequently drops the contribution header but still keeps
                 # row labels such as "A"/"B"/"C". Preserve that holder state so
@@ -1109,6 +1200,12 @@ def extract_shareholder_contributions_details(segments: Sequence[SegmentLike]) -
             cleaned = re.sub(r"([A-Z]{3}|[€$£])?\s*[0-9][0-9\s.'’,]*(?:[.,]\d{2})?\s*([A-Z]{3}|[€$£])?", "", line, flags=re.I)
             cleaned = re.sub(r"\bhierauf geleistet\b.*$", "", cleaned, flags=re.I)
             cleaned = normalize_whitespace(cleaned.strip(" |-:;"))
+            if re.fullmatch(r"[.\-_|\u2026\u00b7\s]+", cleaned):
+                # Scanned Austrian tables often leave dotted leaders behind
+                # after the monetary cell is removed.  They carry no row
+                # meaning and must not prevent the next ordered amount from
+                # completing the pending shareholder row.
+                cleaned = ""
             if current_holder and not cleaned:
                 pending_index = current_holder.get("contribution_index")
                 if subscribed_then_paid_columns and pending_index is not None:

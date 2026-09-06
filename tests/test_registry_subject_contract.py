@@ -60,31 +60,80 @@ def _corporate_result() -> dict:
         **provenance,
         "evidence_references": [dict(provenance)],
     }
+    upstream_entity = {
+        "id": "synthetic-company-2",
+        "type": "company",
+        "name": "Synthetic Upstream Company",
+        **provenance,
+        "evidence_references": [dict(provenance)],
+    }
+    candidate_entity = {
+        "id": "synthetic-person-1",
+        "type": "person",
+        "name": "Synthetic Manager",
+        **provenance,
+        "evidence_references": [dict(provenance)],
+    }
     ubo_analysis = {
         "target_entity": "Synthetic Registry Subject",
         "target_entity_id": "synthetic-company-1",
+        "ubo_list": [],
+        "ownership_ubos": [],
+        "fallback_candidates": [
+            {
+                "person_name": "Synthetic Manager",
+                "control_basis": ["senior_managing_official"],
+                "chains": [],
+                "is_fallback_ubo": False,
+                "confidence": "medium",
+                "ubo_entity_id": "synthetic-person-1",
+            }
+        ],
+        "direct_ownership_layer_complete": True,
+        "ultimate_ownership_chain_complete": False,
+        "resolved_direct_ownership_percent": 100.0,
+        "resolved_ultimate_ownership_percent": 0.0,
+        "unresolved_upstream_entities": ["Synthetic Upstream Company"],
+        "ubo_resolution_status": "fallback_candidate",
+    }
+    entities = [entity, upstream_entity, candidate_entity]
+    quality = {
+        "confidence": "medium",
+        "evidence_strength": "moderate",
+        "evidence_coverage": "partial",
     }
     target = {
         "target_entity_id": "synthetic-company-1",
         "target_scope_id": "synthetic-company-1",
         "source_document_ids": ["synthetic-document-1"],
-        "entities": [copy.deepcopy(entity)],
+        "entities": copy.deepcopy(entities),
         "relationships": [],
         "graph": {"target_entity_id": "synthetic-company-1"},
         "ubo_analysis": copy.deepcopy(ubo_analysis),
+        "quality": copy.deepcopy(quality),
         "registry_subject": _registry_subject(),
+        "result_status": "review",
     }
     corporate = {
-        "entities": [entity],
+        "entities": entities,
         "relationships": [],
         "graph": {"target_entity_id": "synthetic-company-1"},
         "ubo_analysis": ubo_analysis,
+        "quality": quality,
         "targets": [target],
         "documents": [
             {
                 "source_document_id": "synthetic-document-1",
                 "target_entity_ids": ["synthetic-company-1"],
                 "target_scope_ids": ["synthetic-company-1"],
+                "document_kind": "corporate_register_excerpt",
+                "issued_at": "2026-01-01",
+                "as_of_date": "2026-01-01",
+                "registration_date": None,
+                "is_historical": False,
+                "freshness_status": "current",
+                "freshness_age_days": 0,
+                "source_label": "Synthetic register excerpt",
             }
         ],
         "dossier": {
@@ -92,8 +141,22 @@ def _corporate_result() -> dict:
             "target_entity_ids": ["synthetic-company-1"],
             "target_scope_ids": ["synthetic-company-1"],
             "target_count": 1,
-            "entity_count": 1,
+            "entity_count": 3,
             "relationship_count": 0,
+            "result_scope_count": 1,
+            "result_status": "review",
+            "result_counts": {
+                "complete": 0,
+                "partial": 0,
+                "review": 1,
+                "failed": 0,
+            },
+            "confidence_counts": {
+                "high": 0,
+                "medium": 1,
+                "low": 0,
+                "unknown": 0,
+            },
         },
     }
     return {
@@ -112,6 +175,39 @@ def _assert_complete_subjects(test_case: unittest.TestCase, result: dict) -> Non
         test_case.assertEqual(tuple(subject), REGISTRY_SUBJECT_FIELDS)
         test_case.assertIn("status", subject)
         test_case.assertIsNone(subject["status"])
+
+
+def _assert_enriched_fields(test_case: unittest.TestCase, result: dict) -> None:
+    corporate = result["corporate_result"]
+    target = corporate["targets"][0]
+    for analysis in (corporate["ubo_analysis"], target["ubo_analysis"]):
+        test_case.assertTrue(analysis["direct_ownership_layer_complete"])
+        test_case.assertFalse(analysis["ultimate_ownership_chain_complete"])
+        test_case.assertEqual(analysis["resolved_direct_ownership_percent"], 100.0)
+        test_case.assertEqual(analysis["resolved_ultimate_ownership_percent"], 0.0)
+        test_case.assertEqual(
+            analysis["unresolved_upstream_entities"],
+            ["Synthetic Upstream Company"],
+        )
+        test_case.assertEqual(analysis["ubo_resolution_status"], "fallback_candidate")
+        test_case.assertEqual(len(analysis["fallback_candidates"]), 1)
+        test_case.assertFalse(analysis["fallback_candidates"][0]["is_fallback_ubo"])
+        test_case.assertEqual(
+            analysis["fallback_candidates"][0]["ubo_entity_id"],
+            "synthetic-person-1",
+        )
+
+    document = corporate["documents"][0]
+    test_case.assertEqual(document["document_kind"], "corporate_register_excerpt")
+    test_case.assertEqual(document["as_of_date"], "2026-01-01")
+    test_case.assertIn("registration_date", document)
+    test_case.assertIsNone(document["registration_date"])
+    test_case.assertEqual(target["result_status"], "review")
+    test_case.assertEqual(corporate["dossier"]["result_status"], "review")
+    test_case.assertEqual(
+        corporate["dossier"]["result_counts"],
+        {"complete": 0, "partial": 0, "review": 1, "failed": 0},
+    )
 
 
 class RegistrySubjectContractTests(unittest.TestCase):
@@ -145,7 +241,9 @@ class RegistrySubjectContractTests(unittest.TestCase):
         projected = project_public_extraction_result(_corporate_result())
         wire_payload = json.dumps(projected)
 
-        _assert_complete_subjects(self, json.loads(wire_payload))
+        decoded = json.loads(wire_payload)
+        _assert_complete_subjects(self, decoded)
+        _assert_enriched_fields(self, decoded)
         ExtractionResultContract.model_validate_json(wire_payload)
 
     def test_persisted_job_serialization_preserves_unknown_status_as_json_null(self) -> None:
@@ -171,7 +269,9 @@ class RegistrySubjectContractTests(unittest.TestCase):
         serialized_result = serialize_job(reloaded_job)["result"]
         wire_payload = json.dumps(serialized_result)
 
-        _assert_complete_subjects(self, json.loads(wire_payload))
+        decoded = json.loads(wire_payload)
+        _assert_complete_subjects(self, decoded)
+        _assert_enriched_fields(self, decoded)
         ExtractionResultContract.model_validate_json(wire_payload)
 
 

@@ -7,10 +7,12 @@ import unittest
 
 os.environ.setdefault("OPENAI_API_KEY", "test-openai-key")
 
+from api.response_schemas import ExtractionResultContract
 from config.runtime import DocumentSegment, FileIngestionPlan
 from services.ingestion_service import classify_document_structure
 from services.parser_service import (
     extract_registration_number,
+    parse_austrian_person_registry_entries,
     parse_company_status_details,
     parse_management_names,
     parse_register_address,
@@ -20,6 +22,9 @@ from services.parser_service import (
 )
 from services.relationship_service import target_structure_kind
 from services.routing_service import build_deterministic_document_facts
+from schemas import Entity, FinalUBOResult, UBOAnalysis
+from services.postprocess_service import build_response_payload
+from services.ubo_service import build_ubo_analysis
 
 
 def synthetic_segment(
@@ -126,6 +131,125 @@ class AustrianRegisterParserRegressions(unittest.TestCase):
             )
         )
 
+    def test_history_boundary_keeps_current_role_and_blocks_later_role_pages(self):
+        current_segment = synthetic_segment(
+            "FIRMENBUCH\n"
+            "FN 123456 a\n"
+            "FIRMA\n"
+            "1 Synthetic Role Target GmbH\n"
+            "GESCHÄFTSFÜHRER/IN\n"
+            "A Current Example\n"
+            "1 vertritt seit 02.02.2024 selbständig\n"
+            "PERSONEN\n"
+            "B Current Holdings Synthetic GmbH\n"
+            "2 (FN 654321 b)",
+            page=1,
+        )
+        history_boundary = synthetic_segment(
+            "VOLLZUGSÜBERSICHT\nHISTORIE",
+            page=2,
+        )
+        historical_role_segment = synthetic_segment(
+            "GESCHÄFTSFÜHRER/IN\n"
+            "C Former Example\n"
+            "3 gelöscht am 01.01.2023",
+            page=3,
+        )
+        segments = [current_segment, history_boundary, historical_role_segment]
+        next_document_role = synthetic_segment(
+            "FIRMENBUCH\n"
+            "FN 222222 b\n"
+            "FIRMA\n"
+            "1 Independent Synthetic Target GmbH\n"
+            "GESCHÄFTSFÜHRER/IN\n"
+            "A Independent Current Example\n"
+            "1 vertritt seit 03.03.2025 selbständig\n"
+            "PERSONEN",
+            document_id="document-at-2",
+        )
+
+        assignments = parse_register_role_assignments(segments)
+        self.assertEqual(
+            [(item["name"], item["role"]) for item in assignments],
+            [("Current Example", "managing_director")],
+        )
+        self.assertEqual(
+            [
+                (item["name"], item["source_document_id"])
+                for item in parse_register_role_assignments(
+                    [*segments, next_document_role]
+                )
+            ],
+            [
+                ("Current Example", "document-at-1"),
+                ("Independent Current Example", "document-at-2"),
+            ],
+        )
+        self.assertEqual(
+            {
+                (item["name"], item["registration_number"])
+                for item in parse_austrian_person_registry_entries(segments)
+            },
+            {("Current Holdings Synthetic GmbH", "FN 654321 b")},
+        )
+
+        plan = FileIngestionPlan(
+            pipeline="text",
+            segments=segments,
+            visual_pages=[],
+            relevant_segments=segments,
+            document_class="corporate_register_excerpt",
+            decision_trace=["synthetic current role before register history"],
+            source_document_id=current_segment.source_document_id,
+            extraction_method=current_segment.extraction_method,
+        )
+        result, sufficient, _notes = build_deterministic_document_facts(plan)
+        management_edges = [
+            relationship
+            for relationship in result.relationships
+            if relationship.relationship_type == "managing_director_of"
+        ]
+        analysis = build_ubo_analysis(
+            result.entities,
+            result.relationships,
+            None,
+            None,
+            [],
+        )
+
+        self.assertTrue(sufficient)
+        self.assertEqual(
+            [relationship.from_entity_name for relationship in management_edges],
+            ["Current Example"],
+        )
+        self.assertEqual(
+            [candidate.person_name for candidate in analysis.fallback_candidates],
+            ["Current Example"],
+        )
+        self.assertNotIn(
+            "Former Example",
+            {entity.name for entity in result.entities},
+        )
+
+    def test_explicit_deleted_role_row_is_discarded_before_next_current_row(self):
+        segment = synthetic_segment(
+            "FIRMENBUCH\n"
+            "FN 123456 a\n"
+            "FIRMA\n"
+            "1 Synthetic Role Target GmbH\n"
+            "GESCHÄFTSFÜHRER/IN\n"
+            "A Former Example\n"
+            "1 gelöscht am 01.01.2023\n"
+            "B Current Example\n"
+            "2 vertritt seit 02.02.2024 selbständig\n"
+            "PERSONEN"
+        )
+
+        self.assertEqual(
+            [item["name"] for item in parse_register_role_assignments([segment])],
+            ["Current Example"],
+        )
+
     def test_registered_seat_and_explicit_status_events_remain_distinct_from_address(
         self,
     ):
@@ -153,9 +277,9 @@ class AustrianRegisterParserRegressions(unittest.TestCase):
         )
         dates_by_status = {item["status"]: item["event_date"] for item in statuses}
         self.assertEqual(
-            dates_by_status["restructuring_without_self_administration"], "10.01.2025"
+            dates_by_status["restructuring_without_self_administration"], "2025-01-10"
         )
-        self.assertEqual(dates_by_status["bankruptcy"], "20.01.2025")
+        self.assertEqual(dates_by_status["bankruptcy"], "2025-01-20")
         self.assertIsNone(dates_by_status["dissolved"])
 
         plan = FileIngestionPlan(
@@ -186,6 +310,385 @@ class AustrianRegisterParserRegressions(unittest.TestCase):
                 for rel in result.relationships
             )
         )
+
+    def test_preceding_court_decisions_bind_once_to_their_local_status_event(self):
+        segment = synthetic_segment(
+            "FN 123456 a\n"
+            "FIRMA\n"
+            "1 Sample Operations GmbH\n"
+            "INSOLVENZ\n"
+            "41 Beschluss vom 10.02.2030\n"
+            "Eröffnung des Sanierungsverfahrens ohne Eigenverwaltung\n"
+            "42 Beschluss vom 20.03.2030\n"
+            "Änderung der Bezeichnung von Sanierungs- in Konkursverfahren\n"
+            "AUFLÖSUNG\n"
+            "Die Gesellschaft ist infolge Eröffnung des Insolvenzverfahrens aufgelöst."
+        )
+
+        statuses = parse_company_status_details([segment])
+        dates_by_status = {item["status"]: item["event_date"] for item in statuses}
+
+        self.assertEqual(
+            dates_by_status["restructuring_without_self_administration"],
+            "2030-02-10",
+        )
+        self.assertEqual(dates_by_status["bankruptcy"], "2030-03-20")
+        self.assertIsNone(dates_by_status["dissolved"])
+
+    def test_public_status_event_dates_are_normalized_before_contract_validation(self):
+        company = Entity(
+            entity_id="synthetic-status-company",
+            entity_type="company",
+            name="Synthetic Status Target GmbH",
+            canonical_name="synthetic status target gmbh",
+            status="active",
+            status_details={
+                "events": [
+                    {
+                        "status_type": "register",
+                        "status": "active",
+                        "event_date": "10.02.2030",
+                        "source_document_id": "document_0001",
+                        "source_file": "synthetic-status.txt",
+                        "page": 1,
+                        "evidence_text": "Synthetic explicit status event.",
+                        "confidence": "high",
+                    },
+                    {
+                        "status_type": "register",
+                        "status": "active",
+                        "event_date": "31.02.2030",
+                        "source_document_id": "document_0001",
+                        "source_file": "synthetic-status.txt",
+                        "page": 1,
+                        "evidence_text": "Synthetic explicit status event.",
+                        "confidence": "high",
+                    },
+                ],
+                "observed_statuses": ["active"],
+                "status_conflict": False,
+                "status_resolution": "active",
+            },
+            source_document_id="document_0001",
+            source_file="synthetic-status.txt",
+            page=1,
+            evidence_text="Synthetic company status.",
+            extraction_method="deterministic_parser",
+            evidence_references=[
+                {
+                    "source_document_id": "document_0001",
+                    "source_file": "synthetic-status.txt",
+                    "page": 1,
+                    "evidence_text": "Synthetic explicit status event.",
+                    "extraction_method": "deterministic_parser",
+                    "provenance_type": "source",
+                }
+            ],
+            confidence="high",
+        )
+        graph_payload = build_response_payload(
+            FinalUBOResult(
+                entities=[company],
+                relationships=[],
+                ubo_analysis=UBOAnalysis(target_entity=company.name),
+            ),
+            public_id_key=b"synthetic-status-date-key",
+        )
+        target_entity_id = graph_payload["graph"]["target_entity_id"]
+        graph_payload["targets"] = [
+            {
+                "target_entity_id": target_entity_id,
+                "target_scope_id": target_entity_id,
+                "source_document_ids": ["document_0001"],
+                "entities": graph_payload["entities"],
+                "relationships": graph_payload["relationships"],
+                "graph": graph_payload["graph"],
+                "ubo_analysis": graph_payload["ubo_analysis"],
+                "quality": graph_payload["quality"],
+            }
+        ]
+        graph_payload["documents"] = [
+            {
+                "source_document_id": "document_0001",
+                "target_entity_ids": [target_entity_id],
+                "target_scope_ids": [target_entity_id],
+            }
+        ]
+        graph_payload["dossier"] = {
+            "source_document_ids": ["document_0001"],
+            "target_entity_ids": [target_entity_id],
+            "target_scope_ids": [target_entity_id],
+            "target_count": 1,
+            "entity_count": len(graph_payload["entities"]),
+            "relationship_count": len(graph_payload["relationships"]),
+        }
+        validated = ExtractionResultContract.model_validate(
+            {
+                **graph_payload,
+                "document_result_type": "corporate",
+                "corporate_result": graph_payload,
+            }
+        )
+
+        events = validated.corporate_result.entities[0].status_details.events
+        self.assertEqual(events[0].event_date, "2030-02-10")
+        self.assertIsNone(events[1].event_date)
+
+    def test_person_registry_company_fns_bind_only_to_matching_shareholders(self):
+        segment = synthetic_segment(
+            "FN 123456 a\n"
+            "FIRMA\n"
+            "1 Sample Operations GmbH\n"
+            "STAMMKAPITAL EUR 35.000,00\n"
+            "GESELLSCHAFTER/IN STAMMEINLAGE HIERAUF GELEISTET\n"
+            "A Northwind Holdings Synthetic GmbH EUR 32.875,00 EUR 32.875,00\n"
+            "B Meridian Ventures Synthetic GmbH EUR 2.125,00 EUR 2.125,00\n"
+            "SUMMEN EUR 35.000,00 EUR 35.000,00\n"
+            "PERSONEN\n"
+            "A Northwind Holdings Synthetic GmbH\n"
+            "1 (FN 101 a)\n"
+            "B Meridian Ventures Synthetic GmbH\n"
+            "2 (FN 202 b)\n"
+            "C Morgan Example\n"
+            "3 geboren 01.01.1990\n"
+            "VOLLZUGSÜBERSICHT"
+        )
+
+        registry_entries = parse_austrian_person_registry_entries([segment])
+        self.assertEqual(
+            {(item["name"], item["registration_number"]) for item in registry_entries},
+            {
+                ("Northwind Holdings Synthetic GmbH", "FN 101 a"),
+                ("Meridian Ventures Synthetic GmbH", "FN 202 b"),
+            },
+        )
+
+        plan = FileIngestionPlan(
+            pipeline="text",
+            segments=[segment],
+            visual_pages=[],
+            relevant_segments=[segment],
+            document_class="corporate_register_excerpt",
+            decision_trace=["synthetic Austrian PERSONEN binding"],
+            source_document_id=segment.source_document_id,
+            extraction_method=segment.extraction_method,
+        )
+        result, sufficient, _notes = build_deterministic_document_facts(plan)
+        registrations_by_name = {
+            entity.name: entity.registration_number for entity in result.entities
+        }
+
+        self.assertTrue(sufficient)
+        self.assertEqual(
+            registrations_by_name["Northwind Holdings Synthetic GmbH"],
+            "FN 101 a",
+        )
+        self.assertEqual(
+            registrations_by_name["Meridian Ventures Synthetic GmbH"],
+            "FN 202 b",
+        )
+        self.assertNotIn("Morgan Example", registrations_by_name)
+
+    def test_conflicting_person_registry_fns_fail_closed(self):
+        segment = synthetic_segment(
+            "PERSONEN\n"
+            "A Northwind Holdings Synthetic GmbH\n"
+            "1 (FN 111111 a)\n"
+            "2 (FN 222222 b)\n"
+            "VOLLZUGSÜBERSICHT"
+        )
+
+        self.assertEqual(parse_austrian_person_registry_entries([segment]), [])
+
+    def test_person_registry_row_cannot_borrow_fn_after_history_boundary(self):
+        historical_tail = synthetic_segment(
+            "PERSONEN\n"
+            "A Northwind Holdings Synthetic GmbH\n"
+            "HISTORIE\n"
+            "Firmenbuchnummer FN 999999 z"
+        )
+        independent_document = synthetic_segment(
+            "PERSONEN\n"
+            "A Meridian Holdings Synthetic GmbH\n"
+            "1 (FN 222222 b)\n"
+            "VOLLZUGSÜBERSICHT",
+            document_id="document-at-2",
+        )
+
+        self.assertEqual(
+            [
+                (item["name"], item["registration_number"])
+                for item in parse_austrian_person_registry_entries(
+                    [historical_tail, independent_document]
+                )
+            ],
+            [("Meridian Holdings Synthetic GmbH", "FN 222222 b")],
+        )
+
+    def test_formation_deed_classification_precedes_register_markers(self):
+        segment = synthetic_segment(
+            "ERRICHTUNGSERKLÄRUNG\n"
+            "Die Firma der Gesellschaft lautet Aurora Beratung Synthetic GmbH.\n"
+            "Das Stammkapital beträgt EUR 35.000,00.\n"
+            "Alleingesellschafterin ist Morgan Example."
+        )
+
+        document_class, reasons = classify_document_structure(
+            filename="synthetic-formation-deed.pdf",
+            pipeline="text",
+            segments=[segment],
+            visual_pages=[],
+        )
+
+        self.assertEqual(document_class, "formation_deed")
+        self.assertIn("formation-deed terminology detected", reasons)
+
+    def test_company_agreement_heading_with_formation_clause_is_historical(self):
+        segment = synthetic_segment(
+            "GESELLSCHAFTSVERTRAG\n"
+            "Die Firma der Gesellschaft lautet Polarstern Synthetic GmbH.\n"
+            "Das Stammkapital beträgt EUR 20.000,00."
+        )
+
+        document_class, reasons = classify_document_structure(
+            filename="synthetic-corporate-document.pdf",
+            pipeline="text",
+            segments=[segment],
+            visual_pages=[],
+        )
+
+        self.assertEqual(document_class, "formation_deed")
+        self.assertIn("formation-deed terminology detected", reasons)
+
+    def test_late_company_agreement_history_row_does_not_reclassify_register(self):
+        segment = synthetic_segment(
+            "FIRMENBUCH\n"
+            "FN 123456 a\n"
+            "FIRMA\nPolarstern Synthetic GmbH\n"
+            "RECHTSFORM\nGesellschaft mit beschränkter Haftung\n"
+            "VOLLZUGSÜBERSICHT\nGesellschaftsvertrag vom 01.01.2020"
+        )
+
+        document_class, reasons = classify_document_structure(
+            filename="synthetic-register.pdf",
+            pipeline="text",
+            segments=[segment],
+            visual_pages=[],
+        )
+
+        self.assertEqual(document_class, "corporate_register_excerpt")
+        self.assertIn("commercial register headings detected", reasons)
+
+    def test_notarial_formation_history_row_does_not_reclassify_current_register(self):
+        segment = synthetic_segment(
+            "FIRMENBUCH\n"
+            "FN 123456 a\n"
+            "FIRMA\n1 Aurora Synthetic GmbH\n"
+            "RECHTSFORM\nGesellschaft mit beschränkter Haftung\n"
+            "GESELLSCHAFTER/IN STAMMEINLAGE\n"
+            "A Current Owner Synthetic GmbH EUR 10.000,00\n"
+            "VOLLZUGSÜBERSICHT\n"
+            "Gesellschaftsvertrag laut Notariatsakt vom 01.01.2020"
+        )
+
+        document_class, reasons = classify_document_structure(
+            filename="synthetic-current-register.pdf",
+            pipeline="text",
+            segments=[segment],
+            visual_pages=[],
+        )
+
+        self.assertEqual(document_class, "corporate_register_excerpt")
+        self.assertIn("commercial register headings detected", reasons)
+
+    def test_current_register_late_formation_history_does_not_emit_formation_owner(self):
+        segment = synthetic_segment(
+            "FIRMENBUCH\n"
+            "FN 123456 a\n"
+            "FIRMA\n1 Synthetic Target GmbH\n"
+            "RECHTSFORM\nGesellschaft mit beschränkter Haftung\n"
+            "KAPITAL\nEUR 10.000,00\n"
+            "GESELLSCHAFTER/IN STAMMEINLAGE HIERAUF GELEISTET\n"
+            "A Current Synthetic Person EUR 10.000,00 EUR 10.000,00\n"
+            "VOLLZUGSÜBERSICHT\n"
+            "Gesellschaftsvertrag vom 01.01.2020\n"
+            "Alleingesellschafterin ist Morgan Example und übernimmt die gesamte "
+            "Stammeinlage von EUR 10.000,00"
+        )
+        plan = FileIngestionPlan(
+            pipeline="text",
+            segments=[segment],
+            visual_pages=[],
+            relevant_segments=[segment],
+            document_class="corporate_register_excerpt",
+            decision_trace=["synthetic current register with history row"],
+            source_document_id=segment.source_document_id,
+            extraction_method=segment.extraction_method,
+        )
+
+        result, sufficient, _notes = build_deterministic_document_facts(plan)
+
+        self.assertTrue(sufficient)
+        self.assertEqual(
+            {
+                relationship.from_entity_name
+                for relationship in result.relationships
+                if relationship.relationship_type == "owns"
+            },
+            {"Current Synthetic Person"},
+        )
+
+    def test_true_formation_document_still_emits_formation_owner(self):
+        segment = synthetic_segment(
+            "ERRICHTUNGSERKLÄRUNG\n"
+            "Die Firma der Gesellschaft lautet Synthetic Formation Target GmbH.\n"
+            "Das Stammkapital beträgt EUR 10.000,00.\n"
+            "Alleingesellschafterin ist Morgan Example und übernimmt die gesamte "
+            "Stammeinlage von EUR 10.000,00"
+        )
+        plan = FileIngestionPlan(
+            pipeline="text",
+            segments=[segment],
+            visual_pages=[],
+            relevant_segments=[segment],
+            document_class="formation_deed",
+            decision_trace=["synthetic formation document"],
+            source_document_id=segment.source_document_id,
+            extraction_method=segment.extraction_method,
+        )
+
+        result, sufficient, _notes = build_deterministic_document_facts(plan)
+        ownerships = [
+            relationship
+            for relationship in result.relationships
+            if relationship.relationship_type == "owns"
+        ]
+
+        self.assertTrue(sufficient)
+        self.assertEqual(len(ownerships), 1)
+        self.assertEqual(ownerships[0].from_entity_name, "Morgan Example")
+        self.assertEqual(ownerships[0].ownership_percent, 100.0)
+
+    def test_full_register_excerpt_is_not_reclassified_by_its_shareholder_section(self):
+        segment = synthetic_segment(
+            "FIRMENBUCH\n"
+            "FN 123456 a\n"
+            "FIRMA\nSample Operations GmbH\n"
+            "RECHTSFORM\nGesellschaft mit beschränkter Haftung\n"
+            "GESELLSCHAFTER/IN STAMMEINLAGE HIERAUF GELEISTET\n"
+            "A Northwind Holdings Synthetic GmbH EUR 7.500,00 EUR 7.500,00\n"
+            "B Morgan Example EUR 2.500,00 EUR 2.500,00"
+        )
+
+        document_class, reasons = classify_document_structure(
+            filename="synthetic-register.pdf",
+            pipeline="text",
+            segments=[segment],
+            visual_pages=[],
+        )
+
+        self.assertEqual(document_class, "corporate_register_excerpt")
+        self.assertIn("commercial register headings detected", reasons)
 
     def test_historical_kg_reference_does_not_change_current_gmbh_classification(self):
         capital_segment = synthetic_segment(
