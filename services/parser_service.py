@@ -28,6 +28,7 @@ from domain.normalization import (
     normalize_company_display_name,
     normalize_whitespace,
     tokens_contained_loosely,
+    tokens_match_loosely,
     transliterate_text,
 )
 from parsers import share_capital as share_capital_parser
@@ -567,6 +568,38 @@ AUSTRIAN_PERSON_REGISTRY_FN = re.compile(
     r"\b(?:FN|EN)\s*(?P<number>\d{1,8})\s*(?P<suffix>[a-z])\b",
     re.I,
 )
+TRUSTED_PERSON_REGISTRY_ROW_LABEL_METHODS = {"ocr_person_registry_psm6"}
+
+
+def _austrian_person_registry_row_label(value: str | None) -> str | None:
+    """Return one explicit Austrian row marker without guessing a missing one."""
+
+    match = AUSTRIAN_PERSON_REGISTRY_ROW.match(normalize_whitespace(value or ""))
+    return match.group("label").upper() if match else None
+
+
+def _company_names_are_close_ocr_variants(left: str, right: str) -> bool:
+    """Accept only small OCR drift across otherwise matching company cores."""
+
+    for left_alias in company_matching_aliases(left):
+        left_tokens = [token for token in left_alias.split() if len(token) >= 4]
+        if not left_tokens:
+            continue
+        for right_alias in company_matching_aliases(right):
+            right_tokens = [token for token in right_alias.split() if len(token) >= 4]
+            if not right_tokens:
+                continue
+            contained = tokens_contained_loosely(
+                left_tokens,
+                right_tokens,
+            ) or tokens_contained_loosely(right_tokens, left_tokens)
+            if contained and tokens_match_loosely(
+                left_alias,
+                right_alias,
+                min_ratio=0.92,
+            ):
+                return True
+    return False
 
 
 def parse_austrian_person_registry_entries(
@@ -605,10 +638,12 @@ def parse_austrian_person_registry_entries(
                 {
                     "name": candidate_name,
                     "registration_number": next(iter(registrations)),
+                    "row_label": current_row["row_label"],
                     "source_document_id": current_row["source_document_id"],
                     "source_file": current_row["source_file"],
                     "page": current_row["page"],
                     "evidence_text": evidence_text[:800],
+                    "extraction_method": current_row["extraction_method"],
                 }
             )
         current_row = None
@@ -645,10 +680,12 @@ def parse_austrian_person_registry_entries(
                 flush_row()
                 current_row = {
                     "tail": row_match.group("tail"),
+                    "row_label": row_match.group("label").upper(),
                     "lines": [line],
                     "source_document_id": getattr(segment, "source_document_id", None),
                     "source_file": segment.source_file,
                     "page": segment.page,
+                    "extraction_method": getattr(segment, "extraction_method", None),
                 }
                 continue
             if current_row is not None:
@@ -663,6 +700,7 @@ def find_matching_austrian_person_registry_number(
     source_document_id: str | None,
     source_file: str | None,
     registry_entries: list[dict[str, Any]],
+    row_label: str | None = None,
 ) -> str | None:
     """Bind one complete FN to one exact company identity in the same source.
 
@@ -678,8 +716,8 @@ def find_matching_austrian_person_registry_number(
     aliases = company_matching_aliases(name)
     if not aliases:
         return None
-    registrations = {
-        entry["registration_number"]
+    scoped_entries = [
+        entry
         for entry in registry_entries
         if (
             (source_document_id and entry.get("source_document_id") == source_document_id)
@@ -689,21 +727,70 @@ def find_matching_austrian_person_registry_number(
                 and entry.get("source_file") == source_file
             )
         )
-        and aliases & company_matching_aliases(entry.get("name") or "")
+    ]
+    registrations = {
+        entry["registration_number"]
+        for entry in scoped_entries
+        if aliases & company_matching_aliases(entry.get("name") or "")
     }
-    return next(iter(registrations)) if len(registrations) == 1 else None
+    if len(registrations) == 1:
+        return next(iter(registrations))
+    if registrations:
+        # Conflicting exact-name evidence is stronger than a row marker and
+        # must remain unresolved rather than being hidden by the fallback.
+        return None
+
+    normalized_row_label = normalize_whitespace(row_label or "").upper()
+    if not re.fullmatch(r"[A-Z]", normalized_row_label):
+        return None
+    label_entries = [
+        entry
+        for entry in scoped_entries
+        if entry.get("row_label") == normalized_row_label
+        and entry.get("extraction_method") in TRUSTED_PERSON_REGISTRY_ROW_LABEL_METHODS
+    ]
+    if len(label_entries) != 1:
+        return None
+    label_entry = label_entries[0]
+    source_legal_form = detect_legal_form(name)
+    registry_legal_form = detect_legal_form(label_entry.get("name") or "")
+    if (
+        not source_legal_form
+        or not registry_legal_form
+        or source_legal_form.casefold() != registry_legal_form.casefold()
+        or not _company_names_are_close_ocr_variants(
+            name,
+            label_entry.get("name") or "",
+        )
+    ):
+        return None
+    # High-resolution PERSONEN OCR preserves the register's explicit row
+    # marker even when one character in a company name differs. A unique,
+    # document-local marker may bridge that OCR-only name mismatch; duplicate
+    # labels and ordinary OCR remain fail-closed above.
+    return label_entry["registration_number"]
 
 
 def extract_shareholder_contributions(segments: list[DocumentSegment]) -> list[dict[str, Any]]:
     registry_entries = parse_austrian_person_registry_entries(segments)
+    parsed_entries = share_capital_parser.extract_shareholder_contributions_details(segments)
+    row_labels = [
+        _austrian_person_registry_row_label(entry.evidence_text)
+        for entry in parsed_entries
+    ]
     contributions: list[dict[str, Any]] = []
-    for entry in share_capital_parser.extract_shareholder_contributions_details(segments):
+    for entry, row_label in zip(parsed_entries, row_labels):
         payload = share_capital_parser.contribution_to_public_dict(entry)
         payload["registration_number"] = find_matching_austrian_person_registry_number(
             entry.name,
             source_document_id=entry.source_document_id,
             source_file=entry.source_file,
             registry_entries=registry_entries,
+            row_label=(
+                row_label
+                if row_label is not None and row_labels.count(row_label) == 1
+                else None
+            ),
         )
         contributions.append(payload)
     return contributions
@@ -1365,7 +1452,120 @@ def parse_management_names(segments: list[DocumentSegment]) -> list[tuple[str, s
     ]
 
 
-def parse_registered_seat(segments: list[DocumentSegment]) -> dict[str, Any] | None:
+def _parse_liechtenstein_grid_seat(
+    *,
+    segment: DocumentSegment,
+    subject_name: str | None,
+) -> dict[str, Any] | None:
+    """Recover a seat only from the subject-bound LI ``Firma | Sitz`` row."""
+
+    subject_aliases = company_matching_aliases(subject_name or "")
+    if not subject_aliases:
+        return None
+    document_text = transliterate_text(segment.text)
+    if not re.search(
+        r"\b(?:liechtenstein|oeffentlichkeitsregister)\b|\bfl[-\s]?\d",
+        document_text,
+        re.I,
+    ):
+        return None
+
+    layout_lines = [
+        line.strip()
+        for line in segment.text.splitlines()
+        if normalize_whitespace(line)
+    ]
+    for index, raw_header in enumerate(layout_lines):
+        header = normalize_whitespace(raw_header)
+        normalized_header = transliterate_text(header)
+        if not re.search(r"\bfirma\b.*\bsitz\b", normalized_header, re.I):
+            continue
+
+        candidates: list[tuple[str, str]] = []
+        for raw_row in layout_lines[index + 1 : index + 4]:
+            row = normalize_whitespace(raw_row)
+            if "|" in raw_row:
+                raw_cells = raw_row.split("|")
+            elif "\t" in raw_row or re.search(r"\s{2,}", raw_row):
+                raw_cells = re.split(r"\t+|\s{2,}", raw_row)
+            else:
+                continue
+            cells = [normalize_whitespace(cell) for cell in raw_cells]
+            while cells and not cells[0]:
+                cells.pop(0)
+            while cells and not cells[-1]:
+                cells.pop()
+            if len(cells) < 2:
+                continue
+            matching_company_indexes = []
+            for cell_index, cell in enumerate(cells[:-1]):
+                company = strip_registry_enumerator(cell)
+                if not detect_legal_form(company):
+                    continue
+                company_aliases = company_matching_aliases(company)
+                if not company_aliases & subject_aliases:
+                    # LI grid exports can append a standalone numeric
+                    # cross-reference to the company cell. Remove only that
+                    # terminal table marker, and only when the remaining value
+                    # is still a company matching the already resolved subject.
+                    without_reference = re.sub(
+                        r"\s+\d{1,2}$",
+                        "",
+                        company,
+                    ).strip()
+                    if (
+                        without_reference != company
+                        and detect_legal_form(without_reference)
+                    ):
+                        company_aliases = company_matching_aliases(without_reference)
+                if company_aliases & subject_aliases:
+                    matching_company_indexes.append(cell_index)
+            if len(matching_company_indexes) != 1:
+                continue
+
+            # The seat is accepted only from the immediately adjacent table
+            # cell. This preserves the PDF layout binding and avoids borrowing
+            # an address or another entity's location from nearby prose.
+            seat_cell_index = matching_company_indexes[0] + 1
+            seat = strip_registry_enumerator(cells[seat_cell_index]).strip(" ,-:;.")
+            normalized_seat = transliterate_text(seat)
+            if (
+                not seat
+                or len(seat) > 100
+                or len(seat.split()) > 6
+                or any(character.isdigit() for character in seat)
+                or not re.search(r"[a-z]", normalized_seat, re.I)
+                or detect_legal_form(seat)
+                or re.search(
+                    r"\b(?:firma|sitz|registernummer|rechtsnatur|eintragung|"
+                    r"adresse|anschrift|zweck|verwaltung)\b",
+                    normalized_seat,
+                    re.I,
+                )
+            ):
+                continue
+            candidates.append((normalize_whitespace(seat), row))
+
+        unique_seats = {seat for seat, _row in candidates}
+        if len(unique_seats) != 1:
+            continue
+        seat, row = candidates[0]
+        return {
+            "seat": seat,
+            "source_file": segment.source_file,
+            "source_document_id": getattr(segment, "source_document_id", None),
+            "page": segment.page,
+            "evidence_text": "\n".join([header, row])[:500],
+            "confidence": "high",
+        }
+    return None
+
+
+def parse_registered_seat(
+    segments: list[DocumentSegment],
+    *,
+    subject_name: str | None = None,
+) -> dict[str, Any] | None:
     """Extract the legal seat separately from any full business address."""
 
     for segment in segments:
@@ -1410,6 +1610,12 @@ def parse_registered_seat(segments: list[DocumentSegment]) -> dict[str, Any] | N
                     "evidence_text": "\n".join([line, candidate])[:500],
                     "confidence": "high",
                 }
+        grid_seat = _parse_liechtenstein_grid_seat(
+            segment=segment,
+            subject_name=subject_name,
+        )
+        if grid_seat is not None:
+            return grid_seat
     return None
 
 
@@ -1445,8 +1651,11 @@ COMPANY_STATUS_ANCHOR_PATTERNS: dict[str, re.Pattern[str]] = {
 AUSTRIAN_STATUS_DATE_PATTERN = re.compile(
     r"\b(?P<day>\d{1,2})\.(?P<month>\d{1,2})\.(?P<year>\d{4})\b"
 )
+# Austrian extracts use both ``Beschluss vom`` and the court-qualified
+# ``Beschluss des <court> vom`` as legal-event boundaries.
 AUSTRIAN_COURT_DECISION_PATTERN = re.compile(
-    r"\bbeschluss\s+vom\s+(?P<date>\d{1,2}\.\d{1,2}\.\d{4})\b",
+    r"\bbeschluss(?:\s+des\s+.{1,100}?)?\s+vom\s+"
+    r"(?P<date>\d{1,2}\.\d{1,2}\.\d{4})\b",
     re.I,
 )
 

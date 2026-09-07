@@ -864,14 +864,17 @@ def _stamp_result_document_provenance(
                 event_evidence = str(event.get("evidence_text") or "")
                 has_event_evidence = bool(" ".join(event_evidence.split()))
                 # Nested event source metadata has the same trust boundary as
-                # the parent fact. A page is retained only when the event's own
-                # evidence binds it to the current document; upstream page hints
-                # and source identifiers are never accepted on their own.
+                # the parent fact. A page is retained when the event's evidence
+                # binds it to the document or an explicitly trusted local parser
+                # supplied it; upstream page hints are never trusted on their own.
                 event_page = (
                     resolved_page(
                         event_evidence,
                         event.get("page"),
                         allow_single_page_fallback=False,
+                        trust_supplied_page=(
+                            trust_supplied_local_pages or was_locally_stamped
+                        ),
                     )
                     if has_event_evidence
                     else None

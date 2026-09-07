@@ -1107,7 +1107,10 @@ def build_deterministic_document_facts(plan) -> tuple[object | None, bool, list[
             subject_segments = list(plan.segments)
         subject_segments = subject_segments or list(plan.segments)
 
-        seat_details = parse_registered_seat(subject_segments)
+        seat_details = parse_registered_seat(
+            subject_segments,
+            subject_name=subject_entity.name,
+        )
         status_events = parse_company_status_details(
             subject_segments,
             subject_name=subject_entity.name,

@@ -18,7 +18,9 @@ from schemas import (
     CompanyStatusEvent,
     Entity,
     EvidenceReference,
+    FinalUBOResult,
     Relationship,
+    UBOAnalysis,
 )
 from services.extraction_service import (
     _aggregate_dossier_quality,
@@ -32,6 +34,7 @@ from services.extraction_service import (
     process_single_document_call,
 )
 from services.openai_service import UpstreamServiceError
+from services.postprocess_service import build_response_payload
 from services.routing_service import (
     build_relevant_line_snippets,
     prepare_segments_for_llm,
@@ -2015,6 +2018,112 @@ class MultiTargetEdgeCaseTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(
             "Fabricated status evidence",
             [event.evidence_text for event in events],
+        )
+
+    def test_trusted_deterministic_composite_status_event_keeps_its_local_page(self) -> None:
+        event_evidence = (
+            "Beschluss vom 10.02.2030 "
+            "Eröffnung eines synthetischen Sanierungsverfahrens"
+        )
+        result = ChunkExtractionResult(
+            entities=[
+                Entity(
+                    entity_id="entity-local-status",
+                    entity_type="company",
+                    name="Synthetic Status Target GmbH",
+                    canonical_name="synthetic status target gmbh",
+                    status="restructuring_without_self_administration",
+                    status_details=CompanyStatusDetails(
+                        observed_statuses=["restructuring_without_self_administration"],
+                        events=[
+                            CompanyStatusEvent(
+                                status_type="insolvency",
+                                status="restructuring_without_self_administration",
+                                event_date="2030-02-10",
+                                page=5,
+                                evidence_text=event_evidence,
+                                confidence="high",
+                            )
+                        ],
+                        status_resolution="restructuring_without_self_administration",
+                    ),
+                    page=5,
+                    evidence_text="Synthetic Status Target GmbH",
+                    extraction_method="deterministic_parser",
+                    confidence="high",
+                )
+            ],
+            relationships=[],
+            ambiguities=[],
+        )
+        segments = [
+            DocumentSegment(
+                source_file="synthetic-status.pdf",
+                source_document_id="document_0001",
+                page=5,
+                text=(
+                    "Synthetic Status Target GmbH\n"
+                    "Beschluss vom 10.02.2030\n"
+                    "synthetisches Aktenzeichen\n"
+                    "Eröffnung eines synthetischen Sanierungsverfahrens"
+                ),
+            )
+        ]
+
+        stamped = _stamp_result_document_provenance(
+            result,
+            source_document_id="document_0001",
+            source_file="synthetic-status.pdf",
+            segments=segments,
+            fallback_method="deterministic_parser",
+            preserve_existing_method=True,
+            trust_supplied_local_pages=True,
+        )
+        restamped = _stamp_result_document_provenance(
+            stamped,
+            source_document_id="document_0001",
+            source_file="synthetic-status.pdf",
+            segments=segments,
+            fallback_method="native_text",
+            preserve_existing_method=True,
+            trust_previously_stamped_local_pages=True,
+        )
+
+        for local_result in (stamped, restamped):
+            entity = local_result.entities[0]
+            event = entity.status_details.events[0]
+            matching_references = [
+                reference
+                for reference in entity.evidence_references
+                if reference.evidence_text == event.evidence_text
+            ]
+            self.assertEqual(event.page, 5)
+            self.assertEqual(event.source_document_id, "document_0001")
+            self.assertEqual(len(matching_references), 1)
+            self.assertEqual(matching_references[0].page, 5)
+            self.assertEqual(
+                matching_references[0].extraction_method,
+                "deterministic_parser",
+            )
+
+        public_payload = build_response_payload(
+            FinalUBOResult(
+                entities=restamped.entities,
+                relationships=[],
+                ubo_analysis=UBOAnalysis(
+                    target_entity=restamped.entities[0].name,
+                ),
+            ),
+            public_id_key=b"synthetic-composite-status-key",
+        )
+        ExtractionResultContract.model_validate(
+            {
+                "document_result_type": "other",
+                "other_result": {
+                    "entities": public_payload["entities"],
+                    "relationships": [],
+                },
+            }
         )
 
     def test_explicit_austrian_jurisdiction_rejects_german_registration_key(self) -> None:

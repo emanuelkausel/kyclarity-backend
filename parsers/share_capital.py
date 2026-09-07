@@ -95,6 +95,14 @@ SECTION_BREAK_REGEX = re.compile(
     r"geschaeftsanschrift|geschäftsanschrift|geschaeftszweig|geschäftszweig|rechtsform|firma|information der)\b",
     re.I,
 )
+CONTRIBUTION_TABLE_SECTION_BOUNDARY_PATTERN = re.compile(
+    r"^[|;:\s]*(?:\d+\s+)?(?:GESCH[AÄ]FTSF[UÜ]HRER(?:/IN)?|"
+    r"GESCHAEFTSFUEHRER(?:/IN)?|VERWALTUNGSRAT|REVISIONSSTELLE|"
+    r"ABSCHLUSSPR[UÜ]FER(?:/IN)?|MASSEVERWALTER(?:/IN)?|"
+    r"INSOLVENZVERWALTER(?:/IN)?|STELLVERTRETER(?:/IN)?|PROKURIST(?:/IN)?|"
+    r"VERTRETUNGSBEFUGNIS|ZWECK|RECHTSFORM|SITZ|FIRMA)\b",
+    re.I,
+)
 LEGAL_FORMISH_TOKEN_REGEX = re.compile(
     r"\b(?:\w*gmb[a-z]{0,4}|\w*gesmb[a-z]{0,4}|mbh[a-z]{0,3}|ag|kg|og|llc|ltd|limited|inc|corp(?:oration)?|holding|stiftung)\b",
     re.I,
@@ -821,6 +829,85 @@ def _has_subscribed_then_paid_columns(value: str) -> bool:
     )
 
 
+def _reconcile_fully_paid_table_from_totals(
+    contributions: list[RawShareholderEntry],
+    *,
+    table_start_index: int | None,
+    total_line: str,
+    total_page: int | None,
+    total_source_file: str | None,
+    total_source_document_id: str | None,
+    subscribed_then_paid_columns: bool,
+) -> None:
+    """Fill missing paid cells only when explicit table totals prove equality.
+
+    OCR can preserve both ordered total columns while interleaving row-level
+    paid cells with dotted leaders or short recognition debris. If the trusted
+    header establishes subscribed-before-paid order, both total cells are
+    explicit and equal, and the parsed subscriptions reconcile to that total,
+    every non-negative row must be fully paid because paid amounts may never
+    exceed their subscriptions. No allocation is inferred when any invariant
+    is missing or contradictory.
+    """
+
+    if table_start_index is None or not subscribed_then_paid_columns:
+        return
+    total_cells = _currency_bound_money_cells(total_line)
+    if len(total_cells) != 2:
+        return
+    subscribed_total, paid_total = total_cells
+    if not _paid_amount_is_compatible(subscribed_total, paid_total):
+        return
+    if abs(subscribed_total.amount - paid_total.amount) > MONEY_RECONCILIATION_TOLERANCE:
+        return
+
+    table_entries = contributions[table_start_index:]
+    if not table_entries or any(entry.amount < 0 for entry in table_entries):
+        return
+    if any(
+        entry.page != total_page
+        or entry.source_file != total_source_file
+        or entry.source_document_id != total_source_document_id
+        for entry in table_entries
+    ):
+        # ``RawShareholderEntry`` exposes one evidence page. Until the public
+        # model supports multi-page evidence references, do not attribute a
+        # total from another page to an older contribution row.
+        return
+    if any(
+        entry.currency
+        and subscribed_total.currency
+        and entry.currency.upper() != subscribed_total.currency.upper()
+        for entry in table_entries
+    ):
+        return
+    subscribed_sum = sum((entry.amount for entry in table_entries), Decimal("0"))
+    if abs(subscribed_sum - subscribed_total.amount) > MONEY_RECONCILIATION_TOLERANCE:
+        return
+    if any(
+        entry.paid_amount is not None
+        and abs(entry.paid_amount - entry.amount) > MONEY_RECONCILIATION_TOLERANCE
+        for entry in table_entries
+    ):
+        return
+
+    for index in range(table_start_index, len(contributions)):
+        entry = contributions[index]
+        if entry.paid_amount is not None:
+            continue
+        contributions[index] = replace(
+            entry,
+            paid_amount=entry.amount,
+            evidence_text=normalize_whitespace(
+                f"{entry.evidence_text} {total_line}"
+            ),
+            decision_trace=(
+                *entry.decision_trace,
+                "paid_amount_from_reconciled_equal_totals",
+            ),
+        )
+
+
 def _extract_inline_contribution_rows(segment: SegmentLike) -> list[RawShareholderEntry]:
     """Recover shareholder rows from OCR pages that lost their line breaks."""
 
@@ -996,6 +1083,7 @@ def extract_shareholder_contributions_details(segments: Sequence[SegmentLike]) -
     contributions: list[RawShareholderEntry] = []
     header_seen = False
     subscribed_then_paid_columns = False
+    current_table_start_index: int | None = None
     current_holder: dict[str, Any] | None = None
     previous_document_scope: tuple[str | None, str | None] | None = None
     historical_document_scopes: set[tuple[str | None, str | None]] = set()
@@ -1012,6 +1100,7 @@ def extract_shareholder_contributions_details(segments: Sequence[SegmentLike]) -
             # from the next document in the dossier.
             header_seen = False
             subscribed_then_paid_columns = False
+            current_table_start_index = None
             current_holder = None
         previous_document_scope = document_scope
         lines = [normalize_whitespace(line) for line in segment.text.splitlines() if normalize_whitespace(line)]
@@ -1024,6 +1113,7 @@ def extract_shareholder_contributions_details(segments: Sequence[SegmentLike]) -
                 historical_document_scopes.add(document_scope)
                 header_seen = False
                 subscribed_then_paid_columns = False
+                current_table_start_index = None
                 current_holder = None
                 break
             if is_administrative_line(line):
@@ -1031,18 +1121,47 @@ def extract_shareholder_contributions_details(segments: Sequence[SegmentLike]) -
                 # and historical rows must not consume a dangling holder.
                 header_seen = False
                 subscribed_then_paid_columns = False
+                current_table_start_index = None
                 current_holder = None
                 continue
             if looks_like_contribution_header(line):
                 header_seen = True
                 subscribed_then_paid_columns = _has_subscribed_then_paid_columns(line)
+                current_table_start_index = len(contributions)
+                current_holder = None
+                continue
+            if header_seen and CONTRIBUTION_TABLE_SECTION_BOUNDARY_PATTERN.match(line):
+                # A later sum belongs to its own section once the contribution
+                # grid has entered management or another register block.
+                header_seen = False
+                subscribed_then_paid_columns = False
+                current_table_start_index = None
                 current_holder = None
                 continue
             if looks_like_capital_line(line):
+                if header_seen:
+                    header_seen = False
+                    subscribed_then_paid_columns = False
+                    current_table_start_index = None
+                    current_holder = None
                 continue
             if is_total_line(line):
+                _reconcile_fully_paid_table_from_totals(
+                    contributions,
+                    table_start_index=current_table_start_index,
+                    total_line=line,
+                    total_page=segment.page,
+                    total_source_file=segment.source_file,
+                    total_source_document_id=getattr(
+                        segment,
+                        "source_document_id",
+                        None,
+                    ),
+                    subscribed_then_paid_columns=subscribed_then_paid_columns,
+                )
                 header_seen = False
                 subscribed_then_paid_columns = False
+                current_table_start_index = None
                 current_holder = None
                 continue
             parsed_amounts = parse_contribution_line_amounts(

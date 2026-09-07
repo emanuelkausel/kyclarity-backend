@@ -103,7 +103,7 @@ FORCE_REPROCESS_HEADER = "X-Force-Reprocess"
 # be replayed with older identity or UBO semantics. The HTTP envelope remains
 # backward compatible; this only prevents unsafe idempotent reuse across the
 # correctness/privacy migration.
-CURRENT_RESULT_VERSION = os.getenv("CURRENT_RESULT_VERSION", "2026-09-correctness-v2").strip() or "2026-09-correctness-v2"
+CURRENT_RESULT_VERSION = os.getenv("CURRENT_RESULT_VERSION", "2026-09-correctness-v3").strip() or "2026-09-correctness-v3"
 CURRENT_EXTRACTOR_VERSION = os.getenv("CURRENT_EXTRACTOR_VERSION", CURRENT_RESULT_VERSION).strip() or CURRENT_RESULT_VERSION
 CURRENT_RESPONSE_SCHEMA_VERSION = os.getenv("CURRENT_RESPONSE_SCHEMA_VERSION", CURRENT_RESULT_VERSION).strip() or CURRENT_RESULT_VERSION
 CURRENT_PIPELINE_VERSION = os.getenv("CURRENT_PIPELINE_VERSION", CURRENT_RESULT_VERSION).strip() or CURRENT_RESULT_VERSION

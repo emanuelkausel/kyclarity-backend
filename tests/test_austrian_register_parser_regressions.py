@@ -311,6 +311,52 @@ class AustrianRegisterParserRegressions(unittest.TestCase):
             )
         )
 
+    def test_liechtenstein_grid_seat_is_bound_to_the_subject_company(self):
+        segment = synthetic_segment(
+            "ÖFFENTLICHKEITSREGISTER LIECHTENSTEIN\n"
+            "Registernummer | Rechtsnatur | Eintragung\n"
+            "FL-0000.111.222-3 | Gesellschaft mit beschränkter Haftung | 01.03.2030\n"
+            "Firma | Sitz\n"
+            "| Nordlicht Energie Synthetic GmbH | Beispielort |"
+        )
+
+        seat = parse_registered_seat(
+            [segment],
+            subject_name="Nordlicht Energie Synthetic GmbH",
+        )
+
+        self.assertIsNotNone(seat)
+        self.assertEqual(seat["seat"], "Beispielort")
+        self.assertIsNone(
+            parse_registered_seat(
+                [segment],
+                subject_name="Andere Synthetic GmbH",
+            )
+        )
+
+    def test_liechtenstein_grid_seat_ignores_terminal_numeric_cell_reference(self):
+        segment = synthetic_segment(
+            "ÖFFENTLICHKEITSREGISTER LIECHTENSTEIN\n"
+            "Registernummer | Rechtsnatur | Eintragung\n"
+            "FL-0000.111.222-3 | Gesellschaft mit beschränkter Haftung | 01.03.2030\n"
+            "Firma | Sitz\n"
+            "| Meridian 2 Logistics Synthetic GmbH 7 | Musterort |"
+        )
+
+        seat = parse_registered_seat(
+            [segment],
+            subject_name="Meridian 2 Logistics Synthetic GmbH",
+        )
+
+        self.assertIsNotNone(seat)
+        self.assertEqual(seat["seat"], "Musterort")
+        self.assertIsNone(
+            parse_registered_seat(
+                [segment],
+                subject_name="Andere Synthetic GmbH",
+            )
+        )
+
     def test_preceding_court_decisions_bind_once_to_their_local_status_event(self):
         segment = synthetic_segment(
             "FN 123456 a\n"
@@ -334,6 +380,28 @@ class AustrianRegisterParserRegressions(unittest.TestCase):
         )
         self.assertEqual(dates_by_status["bankruptcy"], "2030-03-20")
         self.assertIsNone(dates_by_status["dissolved"])
+
+    def test_court_named_decisions_are_status_block_boundaries(self):
+        segment = synthetic_segment(
+            "FN 123456 a\n"
+            "FIRMA\n"
+            "1 Synthetic Status Target GmbH\n"
+            "INSOLVENZ\n"
+            "41 Beschluss des synthetischen Handelsgerichts vom 10.02.2030\n"
+            "Eröffnung des Sanierungsverfahrens\n"
+            "ohne Eigenverwaltung\n"
+            "42 Beschluss des synthetischen Handelsgerichts vom 20.03.2030\n"
+            "Änderung der Bezeichnung von Sanierungs- in Konkursverfahren"
+        )
+
+        statuses = parse_company_status_details([segment])
+        dates_by_status = {item["status"]: item["event_date"] for item in statuses}
+
+        self.assertEqual(
+            dates_by_status["restructuring_without_self_administration"],
+            "2030-02-10",
+        )
+        self.assertEqual(dates_by_status["bankruptcy"], "2030-03-20")
 
     def test_public_status_event_dates_are_normalized_before_contract_validation(self):
         company = Entity(
@@ -535,6 +603,23 @@ class AustrianRegisterParserRegressions(unittest.TestCase):
 
         document_class, reasons = classify_document_structure(
             filename="synthetic-formation-deed.pdf",
+            pipeline="text",
+            segments=[segment],
+            visual_pages=[],
+        )
+
+        self.assertEqual(document_class, "formation_deed")
+        self.assertIn("formation-deed terminology detected", reasons)
+
+    def test_decomposed_unicode_formation_filename_is_classified_as_deed(self):
+        segment = synthetic_segment(
+            "FIRMENBUCH\n"
+            "FIRMA\nSynthetic Formation Target GmbH\n"
+            "RECHTSFORM\nGesellschaft mit beschränkter Haftung"
+        )
+
+        document_class, reasons = classify_document_structure(
+            filename="synthetic Errichtungserkla\u0308rung vom 01.02.2030.pdf",
             pipeline="text",
             segments=[segment],
             visual_pages=[],

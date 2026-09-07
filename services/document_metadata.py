@@ -16,6 +16,9 @@ from config.runtime import DOCUMENT_FRESHNESS_MAX_AGE_DAYS, DocumentSegment
 
 
 _DATE_TOKEN = r"(?P<date>\d{1,2}[./-]\d{1,2}[./-]\d{4}|\d{4}-\d{2}-\d{2})"
+_DATE_VALUE_PATTERN = re.compile(
+    r"\b(?:\d{1,2}[./-]\d{1,2}[./-]\d{4}|\d{4}-\d{2}-\d{2})\b"
+)
 
 _AS_OF_PATTERNS = (
     re.compile(
@@ -62,6 +65,20 @@ _REGISTRATION_DATE_SCOPE_BOUNDARY = re.compile(
     r"gescha(?:e|)ftsf(?:ue|u)hrer(?:/in)?|personen|gesellschafter(?:/in)?|revisionsstelle|"
     r"abschlusspr(?:ue|u)fer(?:/in)?|organe?|vertretung|zeichnungsberechtigte|shareholders?|"
     r"management|directors?)\b",
+)
+
+_LIECHTENSTEIN_REGISTER_MARKER = re.compile(
+    r"\b(?:liechtenstein|oeffentlichkeitsregister)\b|\bFL[-\s]?\d",
+    re.IGNORECASE,
+)
+_LIECHTENSTEIN_EXTRACT_FOOTER_DATE = re.compile(
+    rf"{_DATE_TOKEN}[^\n\r]{{0,120}}\bauszug\b"
+    rf"[^\n\r]{{0,100}}\bhandelsregister\b",
+    re.IGNORECASE,
+)
+_LIECHTENSTEIN_SUBJECT_HEADER_BOUNDARY = re.compile(
+    r"\b(?:firma|sitz|adresse|anschrift|zweck|angaben\s+zur\s+verwaltung)\b",
+    re.IGNORECASE,
 )
 
 _FORMATION_DATE_PATTERNS = (
@@ -118,6 +135,38 @@ def _first_labeled_date(text: str, patterns: Iterable[re.Pattern[str]]) -> date 
             parsed = _parse_date_token(match.group("date"))
             if parsed is not None:
                 return parsed
+    return None
+
+
+def _liechtenstein_registration_date(text: str) -> date | None:
+    """Read the company date only from the LI subject-header table."""
+
+    lines = [re.sub(r"\s+", " ", line).strip() for line in text.splitlines() if line.strip()]
+    for index, header in enumerate(lines):
+        if not (
+            re.search(r"\bregisternummer\b", header, re.IGNORECASE)
+            and re.search(r"\beintragung\b", header, re.IGNORECASE)
+        ):
+            continue
+
+        row_lines: list[str] = []
+        for row in lines[index + 1 : index + 5]:
+            if row_lines and _LIECHTENSTEIN_SUBJECT_HEADER_BOUNDARY.search(row):
+                break
+            row_lines.append(row)
+        row_text = "\n".join(row_lines)
+        if not re.search(r"\bFL[-\s]?\d", row_text, re.IGNORECASE):
+            continue
+
+        parsed_dates = {
+            parsed
+            for match in _DATE_VALUE_PATTERN.finditer(row_text)
+            if (parsed := _parse_date_token(match.group(0))) is not None
+        }
+        # Multiple dates in the bounded row are still ambiguous; do not pick
+        # one merely by position when the PDF has lost its column structure.
+        if len(parsed_dates) == 1:
+            return next(iter(parsed_dates))
     return None
 
 
@@ -193,8 +242,14 @@ def build_document_metadata(
     document_kind = _DOCUMENT_KIND_BY_CLASS.get(normalized_class, normalized_class or "other")
     text = _document_text(segments)
     is_historical = document_kind == "formation_deed"
+    is_liechtenstein_register = bool(_LIECHTENSTEIN_REGISTER_MARKER.search(text))
 
     issued_at = _first_labeled_date(text, _ISSUED_AT_PATTERNS)
+    if issued_at is None and is_liechtenstein_register:
+        # LI exports place the issue date before their extract footer instead
+        # of after an ``Auszug vom`` label. Keep the fallback tied to that same
+        # physical footer line so unrelated person/role dates cannot qualify.
+        issued_at = _first_labeled_date(text, (_LIECHTENSTEIN_EXTRACT_FOOTER_DATE,))
     as_of_date = _first_labeled_date(text, _AS_OF_PATTERNS)
     registration_boundary = _REGISTRATION_DATE_SCOPE_BOUNDARY.search(text)
     registration_scope = (
@@ -209,6 +264,8 @@ def build_document_metadata(
         registration_scope,
         _REGISTRATION_DATE_PATTERNS,
     )
+    if registration_date is None and is_liechtenstein_register:
+        registration_date = _liechtenstein_registration_date(registration_scope)
 
     if is_historical:
         deed_date = (

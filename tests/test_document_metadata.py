@@ -110,6 +110,28 @@ class DocumentMetadataTests(unittest.TestCase):
         self.assertEqual(metadata["registration_date"], "2025-08-18")
         self.assertEqual(metadata["source_label"], "Liechtenstein public register excerpt")
 
+    def test_liechtenstein_table_and_footer_dates_remain_layout_bound(self) -> None:
+        metadata = build_document_metadata(
+            document_class="corporate_register_excerpt",
+            segments=[
+                _segment(
+                    "ÖFFENTLICHKEITSREGISTER LIECHTENSTEIN\n"
+                    "Registernummer | Rechtsnatur | Eintragung\n"
+                    "FL-0000.111.222-3 | Gesellschaft mit beschränkter Haftung | 01.03.2030\n"
+                    "Firma | Sitz\n"
+                    "| Nordlicht Energie Synthetic GmbH | Beispielort |\n"
+                    "ANGABEN ZUR VERWALTUNG\n"
+                    "Eintragung: 02.03.2030\n"
+                    "05.03.2030 | Auszug aus dem Handelsregister Liechtenstein"
+                )
+            ],
+            today=date(2030, 3, 6),
+        )
+
+        self.assertEqual(metadata["issued_at"], "2030-03-05")
+        self.assertEqual(metadata["as_of_date"], "2030-03-05")
+        self.assertEqual(metadata["registration_date"], "2030-03-01")
+
     def test_management_row_registration_date_does_not_become_document_metadata(self) -> None:
         metadata = build_document_metadata(
             document_class="corporate_register_excerpt",

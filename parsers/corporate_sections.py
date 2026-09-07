@@ -13,6 +13,7 @@ from dataclasses import dataclass, replace
 from decimal import Decimal, ROUND_HALF_UP
 from difflib import SequenceMatcher
 import re
+import unicodedata
 from typing import Protocol, Sequence
 
 from config.jurisdictions import detect_legal_form, normalize_person_display_name
@@ -205,7 +206,11 @@ _CLAIM_COMPANY_PREFIX = re.compile(
 
 
 def _compact(text: str | None) -> str:
-    return re.sub(r"\s+", " ", text or "").strip()
+    # macOS commonly exposes filenames in decomposed Unicode form. Normalize
+    # before matching so the same deed title is classified identically whether
+    # its umlaut is represented as one code point or a base letter plus mark.
+    normalized = unicodedata.normalize("NFC", text or "")
+    return re.sub(r"\s+", " ", normalized).strip()
 
 
 def _transliterate(text: str | None) -> str:

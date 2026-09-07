@@ -13,7 +13,7 @@ import unittest
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from config.runtime import UploadedFilePayload
+from config.runtime import UploadedFilePayload, registry_job_id_ctx
 from services.job_execution import (
     JobExecutionFailure,
     JobExecutionTimeout,
@@ -26,6 +26,10 @@ PRIVATE_MARKER = "SYNTHETIC-PRIVATE-CHILD-CANARY"
 
 def _successful_extractor(_payloads):
     return {"document_result_type": "other", "other_result": {"entities": []}}
+
+
+def _registry_context_extractor(_payloads):
+    return {"registry_job_id": registry_job_id_ctx.get()}
 
 
 def _private_failure_extractor(_payloads):
@@ -87,6 +91,21 @@ class JobExecutionProcessTests(unittest.IsolatedAsyncioTestCase):
         )
 
         self.assertEqual(result["document_result_type"], "other")
+
+    async def test_spawn_child_receives_registry_job_context(self) -> None:
+        registry_token = registry_job_id_ctx.set("synthetic-registry-job")
+        try:
+            result = await execute_job_extraction(
+                [UploadedFilePayload("synthetic.txt", "text/plain", b"synthetic")],
+                timeout_seconds=10,
+                request_id="synthetic-request",
+                extractor=_registry_context_extractor,
+                process_context=self.process_context,
+            )
+        finally:
+            registry_job_id_ctx.reset(registry_token)
+
+        self.assertEqual(result["registry_job_id"], "synthetic-registry-job")
 
     async def test_child_failure_crosses_boundary_only_as_safe_projection(self) -> None:
         with self.assertRaises(JobExecutionFailure) as raised:

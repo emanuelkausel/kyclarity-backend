@@ -23,6 +23,7 @@ from config.runtime import (
     JOB_CHILD_TERMINATE_GRACE_SECONDS,
     JOB_PROCESSING_TIMEOUT_SECONDS,
     UploadedFilePayload,
+    registry_job_id_ctx,
     request_id_ctx,
 )
 from domain.logging_utils import project_public_job_error
@@ -130,11 +131,15 @@ def _extraction_child_main(
     result_connection: Connection,
     file_payloads: list[UploadedFilePayload],
     request_id: str,
+    registry_job_id: str,
     extractor: ExtractionCallable | None,
 ) -> None:
     """Execute extraction and send only a closed result message to the parent."""
 
     request_token = request_id_ctx.set(request_id)
+    # Spawned processes start with fresh ContextVars. Propagate the internal job
+    # identifier explicitly so registry idempotency remains scoped to this job.
+    registry_job_token = registry_job_id_ctx.set(registry_job_id)
     owns_process_group = False
     try:
         if hasattr(os, "setsid"):
@@ -159,6 +164,7 @@ def _extraction_child_main(
         pass
     finally:
         clear_uploaded_file_payloads(file_payloads)
+        registry_job_id_ctx.reset(registry_job_token)
         request_id_ctx.reset(request_token)
         result_connection.close()
 
@@ -268,6 +274,7 @@ async def execute_job_extraction(
             send_connection,
             file_payloads,
             str(request_id or request_id_ctx.get()),
+            str(registry_job_id_ctx.get()),
             extractor,
         ),
         name="kyclarity-extraction",

@@ -15,7 +15,15 @@ from typing import Any
 
 from pydantic import BaseModel
 
-from config.runtime import EXTRACTION_CACHE_MAX_ENTRIES, EXTRACTION_CACHE_TTL_SECONDS
+from config.runtime import (
+    CURRENT_EXTRACTOR_VERSION,
+    CURRENT_PIPELINE_VERSION,
+    CURRENT_POSTPROCESS_VERSION,
+    CURRENT_RESPONSE_SCHEMA_VERSION,
+    CURRENT_RESULT_VERSION,
+    EXTRACTION_CACHE_MAX_ENTRIES,
+    EXTRACTION_CACHE_TTL_SECONDS,
+)
 from domain.logging_utils import log_event
 
 extraction_result_cache: dict[str, dict[str, Any]] = {}
@@ -71,7 +79,21 @@ def normalize_cache_payload(value: Any) -> Any:
 def build_extraction_cache_key(*, cache_scope: str, schema_name: str, input_payload: Any) -> str:
     normalized = normalize_cache_payload(input_payload)
     fingerprint = json.dumps(normalized, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(f"{cache_scope}:{schema_name}:{fingerprint}".encode("utf-8")).hexdigest()
+    # A cache hit must never cross a semantic deployment boundary even when
+    # the prompt input itself is byte-identical. These values also guard
+    # deployments that override one version independently of the result label.
+    runtime_fingerprint = ":".join(
+        (
+            CURRENT_RESULT_VERSION,
+            CURRENT_EXTRACTOR_VERSION,
+            CURRENT_RESPONSE_SCHEMA_VERSION,
+            CURRENT_PIPELINE_VERSION,
+            CURRENT_POSTPROCESS_VERSION,
+        )
+    )
+    return hashlib.sha256(
+        f"{runtime_fingerprint}:{cache_scope}:{schema_name}:{fingerprint}".encode("utf-8")
+    ).hexdigest()
 
 
 def get_cached_extraction_result(cache_key: str, schema: type[BaseModel]) -> BaseModel | None:
