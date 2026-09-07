@@ -1245,6 +1245,7 @@ class CorporateExtractionResultContract(_PublicContractModel):
             target_registry_check = self.targets[0].registry_check
             if (
                 is_globally_unambiguous
+                and target_registry_check is not None
                 and self.registry_check != target_registry_check
             ):
                 raise ValueError(

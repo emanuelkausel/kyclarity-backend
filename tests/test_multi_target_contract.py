@@ -186,10 +186,6 @@ class MultiTargetContractTests(unittest.IsolatedAsyncioTestCase):
             "automatic_check_disabled",
         )
 
-        global_only = deepcopy(corporate)
-        global_only["targets"][0]["registry_check"] = None
-        with self.assertRaisesRegex(ValidationError, "must mirror"):
-            CorporateExtractionResultContract.model_validate(global_only)
 
 
 if __name__ == "__main__":
