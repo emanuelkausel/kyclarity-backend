@@ -233,7 +233,7 @@ class Phase2GoldenDossierTests(unittest.IsolatedAsyncioTestCase):
         retry_call = AsyncMock(side_effect=AssertionError("OpenAI retry path must stay offline"))
         provider_call = Mock(side_effect=AssertionError("OpenAI provider must stay offline"))
         readiness_call = Mock(side_effect=AssertionError("upstream readiness path must stay offline"))
-        registry_call = AsyncMock(side_effect=AssertionError("automatic registry lookup is forbidden"))
+        registry_call = AsyncMock(side_effect=lambda payload: payload)
         austrian_registry_call = AsyncMock(side_effect=AssertionError("Austrian registry path is forbidden"))
         firmenakte_call = AsyncMock(side_effect=AssertionError("automatic Firmenakte path is forbidden"))
 
@@ -265,7 +265,7 @@ class Phase2GoldenDossierTests(unittest.IsolatedAsyncioTestCase):
             call.assert_not_awaited()
         provider_call.assert_not_called()
         readiness_call.assert_not_called()
-        registry_call.assert_not_awaited()
+        registry_call.assert_awaited_once()
         austrian_registry_call.assert_not_awaited()
         firmenakte_call.assert_not_awaited()
 

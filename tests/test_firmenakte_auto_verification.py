@@ -51,6 +51,64 @@ def client_for(handler):
     return FirmenakteClient(api_key="fake-key", http_client=http_client, clock=lambda: NOW), http_client
 
 
+def target_batch_payload(
+    targets: list[tuple[str, str, str, str, list[str]]],
+    *,
+    processing_errors_by_document: dict[str, list[dict]] | None = None,
+) -> dict:
+    """Build a private-free dossier with complete target-local graph inputs."""
+
+    processing_errors_by_document = processing_errors_by_document or {}
+    target_entries = []
+    document_ids: list[str] = []
+    for local_id, scope_id, name, registration_number, source_document_ids in targets:
+        document_ids.extend(source_document_ids)
+        entity = {
+            "id": local_id,
+            "type": "company",
+            "name": name,
+            "registration_number": registration_number,
+            "legal_form": "GmbH",
+            "jurisdiction": "AT",
+            "address": "Wien",
+            "source_document_id": source_document_ids[0],
+        }
+        target_entries.append(
+            {
+                "target_entity_id": local_id,
+                "target_scope_id": scope_id,
+                "source_document_ids": list(source_document_ids),
+                "entities": [entity],
+                "relationships": [],
+                "graph": {
+                    "target_entity_id": local_id,
+                    "target_resolution_status": "resolved",
+                },
+                "ubo_analysis": {"unresolved_ambiguities": []},
+                "quality": {
+                    "evidence_coverage": "complete",
+                    "degraded_mode": False,
+                    "ambiguity_flags": [],
+                },
+                "result_status": "complete",
+            }
+        )
+    stable_document_ids = list(dict.fromkeys(document_ids))
+    return {
+        "targets": target_entries,
+        "documents": [
+            {
+                "source_document_id": document_id,
+                "processing_errors": processing_errors_by_document.get(document_id, []),
+            }
+            for document_id in stable_document_ids
+        ],
+        "dossier": {
+            "unresolved_source_document_ids": [],
+        },
+    }
+
+
 class AutomaticFirmenakteVerificationTests(unittest.TestCase):
     @staticmethod
     def corporate_payload(
@@ -736,6 +794,96 @@ class AutomaticFirmenakteVerificationTests(unittest.TestCase):
         self.assertEqual(calls, 1)
         self.assertEqual(first["registry_check"], second["registry_check"])
 
+    def test_completed_marker_rebinds_current_scope_and_secondary_facts(self):
+        calls = 0
+        state: dict[str, object] = {}
+
+        class Store:
+            def get(self, key: str):
+                return state.get(key)
+
+            def set_with_ttl(self, key: str, value: object, ttl_seconds: float) -> None:
+                state[key] = value
+
+        def handler(_request: httpx.Request) -> httpx.Response:
+            nonlocal calls
+            calls += 1
+            return httpx.Response(
+                200,
+                headers={"content-type": "application/json"},
+                json=company(),
+            )
+
+        source_document_id = "document-synthetic-marker"
+        initial_payload = self.corporate_payload(
+            registration_number="FN 123456 a",
+            source_document_id=source_document_id,
+        )
+        replay_payload = target_batch_payload(
+            [
+                (
+                    "company-1",
+                    f"{source_document_id}::company-1",
+                    "Fictional Alpine GmbH",
+                    "FN 123456 a",
+                    [source_document_id],
+                )
+            ]
+        )
+        replay_payload["targets"][0]["entities"][0].update(
+            address="Graz",
+            status="inactive",
+        )
+
+        client, http_client = client_for(handler)
+        token = registry_job_id_ctx.set("synthetic-marker-rebind-job")
+        try:
+            with patch(
+                "services.registry.reconciliation.ENABLE_AT_REGISTRY_AUTO_ENRICHMENT",
+                True,
+            ), patch(
+                "services.registry.reconciliation.ENABLE_AT_REGISTRY_CHECK",
+                True,
+            ), patch(
+                "services.registry.reconciliation.ENABLE_FIRMENAKTE_PROVIDER",
+                True,
+            ), patch(
+                "services.registry.reconciliation.AT_REGISTRY_PROVIDER",
+                "firmenakte",
+            ), patch(
+                "services.registry.reconciliation.get_runtime_state_store",
+                return_value=Store(),
+            ):
+                initial = asyncio.run(
+                    maybe_attach_registry_check(initial_payload, firmenakte_client=client)
+                )
+                replay = asyncio.run(
+                    maybe_attach_registry_check(replay_payload, firmenakte_client=client)
+                )
+        finally:
+            registry_job_id_ctx.reset(token)
+            asyncio.run(http_client.aclose())
+
+        self.assertEqual(calls, 1)
+        self.assertEqual(initial["registry_check"]["target_entity_id"], "company-1")
+        replay_check = replay["targets"][0]["registry_check"]
+        self.assertEqual(
+            replay_check["target_entity_id"],
+            f"{source_document_id}::company-1",
+        )
+        self.assertEqual(
+            replay_check["requested_target_entity_id"],
+            f"{source_document_id}::company-1",
+        )
+        self.assertEqual(replay_check["extracted_facts"]["status"], "inactive")
+        status_comparison = next(
+            comparison
+            for comparison in replay_check["field_comparisons"]
+            if comparison["field_name"] == "status"
+        )
+        self.assertEqual(status_comparison["extracted_value"], "inactive")
+        self.assertEqual(status_comparison["status"], "mismatch")
+
     def test_started_provider_exception_keeps_scope_count_and_cached_safe_result(self):
         sensitive_marker = "PRIVATE-PROVIDER-MESSAGE-MUST-NOT-ESCAPE"
         calls = 0
@@ -857,6 +1005,228 @@ class AutomaticFirmenakteVerificationTests(unittest.TestCase):
         self.assertEqual(replay_result["scope_binding_status"], "server_bound")
         RegistryCheckResult.model_validate(replay_result)
         self.assertNotIn(sensitive_marker, json.dumps(replay_result))
+
+    def test_target_batch_checks_each_target_without_following_upstream_companies(self):
+        requests: list[str] = []
+        payload = target_batch_payload(
+            [
+                (
+                    "company-alpha",
+                    "document-alpha::company-alpha",
+                    "Synthetic Alpha GmbH",
+                    "FN 111111 a",
+                    ["document-alpha"],
+                ),
+                (
+                    "company-beta",
+                    "document-beta::company-beta",
+                    "Synthetic Beta GmbH",
+                    "FN 222222 b",
+                    ["document-beta"],
+                ),
+            ]
+        )
+        payload["targets"][0]["entities"].append(
+            {
+                "id": "upstream-company",
+                "type": "company",
+                "name": "Synthetic Upstream GmbH",
+                "registration_number": "FN 999999 z",
+                "legal_form": "GmbH",
+                "jurisdiction": "AT",
+                "address": "Wien",
+                "source_document_id": "document-alpha",
+            }
+        )
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            requests.append(request.url.path)
+            response_by_fnr = {
+                "111111a": company(fnr="111111a", name="Synthetic Alpha GmbH"),
+                "222222b": company(fnr="222222b", name="Synthetic Beta GmbH"),
+            }
+            return httpx.Response(
+                200,
+                headers={"content-type": "application/json"},
+                json=response_by_fnr[request.url.path.rsplit("/", 1)[-1]],
+            )
+
+        client, http_client = client_for(handler)
+        try:
+            with patch(
+                "services.registry.reconciliation.ENABLE_AT_REGISTRY_AUTO_ENRICHMENT", True
+            ), patch(
+                "services.registry.reconciliation.ENABLE_AT_REGISTRY_CHECK", True
+            ), patch(
+                "services.registry.reconciliation.ENABLE_FIRMENAKTE_PROVIDER", True
+            ), patch(
+                "services.registry.reconciliation.AT_REGISTRY_PROVIDER", "firmenakte"
+            ):
+                result_payload = asyncio.run(
+                    maybe_attach_registry_check(payload, firmenakte_client=client)
+                )
+        finally:
+            asyncio.run(http_client.aclose())
+
+        self.assertCountEqual(
+            requests,
+            ["/api/v1/businesses/111111a", "/api/v1/businesses/222222b"],
+        )
+        self.assertNotIn("/api/v1/businesses/999999z", requests)
+        self.assertNotIn("registry_check", result_payload)
+        for target in result_payload["targets"]:
+            check = target["registry_check"]
+            self.assertEqual(check["target_entity_id"], target["target_scope_id"])
+            self.assertEqual(check["source_document_id"], target["source_document_ids"][0])
+            self.assertEqual(check["scope_binding_status"], "server_bound")
+            self.assertTrue(check["automatic_verification_attempted"])
+            RegistryCheckResult.model_validate(check)
+
+    def test_target_batch_deduplicates_fnr_and_rebinds_each_target_scope(self):
+        calls = 0
+        payload = target_batch_payload(
+            [
+                (
+                    "company-one",
+                    "document-one::company-one",
+                    "Synthetic Shared GmbH",
+                    "FN 333333 c",
+                    ["document-one"],
+                ),
+                (
+                    "company-two",
+                    "document-two::company-two",
+                    "Synthetic Shared GmbH",
+                    "333333c",
+                    ["document-two"],
+                ),
+            ]
+        )
+
+        def handler(_request: httpx.Request) -> httpx.Response:
+            nonlocal calls
+            calls += 1
+            return httpx.Response(
+                200,
+                headers={"content-type": "application/json"},
+                json=company(fnr="333333c", name="Synthetic Shared GmbH"),
+            )
+
+        client, http_client = client_for(handler)
+        try:
+            with patch(
+                "services.registry.reconciliation.ENABLE_AT_REGISTRY_AUTO_ENRICHMENT", True
+            ), patch(
+                "services.registry.reconciliation.ENABLE_AT_REGISTRY_CHECK", True
+            ), patch(
+                "services.registry.reconciliation.ENABLE_FIRMENAKTE_PROVIDER", True
+            ), patch(
+                "services.registry.reconciliation.AT_REGISTRY_PROVIDER", "firmenakte"
+            ):
+                result_payload = asyncio.run(
+                    maybe_attach_registry_check(payload, firmenakte_client=client)
+                )
+        finally:
+            asyncio.run(http_client.aclose())
+
+        self.assertEqual(calls, 1)
+        first, second = result_payload["targets"]
+        self.assertEqual(first["registry_check"]["target_entity_id"], first["target_scope_id"])
+        self.assertEqual(second["registry_check"]["target_entity_id"], second["target_scope_id"])
+        self.assertEqual(first["registry_check"]["source_document_id"], "document-one")
+        self.assertEqual(second["registry_check"]["source_document_id"], "document-two")
+        self.assertEqual(first["registry_check"]["provider_request_count"], 1)
+        self.assertEqual(second["registry_check"]["provider_request_count"], 1)
+
+    def test_target_batch_isolates_document_failure_and_mirrors_single_target(self):
+        payload = target_batch_payload(
+            [
+                (
+                    "company-ready",
+                    "document-ready::company-ready",
+                    "Synthetic Ready GmbH",
+                    "FN 444444 d",
+                    ["document-ready"],
+                ),
+                (
+                    "company-failed",
+                    "document-failed::company-failed",
+                    "Synthetic Failed GmbH",
+                    "FN 555555 e",
+                    ["document-failed"],
+                ),
+                (
+                    "company-foreign",
+                    "document-foreign::company-foreign",
+                    "Synthetic Foreign GmbH",
+                    "DE-SYNTHETIC",
+                    ["document-foreign"],
+                ),
+            ],
+            processing_errors_by_document={
+                "document-failed": [{"type": "synthetic_processing_error"}]
+            },
+        )
+        payload["targets"][2]["entities"][0]["jurisdiction"] = "DE"
+        calls = 0
+
+        def handler(_request: httpx.Request) -> httpx.Response:
+            nonlocal calls
+            calls += 1
+            return httpx.Response(
+                200,
+                headers={"content-type": "application/json"},
+                json=company(fnr="444444d", name="Synthetic Ready GmbH"),
+            )
+
+        client, http_client = client_for(handler)
+        try:
+            with patch(
+                "services.registry.reconciliation.ENABLE_AT_REGISTRY_AUTO_ENRICHMENT", True
+            ), patch(
+                "services.registry.reconciliation.ENABLE_AT_REGISTRY_CHECK", True
+            ), patch(
+                "services.registry.reconciliation.ENABLE_FIRMENAKTE_PROVIDER", True
+            ), patch(
+                "services.registry.reconciliation.AT_REGISTRY_PROVIDER", "firmenakte"
+            ):
+                result_payload = asyncio.run(
+                    maybe_attach_registry_check(payload, firmenakte_client=client)
+                )
+        finally:
+            asyncio.run(http_client.aclose())
+
+        self.assertEqual(calls, 1)
+        self.assertTrue(
+            result_payload["targets"][0]["registry_check"]["automatic_verification_attempted"]
+        )
+        failed_check = result_payload["targets"][1]["registry_check"]
+        self.assertFalse(failed_check["automatic_verification_attempted"])
+        self.assertEqual(failed_check["resolution_reason"], "extraction_incomplete")
+        foreign_check = result_payload["targets"][2]["registry_check"]
+        self.assertFalse(foreign_check["automatic_verification_attempted"])
+        self.assertEqual(foreign_check["resolution_reason"], "target_not_austrian")
+
+        single_payload = target_batch_payload(
+            [
+                (
+                    "company-single",
+                    "document-single::company-single",
+                    "Synthetic Single GmbH",
+                    "FN 666666 f",
+                    ["document-current", "document-history"],
+                )
+            ]
+        )
+        with patch(
+            "services.registry.reconciliation.ENABLE_AT_REGISTRY_AUTO_ENRICHMENT", False
+        ):
+            single_result = asyncio.run(maybe_attach_registry_check(single_payload))
+        target_check = single_result["targets"][0]["registry_check"]
+        self.assertEqual(single_result["registry_check"], target_check)
+        self.assertIsNone(target_check["source_document_id"])
+        self.assertEqual(target_check["target_entity_id"], "document-single::company-single")
+        self.assertEqual(target_check["resolution_reason"], "automatic_check_disabled")
 
 
 if __name__ == "__main__":

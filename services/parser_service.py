@@ -568,7 +568,14 @@ AUSTRIAN_PERSON_REGISTRY_FN = re.compile(
     r"\b(?:FN|EN)\s*(?P<number>\d{1,8})\s*(?P<suffix>[a-z])\b",
     re.I,
 )
-TRUSTED_PERSON_REGISTRY_ROW_LABEL_METHODS = {"ocr_person_registry_psm6"}
+AUSTRIAN_PERSON_REGISTRY_PAGE_FN_CONTINUATION = re.compile(
+    r"^(?:\d{1,3}\s*)?\(?\s*(?:FN|EN)\s*\d{1,8}\s*[a-z]\s*\)?\s*$",
+    re.I,
+)
+TRUSTED_PERSON_REGISTRY_ROW_LABEL_METHODS = {
+    "ocr_person_registry_psm6",
+    "ocr_person_registry_psm6_alt",
+}
 
 
 def _austrian_person_registry_row_label(value: str | None) -> str | None:
@@ -641,7 +648,11 @@ def parse_austrian_person_registry_entries(
                     "row_label": current_row["row_label"],
                     "source_document_id": current_row["source_document_id"],
                     "source_file": current_row["source_file"],
-                    "page": current_row["page"],
+                    # A company name can begin at the bottom of one scan page
+                    # while its FN continues on the next. Attribute the
+                    # recovered identifier to the page that actually shows it.
+                    "page": current_row.get("registration_page")
+                    or current_row["page"],
                     "evidence_text": evidence_text[:800],
                     "extraction_method": current_row["extraction_method"],
                 }
@@ -656,10 +667,27 @@ def parse_austrian_person_registry_entries(
             flush_row()
             section_active = False
         current_scope = scope
+        crossed_page_with_open_row = bool(
+            current_row is not None
+            and current_row.get("last_page") is not None
+            and segment.page is not None
+            and current_row.get("last_page") != segment.page
+        )
         for raw_line in segment.text.splitlines():
             line = normalize_whitespace(raw_line)
             if not line:
                 continue
+            if crossed_page_with_open_row:
+                crossed_page_with_open_row = False
+                if AUSTRIAN_PERSON_REGISTRY_PAGE_FN_CONTINUATION.fullmatch(line):
+                    current_row["lines"].append(line)
+                    current_row["registration_page"] = segment.page
+                    current_row["last_page"] = segment.page
+                    continue
+                # A company or prose line before the FN is not a proven
+                # continuation of the row begun on the prior page. Drop that
+                # incomplete row rather than borrowing a later identifier.
+                flush_row()
             if AUSTRIAN_PERSON_REGISTRY_HISTORY_BOUNDARY.match(line):
                 flush_row()
                 section_active = False
@@ -685,11 +713,23 @@ def parse_austrian_person_registry_entries(
                     "source_document_id": getattr(segment, "source_document_id", None),
                     "source_file": segment.source_file,
                     "page": segment.page,
+                    "last_page": segment.page,
+                    "registration_page": (
+                        segment.page
+                        if AUSTRIAN_PERSON_REGISTRY_FN.search(line)
+                        else None
+                    ),
                     "extraction_method": getattr(segment, "extraction_method", None),
                 }
                 continue
             if current_row is not None:
                 current_row["lines"].append(line)
+                current_row["last_page"] = segment.page
+                if (
+                    current_row.get("registration_page") is None
+                    and AUSTRIAN_PERSON_REGISTRY_FN.search(line)
+                ):
+                    current_row["registration_page"] = segment.page
     flush_row()
     return recovered
 
@@ -728,47 +768,47 @@ def find_matching_austrian_person_registry_number(
             )
         )
     ]
-    registrations = {
+    exact_registrations = {
         entry["registration_number"]
         for entry in scoped_entries
         if aliases & company_matching_aliases(entry.get("name") or "")
     }
-    if len(registrations) == 1:
-        return next(iter(registrations))
-    if registrations:
+    if len(exact_registrations) > 1:
         # Conflicting exact-name evidence is stronger than a row marker and
         # must remain unresolved rather than being hidden by the fallback.
         return None
 
     normalized_row_label = normalize_whitespace(row_label or "").upper()
     if not re.fullmatch(r"[A-Z]", normalized_row_label):
-        return None
+        return next(iter(exact_registrations), None)
     label_entries = [
         entry
         for entry in scoped_entries
         if entry.get("row_label") == normalized_row_label
         and entry.get("extraction_method") in TRUSTED_PERSON_REGISTRY_ROW_LABEL_METHODS
     ]
-    if len(label_entries) != 1:
-        return None
-    label_entry = label_entries[0]
     source_legal_form = detect_legal_form(name)
-    registry_legal_form = detect_legal_form(label_entry.get("name") or "")
-    if (
-        not source_legal_form
-        or not registry_legal_form
-        or source_legal_form.casefold() != registry_legal_form.casefold()
-        or not _company_names_are_close_ocr_variants(
-            name,
-            label_entry.get("name") or "",
-        )
-    ):
+    compatible_label_entries = [
+        entry
+        for entry in label_entries
+        if source_legal_form
+        and (registry_legal_form := detect_legal_form(entry.get("name") or ""))
+        and source_legal_form.casefold() == registry_legal_form.casefold()
+        and _company_names_are_close_ocr_variants(name, entry.get("name") or "")
+    ]
+    compatible_registrations = {
+        entry["registration_number"] for entry in compatible_label_entries
+    }
+    registrations = exact_registrations | compatible_registrations
+    if len(registrations) != 1:
+        # Repeated OCR variants may corroborate one source-local row. Any
+        # disagreement across otherwise compatible readings remains unknown.
         return None
     # High-resolution PERSONEN OCR preserves the register's explicit row
     # marker even when one character in a company name differs. A unique,
-    # document-local marker may bridge that OCR-only name mismatch; duplicate
-    # labels and ordinary OCR remain fail-closed above.
-    return label_entry["registration_number"]
+    # document-local marker may bridge that OCR-only name mismatch; ordinary
+    # OCR and conflicting compatible variants remain fail-closed above.
+    return next(iter(registrations))
 
 
 def extract_shareholder_contributions(segments: list[DocumentSegment]) -> list[dict[str, Any]]:
@@ -1146,6 +1186,57 @@ def _inline_register_role(text: str) -> tuple[str, str] | None:
     return (name, role) if _is_plausible_register_role_name(name, role) else None
 
 
+def _find_liechtenstein_register_subject_row(
+    segment: DocumentSegment,
+) -> tuple[str, str] | None:
+    """Return one explicit LI subject grid row, or fail closed."""
+
+    if not re.search(
+        r"\b(?:liechtenstein|oeffentlichkeitsregister)\b|\bFL[-\s]?\d",
+        transliterate_text(segment.text),
+        re.I,
+    ):
+        return None
+    lines = [
+        normalize_whitespace(line)
+        for line in segment.text.splitlines()
+        if normalize_whitespace(line)
+    ]
+    # Official LI raster exports can place ``Firma`` in a header cell and the
+    # company in the immediately following row. Keep the binding page-local
+    # and require exactly one legal-form-shaped cell so a later shareholder
+    # company can never become the subject.
+    for index, header in enumerate(lines[:24]):
+        header_cells = [
+            normalize_whitespace(cell).strip(" .:-")
+            for cell in header.split("|")
+        ]
+        firma_header_indices = [
+            cell_index
+            for cell_index, cell in enumerate(header_cells)
+            if re.search(r"\bfirma\b", transliterate_text(cell), re.I)
+            and len(re.findall(r"\w+", transliterate_text(cell))) <= 4
+            and not detect_legal_form(cell)
+        ]
+        if (
+            header.count("|") < 1
+            or len(firma_header_indices) != 1
+            or index + 1 >= len(lines)
+        ):
+            continue
+        row = lines[index + 1]
+        if "|" not in row:
+            continue
+        row_cells = row.split("|")
+        firma_column = firma_header_indices[0]
+        if firma_column >= len(row_cells):
+            continue
+        company_name = strip_registry_enumerator(row_cells[firma_column]).strip(" |")
+        if _looks_like_company_name_candidate(company_name):
+            return company_name, f"{header}\n{row}"
+    return None
+
+
 def parse_register_subject_entity(segments: list[DocumentSegment]) -> Entity | None:
     # Formation deeds and notarised incorporation records often begin with a
     # long intro naming the notary, venue, and third-party host company before
@@ -1175,6 +1266,10 @@ def parse_register_subject_entity(segments: list[DocumentSegment]) -> Entity | N
 
     for segment in segments:
         lines = [normalize_whitespace(line) for line in segment.text.splitlines() if normalize_whitespace(line)]
+        liechtenstein_subject = _find_liechtenstein_register_subject_row(segment)
+        if liechtenstein_subject is not None:
+            company_name, evidence_text = liechtenstein_subject
+            return build_subject(segment, company_name, evidence_text)
         for index, line in enumerate(lines):
             normalized_line = transliterate_text(line)
             labelled_cell_match = re.match(

@@ -102,6 +102,19 @@ def _corporate_result() -> dict:
         "evidence_strength": "moderate",
         "evidence_coverage": "partial",
     }
+    ai_document_review = {
+        "method": "openai_document_review_v1",
+        "execution_status": "completed",
+        "outcome": "no_supported_discrepancy",
+        "sources": [
+            {
+                "source_document_id": "synthetic-document-1",
+                "reviewed_pages": [1],
+            }
+        ],
+        "findings": [],
+        "reason": None,
+    }
     target = {
         "target_entity_id": "synthetic-company-1",
         "target_scope_id": "synthetic-company-1",
@@ -112,6 +125,7 @@ def _corporate_result() -> dict:
         "ubo_analysis": copy.deepcopy(ubo_analysis),
         "quality": copy.deepcopy(quality),
         "registry_subject": _registry_subject(),
+        "ai_document_review": copy.deepcopy(ai_document_review),
         "result_status": "review",
     }
     corporate = {
@@ -134,6 +148,7 @@ def _corporate_result() -> dict:
                 "freshness_status": "current",
                 "freshness_age_days": 0,
                 "source_label": "Synthetic register excerpt",
+                "ai_document_review": copy.deepcopy(ai_document_review),
             }
         ],
         "dossier": {
@@ -202,6 +217,10 @@ def _assert_enriched_fields(test_case: unittest.TestCase, result: dict) -> None:
     test_case.assertEqual(document["as_of_date"], "2026-01-01")
     test_case.assertIn("registration_date", document)
     test_case.assertIsNone(document["registration_date"])
+    test_case.assertEqual(
+        document["ai_document_review"],
+        target["ai_document_review"],
+    )
     test_case.assertEqual(target["result_status"], "review")
     test_case.assertEqual(corporate["dossier"]["result_status"], "review")
     test_case.assertEqual(

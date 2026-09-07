@@ -833,7 +833,7 @@ class MultiTargetEdgeCaseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload["processing_errors"][0]["source_document_id"], "document_0001")
         self.assertEqual(payload["processing_errors"][0]["type"], "local_processing_failure")
         self.assertNotIn("secret extracted payload", str(payload["processing_errors"]))
-        registry.assert_not_awaited()
+        registry.assert_awaited_once()
 
     def test_sync_preflight_skips_broken_route_and_still_detects_later_async_document(self) -> None:
         chart_plan = FileIngestionPlan(
@@ -964,7 +964,7 @@ class MultiTargetEdgeCaseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(failed_document["processing_errors"][0]["type"], "local_processing_failure")
         self.assertNotIn(forbidden_text, str(payload["processing_errors"]))
         self.assertNotIn("registry_check", corporate)
-        registry.assert_not_awaited()
+        registry.assert_awaited_once()
         ExtractionResultContract.model_validate(payload)
 
     async def test_document_quality_uses_identity_component_in_mixed_dossier(self) -> None:
@@ -1148,7 +1148,7 @@ class MultiTargetEdgeCaseTests(unittest.IsolatedAsyncioTestCase):
             corporate["dossier"]["unresolved_source_document_ids"],
             ["document_0002"],
         )
-        registry.assert_not_awaited()
+        registry.assert_awaited_once()
 
     async def test_resolved_target_plus_empty_corporate_document_stays_ambiguous(self) -> None:
         plans = {
@@ -1183,7 +1183,7 @@ class MultiTargetEdgeCaseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(empty_document["processing_errors"][0]["type"], "content_insufficiency")
         self.assertEqual(empty_document["quality"]["confidence"], "low")
         self.assertTrue(payload["partial"])
-        registry.assert_not_awaited()
+        registry.assert_awaited_once()
 
     async def test_empty_corporate_document_remains_unresolved_in_multi_target_dossier(self) -> None:
         plans = {
@@ -1215,7 +1215,7 @@ class MultiTargetEdgeCaseTests(unittest.IsolatedAsyncioTestCase):
             corporate["dossier"]["unresolved_source_document_ids"],
             ["document_0002"],
         )
-        registry.assert_not_awaited()
+        registry.assert_awaited_once()
 
     async def test_empty_and_ambiguous_corporate_documents_remain_unresolved(self) -> None:
         plans = {
@@ -1308,7 +1308,7 @@ class MultiTargetEdgeCaseTests(unittest.IsolatedAsyncioTestCase):
             set(grouped_candidate["source_document_ids"]),
             {"document_0001", "document_0002"},
         )
-        registry.assert_not_awaited()
+        registry.assert_awaited_once()
 
     async def test_same_name_targets_have_unique_additive_scope_ids(self) -> None:
         plans = {

@@ -95,6 +95,26 @@ MAX_JOB_UPLOAD_FILES = 10
 MAX_JOB_UPLOAD_TOTAL_BYTES = 40 * 1024 * 1024
 MAX_JOB_UPLOAD_REQUEST_BYTES = 41 * 1024 * 1024
 JOB_UPLOAD_REQUEST_TIMEOUT_SECONDS = 120.0
+# The second pass is separately gated because it adds one bounded model request
+# per reviewed corporate document.  Deployments can enable it deliberately
+# without coupling its cost/latency to the primary extraction strategy.
+ENABLE_AI_DOCUMENT_REVIEW = env_flag("ENABLE_AI_DOCUMENT_REVIEW", False)
+AI_DOCUMENT_REVIEW_MAX_DOCUMENTS = min(
+    MAX_JOB_UPLOAD_FILES,
+    env_positive_int("AI_DOCUMENT_REVIEW_MAX_DOCUMENTS", 6),
+)
+AI_DOCUMENT_REVIEW_MAX_PAGES = min(
+    4,
+    env_positive_int("AI_DOCUMENT_REVIEW_MAX_PAGES", 3),
+)
+AI_DOCUMENT_REVIEW_MAX_TEXT_CHARS = min(
+    12_000,
+    env_positive_int("AI_DOCUMENT_REVIEW_MAX_TEXT_CHARS", 8_000),
+)
+AI_DOCUMENT_REVIEW_TIMEOUT_SECONDS = min(
+    60.0,
+    env_positive_finite_float("AI_DOCUMENT_REVIEW_TIMEOUT_SECONDS", 45.0),
+)
 REQUEST_ID_HEADER = "X-Request-ID"
 JOB_ID_HEADER = "X-Job-ID"
 UPLOAD_INTENT_DIGEST_HEADER = "X-Upload-Intent-Digest"
@@ -103,7 +123,7 @@ FORCE_REPROCESS_HEADER = "X-Force-Reprocess"
 # be replayed with older identity or UBO semantics. The HTTP envelope remains
 # backward compatible; this only prevents unsafe idempotent reuse across the
 # correctness/privacy migration.
-CURRENT_RESULT_VERSION = os.getenv("CURRENT_RESULT_VERSION", "2026-09-correctness-v3").strip() or "2026-09-correctness-v3"
+CURRENT_RESULT_VERSION = os.getenv("CURRENT_RESULT_VERSION", "2026-09-correctness-v4").strip() or "2026-09-correctness-v4"
 CURRENT_EXTRACTOR_VERSION = os.getenv("CURRENT_EXTRACTOR_VERSION", CURRENT_RESULT_VERSION).strip() or CURRENT_RESULT_VERSION
 CURRENT_RESPONSE_SCHEMA_VERSION = os.getenv("CURRENT_RESPONSE_SCHEMA_VERSION", CURRENT_RESULT_VERSION).strip() or CURRENT_RESULT_VERSION
 CURRENT_PIPELINE_VERSION = os.getenv("CURRENT_PIPELINE_VERSION", CURRENT_RESULT_VERSION).strip() or CURRENT_RESULT_VERSION

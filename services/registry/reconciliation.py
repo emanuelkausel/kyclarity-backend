@@ -32,8 +32,16 @@ from services.registry.provider_interface import (
     RegistryProviderError,
 )
 from services.registry.schemas import ExtractedCompanyData, FieldComparison, RegistryCheckResult, RegistryCompanyData
-from services.registry.firmenakte_auto_verification import run_automatic_firmenakte_verification
-from services.registry.firmenakte_client import FirmenakteClient, FirmenakteConfigurationError
+from services.registry.firmenakte_auto_verification import (
+    rebind_automatic_firmenakte_result,
+    run_automatic_firmenakte_verification,
+)
+from services.registry.firmenakte_client import (
+    FirmenakteClient,
+    FirmenakteConfigurationError,
+    FirmenakteInputError,
+    normalize_firmenakte_lookup_fnr,
+)
 from services.runtime_state_store import RuntimeStateUnavailableError, get_runtime_state_store
 
 
@@ -518,13 +526,15 @@ def _server_bound_automatic_scope(
     }
 
 
-async def maybe_attach_registry_check(
+async def _maybe_attach_single_registry_check(
     payload: dict[str, Any],
     provider: RegistryProvider | None = None,
     *,
     firmenakte_client: FirmenakteClient | None = None,
+    automatic_scope_override: dict[str, str | None] | None = None,
+    resolve_environment_client: bool = True,
 ) -> dict[str, Any]:
-    """Attach a best-effort registry check to existing corporate payloads behind a feature flag."""
+    """Preserve the legacy single-target automatic verification implementation."""
 
     # Automatic enrichment is a strictly narrower capability than the manual
     # registry endpoint.  Both switches must be enabled before any credential,
@@ -544,7 +554,7 @@ async def maybe_attach_registry_check(
             return payload
         target_id = (payload.get("graph") or {}).get("target_entity_id")
         target = next(entity for entity in payload["entities"] if entity.get("id") == target_id)
-        automatic_scope = _server_bound_automatic_scope(
+        automatic_scope = automatic_scope_override or _server_bound_automatic_scope(
             payload,
             target_entity_id=target_id,
         )
@@ -564,7 +574,33 @@ async def maybe_attach_registry_check(
             try:
                 existing = get_runtime_state_store().get(marker_key)
                 if isinstance(existing, dict) and isinstance(existing.get("result"), dict):
-                    payload["registry_check"] = existing["result"]
+                    try:
+                        cached_result = RegistryCheckResult.model_validate(
+                            existing["result"]
+                        )
+                        rebound = rebind_automatic_firmenakte_result(
+                            cached_result,
+                            extracted_company,
+                            target_entity_id=str(automatic_scope["target_entity_id"]),
+                            source_document_id=automatic_scope["source_document_id"],
+                        )
+                    except Exception:
+                        # A durable marker proves the quota-bearing section ran,
+                        # but an invalid legacy payload cannot be published or
+                        # retried safely. Return a bounded unknown result instead.
+                        rebound = await run_automatic_firmenakte_verification(
+                            extracted_company,
+                            None,
+                            **automatic_scope,
+                        )
+                        rebound = rebound.model_copy(
+                            update={
+                                "automatic_verification_attempted": True,
+                                "provider_request_count": 1,
+                                "resolution_reason": "prior_attempt_outcome_unknown",
+                            }
+                        )
+                    payload["registry_check"] = rebound.model_dump(mode="json")
                     return payload
                 if isinstance(existing, dict) and existing.get("state") == "started":
                     # A claimed worker may be restarted after spending quota.
@@ -604,7 +640,7 @@ async def maybe_attach_registry_check(
                 return payload
         client = firmenakte_client
         owns_client = False
-        if client is None:
+        if client is None and resolve_environment_client:
             try:
                 client = FirmenakteClient.from_environment()
                 owns_client = True
@@ -647,3 +683,263 @@ async def maybe_attach_registry_check(
     # The Firmenakte branch always returns above. This defensive return keeps
     # future providers fail-closed unless they implement the same guarantees.
     return payload
+
+
+def _automatic_registry_configuration_reason() -> str | None:
+    """Return a public, non-sensitive reason when automatic lookup is disabled."""
+
+    if not (ENABLE_AT_REGISTRY_AUTO_ENRICHMENT and ENABLE_AT_REGISTRY_CHECK):
+        return "automatic_check_disabled"
+    if AT_REGISTRY_PROVIDER != "firmenakte":
+        return "automatic_provider_not_selected"
+    if not ENABLE_FIRMENAKTE_PROVIDER:
+        return "provider_disabled"
+    return None
+
+
+def _target_local_registry_payload(
+    corporate_payload: dict[str, Any],
+    target: dict[str, Any],
+) -> dict[str, Any]:
+    """Build eligibility input from one target without traversing upstream entities."""
+
+    source_document_ids = {
+        value.strip()
+        for value in target.get("source_document_ids") or []
+        if isinstance(value, str) and value.strip()
+    }
+    documents = [
+        document
+        for document in corporate_payload.get("documents") or []
+        if isinstance(document, dict)
+        and document.get("source_document_id") in source_document_ids
+    ]
+    processing_errors = [
+        error
+        for document in documents
+        for error in document.get("processing_errors") or []
+        if isinstance(error, dict)
+    ]
+    quality = target.get("quality") if isinstance(target.get("quality"), dict) else {}
+    return {
+        "entities": target.get("entities") or [],
+        "relationships": target.get("relationships") or [],
+        "graph": target.get("graph") or {},
+        "ubo_analysis": target.get("ubo_analysis") or {},
+        "quality": quality,
+        "degraded_mode": quality.get("degraded_mode") is True,
+        "processing_errors": processing_errors,
+        "documents": documents,
+    }
+
+
+def _target_automatic_scope(
+    target: dict[str, Any],
+) -> dict[str, str | None] | None:
+    """Bind automatic output to the public target scope and no arbitrary document."""
+
+    target_scope_id = target.get("target_scope_id")
+    if not isinstance(target_scope_id, str) or not target_scope_id.strip():
+        return None
+    source_document_ids = {
+        value.strip()
+        for value in target.get("source_document_ids") or []
+        if isinstance(value, str) and value.strip()
+    }
+    return {
+        "target_entity_id": target_scope_id.strip(),
+        # A multi-document target has no honest single source binding. The
+        # target binding remains authoritative and documents stay enumerable
+        # through CorporateTarget.source_document_ids.
+        "source_document_id": (
+            next(iter(source_document_ids)) if len(source_document_ids) == 1 else None
+        ),
+        "scope_binding_status": "server_bound",
+    }
+
+
+def _not_executed_registry_result(
+    extracted: ExtractedCompanyData | None,
+    *,
+    reason: str,
+    automatic_scope: dict[str, str | None],
+) -> RegistryCheckResult:
+    """Represent non-execution explicitly without inventing provider observations."""
+
+    extracted_facts: dict[str, str | None] = {}
+    if extracted is not None:
+        extracted_facts = {
+            "company_name": extracted.company_name,
+            "registration_number": extracted.registration_number,
+            "legal_form": extracted.legal_form,
+            "status": extracted.status,
+            "address_or_seat": extracted.address or extracted.seat,
+        }
+    return RegistryCheckResult.model_validate(
+        {
+            "overall_status": "insufficient_data",
+            "confidence_score": 0.0,
+            "registry_check_available": False,
+            **automatic_scope,
+            "notes": ["Automatic Firmenakte cross-check was not executed."],
+            "automatic_verification_attempted": False,
+            "unique_company_resolved": False,
+            "extracted_facts": extracted_facts,
+            "registry_observations": {},
+            "resolved_verified_facts": {},
+            "resolution_reason": reason,
+            "manual_review_required": reason != "target_not_austrian",
+            "provider_request_count": 0,
+        }
+    )
+
+
+def _deduplication_identity(extracted: ExtractedCompanyData) -> str | None:
+    """Return only strong exact identity keys suitable for request-local reuse."""
+
+    try:
+        registration_number = normalize_firmenakte_lookup_fnr(
+            extracted.registration_number or ""
+        )
+    except FirmenakteInputError:
+        registration_number = None
+    if registration_number is not None:
+        return f"fnr:{registration_number}"
+
+    name = normalize_company_name(extracted.company_name or "")
+    legal_form = normalize_legal_form(extracted.legal_form or "")
+    location = normalize_location(extracted.seat or extracted.address or "")
+    # Name-only reuse could accidentally join homonymous companies. Require
+    # every fallback identity dimension and exact normalized equality.
+    if name and legal_form and location:
+        return f"exact:{name}\x1f{legal_form}\x1f{location}"
+    return None
+
+
+async def _attach_target_registry_checks(
+    payload: dict[str, Any],
+    *,
+    firmenakte_client: FirmenakteClient | None,
+) -> dict[str, Any]:
+    """Attach one scope-bound automatic status to every resolved dossier target."""
+
+    targets = payload.get("targets")
+    if not isinstance(targets, list) or not targets:
+        return payload
+
+    # A dossier-wide result would imply that unrelated targets shared one
+    # identity. It is restored below only for the unambiguous single-target
+    # compatibility projection.
+    payload.pop("registry_check", None)
+    configuration_reason = _automatic_registry_configuration_reason()
+    eligible: list[
+        tuple[dict[str, Any], dict[str, Any], ExtractedCompanyData, dict[str, str | None]]
+    ] = []
+
+    for target in targets:
+        if not isinstance(target, dict):
+            continue
+        automatic_scope = _target_automatic_scope(target)
+        if automatic_scope is None:
+            # Producer-built dossier targets always have a scope ID. Do not
+            # manufacture one if malformed internal input reaches this helper.
+            continue
+        target_payload = _target_local_registry_payload(payload, target)
+        extracted, eligibility_reason = automatic_firmenakte_eligibility(target_payload)
+        extracted_for_status = extracted or extracted_company_from_corporate_payload(
+            target_payload,
+            require_resolved_target=True,
+        )
+        if configuration_reason is not None:
+            target["registry_check"] = _not_executed_registry_result(
+                extracted_for_status,
+                reason=configuration_reason,
+                automatic_scope=automatic_scope,
+            ).model_dump(mode="json")
+            continue
+        if extracted is None:
+            target["registry_check"] = _not_executed_registry_result(
+                extracted_for_status,
+                reason=eligibility_reason,
+                automatic_scope=automatic_scope,
+            ).model_dump(mode="json")
+            continue
+        eligible.append((target, target_payload, extracted, automatic_scope))
+
+    reused_results: dict[str, RegistryCheckResult] = {}
+    for target, target_payload, extracted, automatic_scope in eligible:
+        identity = _deduplication_identity(extracted)
+        if identity is not None and identity in reused_results:
+            result = rebind_automatic_firmenakte_result(
+                reused_results[identity],
+                extracted,
+                target_entity_id=str(automatic_scope["target_entity_id"]),
+                source_document_id=automatic_scope["source_document_id"],
+            )
+        else:
+            checked_payload = await _maybe_attach_single_registry_check(
+                target_payload,
+                firmenakte_client=firmenakte_client,
+                automatic_scope_override=automatic_scope,
+                # Preserve the existing order: a durable completed marker is
+                # checked before credentials or transport are constructed.
+                resolve_environment_client=firmenakte_client is None,
+            )
+            serialized_result = checked_payload.get("registry_check")
+            if not isinstance(serialized_result, dict):
+                result = _not_executed_registry_result(
+                    extracted,
+                    reason="provider_not_configured",
+                    automatic_scope=automatic_scope,
+                )
+            else:
+                result = RegistryCheckResult.model_validate(serialized_result)
+            if identity is not None:
+                reused_results[identity] = result
+        target["registry_check"] = result.model_dump(mode="json")
+
+    dossier = payload.get("dossier")
+    unresolved_source_document_ids = (
+        dossier.get("unresolved_source_document_ids")
+        if isinstance(dossier, dict)
+        else None
+    )
+    if (
+        len(targets) == 1
+        and not unresolved_source_document_ids
+        and isinstance(targets[0], dict)
+        and isinstance(targets[0].get("registry_check"), dict)
+    ):
+        payload["registry_check"] = targets[0]["registry_check"]
+    return payload
+
+
+async def maybe_attach_registry_check(
+    payload: dict[str, Any],
+    provider: RegistryProvider | None = None,
+    *,
+    firmenakte_client: FirmenakteClient | None = None,
+) -> dict[str, Any]:
+    """Attach target-local checks while retaining legacy flat-payload behavior."""
+
+    targets = payload.get("targets")
+    has_complete_target_scopes = (
+        isinstance(targets, list)
+        and bool(targets)
+        and all(
+            isinstance(target, dict)
+            and isinstance(target.get("entities"), list)
+            and isinstance(target.get("graph"), dict)
+            for target in targets
+        )
+    )
+    if has_complete_target_scopes:
+        return await _attach_target_registry_checks(
+            payload,
+            firmenakte_client=firmenakte_client,
+        )
+    return await _maybe_attach_single_registry_check(
+        payload,
+        provider,
+        firmenakte_client=firmenakte_client,
+    )

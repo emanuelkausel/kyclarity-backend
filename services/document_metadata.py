@@ -76,6 +76,14 @@ _LIECHTENSTEIN_EXTRACT_FOOTER_DATE = re.compile(
     rf"[^\n\r]{{0,100}}\bhandelsregister\b",
     re.IGNORECASE,
 )
+_LIECHTENSTEIN_LOCATION_DATE_ROW = re.compile(
+    rf"^[^\d\n]{{1,64}},[^\d\n]{{0,16}}{_DATE_TOKEN}(?:\D.*)?$",
+    re.IGNORECASE,
+)
+_ROLE_DATE_CONTEXT = re.compile(
+    r"\b(?:seit|eintragung|eingetragen|geboren|geb\.?|rolle|funktion)\b",
+    re.IGNORECASE,
+)
 _LIECHTENSTEIN_SUBJECT_HEADER_BOUNDARY = re.compile(
     r"\b(?:firma|sitz|adresse|anschrift|zweck|angaben\s+zur\s+verwaltung)\b",
     re.IGNORECASE,
@@ -170,6 +178,32 @@ def _liechtenstein_registration_date(text: str) -> date | None:
     return None
 
 
+def _liechtenstein_split_footer_date(text: str) -> date | None:
+    """Read an OCR-split official footer without promoting nearby role dates.
+
+    Scanned exports can place the location/date row immediately before an
+    ``Auszug ... Handelsregister`` footer, sometimes with one intervening OCR
+    line. The comma-bound location shape and the exact footer marker are both
+    required; role/registration wording is explicitly excluded.
+    """
+
+    lines = [re.sub(r"\s+", " ", line).strip() for line in text.splitlines() if line.strip()]
+    candidates: set[date] = set()
+    for index, line in enumerate(lines):
+        if not (
+            re.search(r"\bauszug\b", line, re.IGNORECASE)
+            and re.search(r"\bhandelsregister\b", line, re.IGNORECASE)
+        ):
+            continue
+        for date_line in lines[max(0, index - 2) : index]:
+            if _ROLE_DATE_CONTEXT.search(date_line):
+                continue
+            match = _LIECHTENSTEIN_LOCATION_DATE_ROW.fullmatch(date_line)
+            if match is not None and (parsed := _parse_date_token(match.group("date"))):
+                candidates.add(parsed)
+    return next(iter(candidates)) if len(candidates) == 1 else None
+
+
 def _document_text(segments: Iterable[DocumentSegment | Any]) -> str:
     """Join request-local text without retaining it in the returned metadata."""
 
@@ -191,12 +225,18 @@ def _formation_date_from_source_file(source_file: str | None) -> date | None:
 
     normalized = _ascii_search_text(str(source_file or ""))
     if not re.search(
-        r"\b(?:errichtungserkl(?:ae|a)rung|gr(?:ue|u)ndungsurkunde|gesellschaftsvertrag|articles)\b",
+        r"(?<![A-Za-z0-9])(?:errichtungserkl(?:ae|a)?[\W_]*rung|"
+        r"gr(?:ue|u)?[\W_]*ndungsurkunde|gesellschaftsvertrag|articles)"
+        r"(?![A-Za-z0-9])",
         normalized,
         re.IGNORECASE,
     ):
         return None
-    match = re.search(r"\bvom\s+(?P<date>\d{1,2}[./-]\d{1,2}[./-]\d{4})\b", normalized, re.IGNORECASE)
+    match = re.search(
+        r"(?:^|[\W_])vom[\W_]+(?P<date>\d{1,2}[./-]\d{1,2}[./-]\d{4})(?=$|[\W_])",
+        normalized,
+        re.IGNORECASE,
+    )
     return _parse_date_token(match.group("date")) if match else None
 
 
@@ -249,7 +289,10 @@ def build_document_metadata(
         # LI exports place the issue date before their extract footer instead
         # of after an ``Auszug vom`` label. Keep the fallback tied to that same
         # physical footer line so unrelated person/role dates cannot qualify.
-        issued_at = _first_labeled_date(text, (_LIECHTENSTEIN_EXTRACT_FOOTER_DATE,))
+        issued_at = _first_labeled_date(
+            text,
+            (_LIECHTENSTEIN_EXTRACT_FOOTER_DATE,),
+        ) or _liechtenstein_split_footer_date(text)
     as_of_date = _first_labeled_date(text, _AS_OF_PATTERNS)
     registration_boundary = _REGISTRATION_DATE_SCOPE_BOUNDARY.search(text)
     registration_scope = (

@@ -77,8 +77,10 @@ class ParsedNamedActor:
 
 
 FORMATION_MARKER = re.compile(
-    r"\b(?:errichtungs(?:erkl[aä]rung|urkunde)|errichtung\s+der\s+gesellschaft|"
-    r"gr[uü]ndungserkl[aä]rung|gesellschaftsvertrag)\b",
+    r"(?<![A-Za-z0-9])(?:errichtungs(?:erkl(?:a|ä|ae)?[\W_]*rung|urkunde)|"
+    r"errichtung\s+der\s+gesellschaft|"
+    r"gr(?:u|ü|ue)?[\W_]*ndungserkl(?:a|ä|ae)?[\W_]*rung|"
+    r"gesellschaftsvertrag)(?![A-Za-z0-9])",
     re.I,
 )
 FORMATION_CLASSIFICATION_HISTORY_BOUNDARY = re.compile(
@@ -273,6 +275,18 @@ def is_formation_document(
 ) -> bool:
     """Recognize a formation deed even when OCR splits its title wording."""
 
+    if filename is None:
+        # Downstream document-specific parsers receive stamped segments rather
+        # than the routing filename. Recover the same source-local signal so a
+        # legacy ASCII-sanitized deed name cannot classify correctly and then
+        # lose its formation semantics one stage later.
+        filename = " ".join(
+            dict.fromkeys(
+                str(segment.source_file)
+                for segment in segments
+                if getattr(segment, "source_file", None)
+            )
+        )
     filename_text = _compact(filename)
     document_text = _compact(" ".join(segment.text for segment in segments))
     if classification:

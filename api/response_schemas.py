@@ -10,6 +10,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from domain.logging_utils import project_public_error
+from services.ai_document_review import AIDocumentReviewResult
 from services.registry.schemas import RegistryCheckResult
 
 
@@ -804,9 +805,34 @@ class CorporateTargetContract(_PublicContractModel):
     ubo_analysis: ExtractionUBOAnalysisContract = Field(default_factory=ExtractionUBOAnalysisContract)
     quality: ExtractionQualityContract = Field(default_factory=ExtractionQualityContract)
     registry_subject: RegistrySubjectContract | None = None
+    registry_check: RegistryCheckResult | None = None
+    ai_document_review: AIDocumentReviewResult | None = None
     # This target-local status is authoritative. The dossier summary below is
     # only a distribution and must not overwrite a stronger individual result.
     result_status: Literal["complete", "partial", "review", "failed"] | None = None
+
+    @model_validator(mode="after")
+    def validate_registry_check_scope(self) -> "CorporateTargetContract":
+        """Require automatic results to remain inside their public target scope."""
+
+        if self.registry_check is None:
+            return self
+        if not self.target_scope_id:
+            raise ValueError("target registry check requires target_scope_id")
+        if self.registry_check.scope_binding_status != "server_bound":
+            raise ValueError("target registry check must be server-bound")
+        if self.registry_check.requested_target_entity_id != self.target_scope_id:
+            raise ValueError("target registry check must reference target_scope_id")
+        source_document_ids = set(self.source_document_ids)
+        expected_source_document_id = (
+            next(iter(source_document_ids)) if len(source_document_ids) == 1 else None
+        )
+        if (
+            self.registry_check.requested_source_document_id
+            != expected_source_document_id
+        ):
+            raise ValueError("target registry check must use the exact target document scope")
+        return self
 
     @model_validator(mode="after")
     def validate_explicit_ubo_completeness(self) -> "CorporateTargetContract":
@@ -832,6 +858,15 @@ class CorporateTargetContract(_PublicContractModel):
             and "ultimate_ownership_chain_complete" in ubo_fields
             and not self.ubo_analysis.ultimate_ownership_chain_complete
         )
+        if self.ai_document_review is not None:
+            allowed_sources = set(self.source_document_ids)
+            review_sources = {
+                source.source_document_id
+                for source in self.ai_document_review.sources
+            }
+            if not review_sources.issubset(allowed_sources):
+                raise ValueError("target AI review must reference target source documents")
+
         if not (
             resolution_incomplete
             or unresolved_upstream
@@ -876,6 +911,7 @@ class CorporateDocumentContract(_PublicContractModel):
     target_scope_ids: list[str] = Field(default_factory=list)
     quality: ExtractionQualityContract | None = None
     processing_errors: list[ExtractionProcessingErrorContract] = Field(default_factory=list)
+    ai_document_review: AIDocumentReviewResult | None = None
 
     @field_validator("issued_at", "as_of_date", "registration_date")
     @classmethod
@@ -887,6 +923,11 @@ class CorporateDocumentContract(_PublicContractModel):
         """Keep explicitly supplied document semantics internally consistent."""
 
         supplied_fields = self.model_fields_set
+        if self.ai_document_review is not None and any(
+            source.source_document_id != self.source_document_id
+            for source in self.ai_document_review.sources
+        ):
+            raise ValueError("document AI review must reference its own source document")
         class_is_formation = self.document_class == "formation_deed"
         kind_is_formation = self.document_kind == "formation_deed"
         if {"document_class", "document_kind"}.issubset(supplied_fields) and (
@@ -1187,6 +1228,28 @@ class CorporateExtractionResultContract(_PublicContractModel):
                 expected_target_entity_id=target.target_entity_id,
                 allowed_aliases=tuple(alias.name for alias in target.aliases),
             )
+
+        if self.targets:
+            unresolved_source_document_ids = (
+                self.dossier.unresolved_source_document_ids
+                if self.dossier is not None
+                else []
+            )
+            is_globally_unambiguous = (
+                len(self.targets) == 1 and not unresolved_source_document_ids
+            )
+            if not is_globally_unambiguous and self.registry_check is not None:
+                raise ValueError(
+                    "multi-target or unresolved dossiers must keep registry checks target-scoped"
+                )
+            target_registry_check = self.targets[0].registry_check
+            if (
+                is_globally_unambiguous
+                and self.registry_check != target_registry_check
+            ):
+                raise ValueError(
+                    "single-target global registry_check must mirror its target registry_check"
+                )
 
         global_ubo_aliases = tuple(
             alias.name

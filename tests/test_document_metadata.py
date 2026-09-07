@@ -132,6 +132,39 @@ class DocumentMetadataTests(unittest.TestCase):
         self.assertEqual(metadata["as_of_date"], "2030-03-05")
         self.assertEqual(metadata["registration_date"], "2030-03-01")
 
+    def test_liechtenstein_ocr_split_location_footer_binds_issue_date(self) -> None:
+        metadata = build_document_metadata(
+            document_class="corporate_register_excerpt",
+            segments=[
+                _segment(
+                    "OFFENTLICHKEITSREGISTER LIECHTENSTEIN\n"
+                    "Beispielort, 05.03.2030 um 09:15 Uhr\n"
+                    "synthetic footer spacer\n"
+                    "Auszug aus dem Handelsregister Liechtenstein"
+                )
+            ],
+            today=date(2030, 3, 6),
+        )
+
+        self.assertEqual(metadata["issued_at"], "2030-03-05")
+        self.assertEqual(metadata["as_of_date"], "2030-03-05")
+
+    def test_role_date_before_liechtenstein_footer_is_not_an_issue_date(self) -> None:
+        metadata = build_document_metadata(
+            document_class="corporate_register_excerpt",
+            segments=[
+                _segment(
+                    "OFFENTLICHKEITSREGISTER LIECHTENSTEIN\n"
+                    "Synthetic Person, Funktion seit 05.03.2030\n"
+                    "Auszug aus dem Handelsregister Liechtenstein"
+                )
+            ],
+            today=date(2030, 3, 6),
+        )
+
+        self.assertIsNone(metadata["issued_at"])
+        self.assertIsNone(metadata["as_of_date"])
+
     def test_management_row_registration_date_does_not_become_document_metadata(self) -> None:
         metadata = build_document_metadata(
             document_class="corporate_register_excerpt",

@@ -25,12 +25,18 @@ from openai import APIConnectionError, APIStatusError, APITimeoutError, OpenAIEr
 from pydantic import BaseModel, ValidationError
 
 from config.runtime import (
+    AI_DOCUMENT_REVIEW_MAX_DOCUMENTS,
+    AI_DOCUMENT_REVIEW_MAX_PAGES,
+    AI_DOCUMENT_REVIEW_MAX_TEXT_CHARS,
+    AI_DOCUMENT_REVIEW_TIMEOUT_SECONDS,
     CHUNK_CHAR_LIMIT,
     CHUNK_MAX_CHARS,
     CHUNK_OVERLAP_CHARS,
     CHUNK_TARGET_CHARS,
     DocumentChunk,
+    ENABLE_AI_DOCUMENT_REVIEW,
     HYBRID_EXTRACTION_PROMPT,
+    JOB_PROCESSING_TIMEOUT_SECONDS,
     MAX_VISUAL_PAGES_HYBRID,
     MAX_VISUAL_PAGES_PER_CALL,
     MAX_VISUAL_PAGES_PER_CALL_VISION,
@@ -81,6 +87,16 @@ from services.cache_service import (
     estimate_payload_size,
     get_cached_extraction_result,
     store_cached_extraction_result,
+)
+from services.ai_document_review import (
+    AI_DOCUMENT_REVIEW_INSTRUCTIONS,
+    AIDocumentReviewResult,
+    AIReviewPrivacyError,
+    UpstreamAIDocumentReview,
+    aggregate_ai_reviews,
+    build_ai_review_plan,
+    unavailable_ai_review,
+    validate_ai_review_response,
 )
 from services.chart_extraction_service import assess_chart_routing, build_local_chart_extraction
 from services.ingestion_service import route_uploaded_file
@@ -1838,6 +1854,8 @@ def call_openai_structured(
     timeout_profile: str = "compatibility_default",
     execution_mode: str = "direct",
     outbound_ambiguity_flags: set[str] | None = None,
+    allow_prompt_caching: bool = True,
+    sdk_max_retries: int | None = None,
 ) -> str:
     """Perform one structured Responses API call with retry/backoff and rich diagnostics."""
 
@@ -1899,10 +1917,15 @@ def call_openai_structured(
                 # upstream API as stored response artifacts.
                 "store": False,
             }
-            if OPENAI_ENABLE_PROMPT_CACHING:
+            if OPENAI_ENABLE_PROMPT_CACHING and allow_prompt_caching:
                 request_kwargs["prompt_cache_key"] = f"kyclarity:{step}:{OPENAI_MODEL}"
                 request_kwargs["prompt_cache_retention"] = OPENAI_PROMPT_CACHE_RETENTION
-            response = client.responses.create(**request_kwargs)
+            request_client = (
+                client
+                if sdk_max_retries is None
+                else client.with_options(max_retries=sdk_max_retries)
+            )
+            response = request_client.responses.create(**request_kwargs)
             raw = _extract_message_content(response)
             duration_ms = (time.perf_counter() - started) * 1000
             mark_upstream_success(upstream_service)
@@ -2166,6 +2189,104 @@ def validate_structured_payload(raw: str, schema: type[BaseModel], *, step: str)
     if not isinstance(data, dict):
         raise ValueError("Upstream response was not a JSON object")
     return schema.model_validate(data)
+
+
+async def _run_ai_document_review(
+    *,
+    source_document_id: str,
+    segments: list[Any],
+    extracted_payload: dict[str, Any],
+    processing_errors: list[dict[str, Any]],
+    review_ordinal: int,
+) -> AIDocumentReviewResult:
+    """Run at most one bounded, non-mutating second pass for one document."""
+
+    if not ENABLE_AI_DOCUMENT_REVIEW:
+        return unavailable_ai_review("disabled", source_document_id=source_document_id)
+    if review_ordinal > AI_DOCUMENT_REVIEW_MAX_DOCUMENTS:
+        return unavailable_ai_review(
+            "job_review_budget_exhausted",
+            source_document_id=source_document_id,
+        )
+    if processing_errors:
+        return unavailable_ai_review(
+            "extraction_incomplete",
+            source_document_id=source_document_id,
+        )
+
+    try:
+        plan = build_ai_review_plan(
+            source_document_id=source_document_id,
+            segments=segments,
+            extracted_payload=extracted_payload,
+            max_pages=AI_DOCUMENT_REVIEW_MAX_PAGES,
+            max_text_chars=AI_DOCUMENT_REVIEW_MAX_TEXT_CHARS,
+        )
+    except AIReviewPrivacyError:
+        return unavailable_ai_review(
+            "privacy_guard",
+            source_document_id=source_document_id,
+        )
+    if plan is None:
+        return unavailable_ai_review(
+            "no_safe_relevant_text",
+            source_document_id=source_document_id,
+        )
+
+    try:
+        raw = await run_in_threadpool(
+            call_openai_structured,
+            instructions=AI_DOCUMENT_REVIEW_INSTRUCTIONS,
+            input_payload=plan.input_payload,
+            schema_model=UpstreamAIDocumentReview,
+            schema_name="ai_document_review_v1",
+            step="ai_document_review",
+            timeout_seconds=AI_DOCUMENT_REVIEW_TIMEOUT_SECONDS,
+            max_transport_retries=0,
+            timeout_profile="bounded_document_review",
+            execution_mode="text_review",
+            allow_prompt_caching=False,
+            sdk_max_retries=0,
+        )
+        response = validate_structured_payload(
+            raw,
+            UpstreamAIDocumentReview,
+            step="ai_document_review",
+        )
+        if not isinstance(response, UpstreamAIDocumentReview):
+            raise ValueError("unexpected AI document review response type")
+        result = validate_ai_review_response(response, plan=plan)
+    except UpstreamServiceError as exc:
+        reason = "privacy_guard" if exc.error_kind == "privacy_guard" else "upstream_unavailable"
+        result = unavailable_ai_review(
+            reason,
+            source_document_id=source_document_id,
+            execution_status="failed",
+        )
+    except (ValidationError, ValueError, json.JSONDecodeError):
+        result = unavailable_ai_review(
+            "invalid_upstream_response",
+            source_document_id=source_document_id,
+            execution_status="failed",
+        )
+    except Exception as exc:
+        # Provider/SDK exception messages may contain response fragments.  Log
+        # only the class and return an explicit non-success state.
+        log_event(
+            logging.WARNING,
+            "Unexpected AI document review failure was downgraded.",
+            step="ai_document_review",
+            status="degraded",
+            upstream_service="openai",
+            error_type=exc.__class__.__name__,
+            exc_info=False,
+        )
+        result = unavailable_ai_review(
+            "upstream_unavailable",
+            source_document_id=source_document_id,
+            execution_status="failed",
+        )
+    return result
 
 
 def _merge_outbound_ambiguity_flags(
@@ -2966,6 +3087,7 @@ async def extract_payload_from_uploads(file_payloads: list) -> dict[str, Any]:
 
     if not file_payloads:
         raise HTTPException(status_code=400, detail="No files uploaded.")
+    extraction_started_at = time.monotonic()
 
     # One request-scoped key keeps opaque entity IDs stable across the legacy
     # root, target, document, and dossier projections without persisting an
@@ -3004,6 +3126,12 @@ async def extract_payload_from_uploads(file_payloads: list) -> dict[str, Any]:
             routed_pipeline = "unresolved"
             document_operational_classes = ["corporate"]
             llm_segments: list = []
+            review_segments_by_class: dict[str, list] = {
+                "corporate": [],
+                "identity": [],
+                "other": [],
+            }
+            review_privacy_blocked = False
             visual_pages_for_extraction: list = []
             found_extractable_segments_before = found_extractable_segments
             processed_visual_page_start = len(processed_visual_pages)
@@ -3150,6 +3278,13 @@ async def extract_payload_from_uploads(file_payloads: list) -> dict[str, Any]:
                         # Otherwise a mixed chart page could reintroduce an
                         # identity-bearing line when strict minimization is off.
                         llm_segments = redact_identity_lines_for_non_identity_task(llm_segments)
+                    if operational_class == "corporate":
+                        if mixed_sensitive_page:
+                            # A second model pass must honor the same page-level
+                            # fail-closed boundary as primary extraction.
+                            review_privacy_blocked = True
+                        else:
+                            review_segments_by_class["corporate"].extend(llm_segments)
                     visual_pages_for_extraction = (
                         []
                         if mixed_sensitive_page or identity_line_redaction_required
@@ -3491,6 +3626,8 @@ async def extract_payload_from_uploads(file_payloads: list) -> dict[str, Any]:
                     "operational_classes": document_operational_classes,
                     "results": {},
                     "segments": {},
+                    "review_segments": review_segments_by_class,
+                    "review_privacy_blocked": review_privacy_blocked,
                     "processing_errors": processing_errors[processing_error_start:],
                 }
                 for class_name, (result_collection, segment_collection) in class_collections.items():
@@ -3592,6 +3729,12 @@ async def extract_payload_from_uploads(file_payloads: list) -> dict[str, Any]:
                             "identity": [],
                             "other": [],
                         },
+                        "review_segments": {
+                            "corporate": [],
+                            "identity": [],
+                            "other": [],
+                        },
+                        "review_privacy_blocked": True,
                         "processing_errors": [error],
                     }
                 )
@@ -3765,6 +3908,7 @@ async def extract_payload_from_uploads(file_payloads: list) -> dict[str, Any]:
     documents: list[dict[str, Any]] = []
     corporate_source_document_ids: list[str] = []
     target_groups: dict[str, list[dict[str, Any]]] = {}
+    corporate_review_ordinal = 0
     for record in document_records:
         record_results = record["results"].get("corporate") or []
         record_segments = record["segments"].get("corporate") or []
@@ -3863,6 +4007,21 @@ async def extract_payload_from_uploads(file_payloads: list) -> dict[str, Any]:
             "quality": record_quality,
             "processing_errors": record_errors,
         }
+        ai_document_review: AIDocumentReviewResult | None = None
+        if "corporate" in record.get("operational_classes", []):
+            corporate_review_ordinal += 1
+            if record_payload is None:
+                ai_document_review = unavailable_ai_review(
+                    "extraction_incomplete",
+                    source_document_id=record["source_document_id"],
+                )
+            elif record.get("review_privacy_blocked"):
+                ai_document_review = unavailable_ai_review(
+                    "privacy_guard",
+                    source_document_id=record["source_document_id"],
+                )
+            if ai_document_review is not None:
+                document_entry["ai_document_review"] = ai_document_review.model_dump(mode="json")
         documents.append(document_entry)
         if record_payload is None:
             continue
@@ -3872,6 +4031,9 @@ async def extract_payload_from_uploads(file_payloads: list) -> dict[str, Any]:
             "segments": record_segments,
             "payload": record_payload,
             "document_entry": document_entry,
+            "ai_document_review": ai_document_review,
+            "review_segments": record.get("review_segments", {}).get("corporate") or [],
+            "review_ordinal": corporate_review_ordinal,
         }
         document_payload_items.append(item)
         graph = record_payload.get("graph") or {}
@@ -3937,6 +4099,11 @@ async def extract_payload_from_uploads(file_payloads: list) -> dict[str, Any]:
         for item in grouped_items:
             item["document_entry"]["target_entity_ids"].append(target_id)
             item["document_entry"]["target_scope_ids"].append(target_scope_id)
+            # Each second pass stays document-local. Sending the merged target
+            # payload here would disclose sibling-document facts to a model call
+            # that has no corresponding sibling pages and could create false
+            # mismatch findings. Target presentation aggregates the independent,
+            # source-bound document reviews below.
         registry_subject = extracted_company_from_corporate_payload(group_payload, require_resolved_target=True)
         target_errors = [
             error
@@ -3969,6 +4136,69 @@ async def extract_payload_from_uploads(file_payloads: list) -> dict[str, Any]:
         targets.append(target_entry)
         target_group_payloads.append((group_payload, grouped_items))
 
+    pending_review_items = [
+        item
+        for item in document_payload_items
+        if item.get("ai_document_review") is None
+    ]
+    if pending_review_items:
+        remaining_job_seconds = (
+            JOB_PROCESSING_TIMEOUT_SECONDS
+            - (time.monotonic() - extraction_started_at)
+            - 20.0
+        )
+        if ENABLE_AI_DOCUMENT_REVIEW and remaining_job_seconds < AI_DOCUMENT_REVIEW_TIMEOUT_SECONDS + 5.0:
+            pending_results = [
+                unavailable_ai_review(
+                    "job_review_budget_exhausted",
+                    source_document_id=item["source_document_id"],
+                )
+                for item in pending_review_items
+            ]
+        else:
+            # Calls are independent and capped by AI_DOCUMENT_REVIEW_MAX_DOCUMENTS.
+            # Starting them together bounds wall-clock latency to one SDK timeout
+            # window instead of multiplying it by the dossier document count.
+            pending_results = await asyncio.gather(
+                *(
+                    _run_ai_document_review(
+                        source_document_id=item["source_document_id"],
+                        segments=item["review_segments"],
+                        extracted_payload={
+                            **item.get("review_extracted_payload", item["payload"]),
+                            "document_class": item["document_entry"]["document_class"],
+                            "issued_at": item["document_entry"].get("issued_at"),
+                            "as_of_date": item["document_entry"].get("as_of_date"),
+                            "registration_date": item["document_entry"].get("registration_date"),
+                            "is_historical": item["document_entry"].get("is_historical", False),
+                            "freshness_status": item["document_entry"].get("freshness_status"),
+                        },
+                        processing_errors=item["document_entry"].get("processing_errors") or [],
+                        review_ordinal=item["review_ordinal"],
+                    )
+                    for item in pending_review_items
+                )
+            )
+        for item, review in zip(pending_review_items, pending_results, strict=True):
+            item["ai_document_review"] = review
+            item["document_entry"]["ai_document_review"] = review.model_dump(mode="json")
+
+    # The extraction completeness status remains deterministic and deliberately
+    # orthogonal to a non-authoritative model audit. Review findings are exposed
+    # separately and never mutate graph facts or UBO conclusions.
+    for target_entry, (_group_payload, grouped_items) in zip(
+        targets,
+        target_group_payloads,
+        strict=True,
+    ):
+        target_reviews = [
+            item["ai_document_review"]
+            for item in grouped_items
+            if isinstance(item.get("ai_document_review"), AIDocumentReviewResult)
+        ]
+        if target_reviews:
+            target_entry["ai_document_review"] = aggregate_ai_reviews(target_reviews).model_dump(mode="json")
+
     resolved_corporate_document_ids = {
         item["source_document_id"]
         for _, grouped_items in target_group_payloads
@@ -3980,10 +4210,6 @@ async def extract_payload_from_uploads(file_payloads: list) -> dict[str, Any]:
         if source_document_id not in resolved_corporate_document_ids
     ]
     has_unresolved_corporate_documents = bool(unresolved_corporate_document_ids)
-    automatic_registry_target_is_unambiguous = (
-        len(targets) == 1
-        and not has_unresolved_corporate_documents
-    )
 
     if len(targets) == 1 and not has_unresolved_corporate_documents:
         # The legacy single-target projection keeps unscoped entity IDs. Reuse
@@ -4136,6 +4362,9 @@ async def extract_payload_from_uploads(file_payloads: list) -> dict[str, Any]:
         elif failed_class == "other":
             other_payload = build_failed_graph_section()
 
+    for record in document_records:
+        for review_segments in (record.get("review_segments") or {}).values():
+            clear_document_segments(review_segments)
     clear_document_segments(corporate_segments)
     clear_document_segments(other_segments)
     clear_document_segments(identity_segments)
@@ -4145,9 +4374,9 @@ async def extract_payload_from_uploads(file_payloads: list) -> dict[str, Any]:
         and not identity_payload
         and not other_payload
     ):
-        # Partial extractions must not spend registry quota or resolve identity
-        # from an incomplete document result.
-        if not processing_errors and automatic_registry_target_is_unambiguous:
+        # Eligibility is evaluated independently inside each resolved target;
+        # an unrelated failed document must not suppress a safe target check.
+        if corporate_payload.get("targets"):
             corporate_payload = await maybe_attach_registry_check(corporate_payload)
         payload = {
             **corporate_payload,
@@ -4174,7 +4403,7 @@ async def extract_payload_from_uploads(file_payloads: list) -> dict[str, Any]:
             "identity_result": identity_payload,
         }
     else:
-        if corporate_payload and not processing_errors and automatic_registry_target_is_unambiguous:
+        if corporate_payload and corporate_payload.get("targets"):
             corporate_payload = await maybe_attach_registry_check(corporate_payload)
         payload = {
             "document_result_type": "mixed",

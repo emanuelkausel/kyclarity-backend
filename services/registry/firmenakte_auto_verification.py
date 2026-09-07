@@ -11,6 +11,7 @@ from domain.source_provenance import (
     EscalationCategory,
     Materiality,
     ResolutionStatus,
+    SourceSnapshot,
 )
 from domain.logging_utils import log_event
 from services.registry.firmenakte_client import (
@@ -195,6 +196,47 @@ def _decorate(
     if scope_binding_status is not None:
         decorated["scope_binding_status"] = scope_binding_status
     return RegistryCheckResult.model_validate(decorated)
+
+
+def rebind_automatic_firmenakte_result(
+    result: RegistryCheckResult,
+    extracted: ExtractedCompanyData,
+    *,
+    target_entity_id: str,
+    source_document_id: str | None,
+) -> RegistryCheckResult:
+    """Reconcile a reused provider snapshot against one server-bound target.
+
+    Request-local deduplication may share one provider observation between two
+    exact company identities.  The submitted facts and correlation scope must
+    still be rebuilt independently so no first-target comparison leaks into a
+    second target result.
+    """
+
+    if result.source_snapshot is None:
+        snapshot = unavailable_firmenakte_snapshot("unknown")
+        resolved = False
+        reason = "prior_attempt_outcome_unknown"
+    else:
+        snapshot = SourceSnapshot.model_validate(
+            result.source_snapshot.model_dump(mode="python")
+        )
+        resolved = result.unique_company_resolved
+        reason = result.resolution_reason or "prior_attempt_outcome_unknown"
+    rebound = reconcile_firmenakte_snapshot(
+        extracted,
+        snapshot,
+        target_entity_id=target_entity_id,
+        source_document_id=source_document_id,
+    )
+    return _decorate(
+        rebound,
+        extracted,
+        request_count=result.provider_request_count,
+        resolved=resolved,
+        reason=reason,
+        scope_binding_status="server_bound",
+    )
 
 
 def _safe_provider_failure(

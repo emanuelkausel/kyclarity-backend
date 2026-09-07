@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+from copy import deepcopy
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import patch
+
+from pydantic import ValidationError
 
 from api.response_schemas import CorporateExtractionResultContract
 from config.runtime import DocumentSegment, FileIngestionPlan, UploadedFilePayload
@@ -95,9 +98,9 @@ class MultiTargetContractTests(unittest.IsolatedAsyncioTestCase):
             "services.extraction_service.build_deterministic_document_facts",
             side_effect=_deterministic_result,
         ), patch(
-            "services.extraction_service.maybe_attach_registry_check",
-            new=AsyncMock(side_effect=lambda payload: payload),
-        ) as registry_mock:
+            "services.registry.reconciliation.ENABLE_AT_REGISTRY_AUTO_ENRICHMENT",
+            False,
+        ):
             payload = await extract_payload_from_uploads(uploads)
 
         corporate = payload["corporate_result"]
@@ -110,9 +113,21 @@ class MultiTargetContractTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(validated_contract.targets), 6)
         self.assertEqual(len({target["target_entity_id"] for target in corporate["targets"]}), 6)
         self.assertTrue(all(candidate["entity_id"] for candidate in corporate["graph"]["target_candidates"]))
-        registry_mock.assert_not_awaited()
+        self.assertNotIn("registry_check", corporate)
 
         for target in corporate["targets"]:
+            self.assertEqual(
+                target["registry_check"]["resolution_reason"],
+                "automatic_check_disabled",
+            )
+            self.assertFalse(
+                target["registry_check"]["automatic_verification_attempted"]
+            )
+            self.assertEqual(target["registry_check"]["provider_request_count"], 0)
+            self.assertEqual(
+                target["registry_check"]["target_entity_id"],
+                target["target_scope_id"],
+            )
             self.assertEqual(len(target["source_document_ids"]), 1)
             expected_document_id = target["source_document_ids"][0]
             for fact in [*target["entities"], *target["relationships"]]:
@@ -123,14 +138,23 @@ class MultiTargetContractTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(fact["extraction_method"])
                 self.assertTrue(fact["evidence_references"])
 
+        wrong_scope = deepcopy(corporate)
+        wrong_check = wrong_scope["targets"][0]["registry_check"]
+        wrong_check["target_entity_id"] = "unrelated-target-scope"
+        wrong_check["requested_target_entity_id"] = "unrelated-target-scope"
+        with self.assertRaisesRegex(ValidationError, "target_scope_id"):
+            CorporateExtractionResultContract.model_validate(wrong_scope)
+
     async def test_single_target_preserves_legacy_projection(self) -> None:
         filename = "single-company.txt"
         plan = _plan(filename, "Single Synthetic GmbH")
-        registry = AsyncMock(side_effect=lambda payload: payload)
         with patch("services.extraction_service.route_uploaded_file", return_value=plan), patch(
             "services.extraction_service.build_deterministic_document_facts",
             side_effect=_deterministic_result,
-        ), patch("services.extraction_service.maybe_attach_registry_check", new=registry):
+        ), patch(
+            "services.registry.reconciliation.ENABLE_AT_REGISTRY_AUTO_ENRICHMENT",
+            False,
+        ):
             payload = await extract_payload_from_uploads(
                 [UploadedFilePayload(filename=filename, content_type="text/plain", raw=b"synthetic")]
             )
@@ -155,7 +179,17 @@ class MultiTargetContractTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(corporate["dossier"]["target_entity_ids"], [corporate["graph"]["target_entity_id"]])
         self.assertEqual(corporate["dossier"]["target_scope_ids"], [corporate["graph"]["target_entity_id"]])
-        registry.assert_awaited_once()
+        self.assertEqual(corporate["registry_check"], corporate["targets"][0]["registry_check"])
+        self.assertEqual(payload["registry_check"], corporate["registry_check"])
+        self.assertEqual(
+            corporate["registry_check"]["resolution_reason"],
+            "automatic_check_disabled",
+        )
+
+        global_only = deepcopy(corporate)
+        global_only["targets"][0]["registry_check"] = None
+        with self.assertRaisesRegex(ValidationError, "must mirror"):
+            CorporateExtractionResultContract.model_validate(global_only)
 
 
 if __name__ == "__main__":

@@ -16,7 +16,27 @@ services:
         value: "1"
       - key: JOB_PROCESSING_TIMEOUT_SECONDS
         value: "900"
+      - key: ENABLE_AI_DOCUMENT_REVIEW
+        value: "true"
+      - key: AI_DOCUMENT_REVIEW_MAX_DOCUMENTS
+        value: "6"
+      - key: AI_DOCUMENT_REVIEW_MAX_PAGES
+        value: "3"
+      - key: AI_DOCUMENT_REVIEW_MAX_TEXT_CHARS
+        value: "8000"
+      - key: AI_DOCUMENT_REVIEW_TIMEOUT_SECONDS
+        value: "45"
+      - key: ENABLE_AT_REGISTRY_CHECK
+        value: "true"
+      - key: ENABLE_AT_REGISTRY_AUTO_ENRICHMENT
+        value: "true"
+      - key: ENABLE_FIRMENAKTE_PROVIDER
+        value: "true"
+      - key: AT_REGISTRY_PROVIDER
+        value: "firmenakte"
       - key: OPENAI_API_KEY
+        sync: false
+      - key: FIRMENAKTE_API_KEY
         sync: false
       # Production-like auth requires scoped credentials. Configure one of:
       # - KYCLARITY_SERVICE_CREDENTIALS_JSON

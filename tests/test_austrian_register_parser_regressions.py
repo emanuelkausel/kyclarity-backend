@@ -10,6 +10,7 @@ os.environ.setdefault("OPENAI_API_KEY", "test-openai-key")
 from api.response_schemas import ExtractionResultContract
 from config.runtime import DocumentSegment, FileIngestionPlan
 from services.ingestion_service import classify_document_structure
+from services.document_metadata import build_document_metadata
 from services.parser_service import (
     extract_registration_number,
     parse_austrian_person_registry_entries,
@@ -627,6 +628,78 @@ class AustrianRegisterParserRegressions(unittest.TestCase):
 
         self.assertEqual(document_class, "formation_deed")
         self.assertIn("formation-deed terminology detected", reasons)
+
+    def test_legacy_ascii_sanitized_formation_filename_is_classified_as_deed(self):
+        segment = synthetic_segment(
+            "FIRMENBUCH\n"
+            "FIRMA\nSynthetic Formation Target GmbH\n"
+            "RECHTSFORM\nGesellschaft mit beschränkter Haftung"
+        )
+
+        document_class, reasons = classify_document_structure(
+            filename="synthetic_Errichtungserkla_rung_vom_01.02.2030.pdf",
+            pipeline="text",
+            segments=[segment],
+            visual_pages=[],
+        )
+
+        self.assertEqual(document_class, "formation_deed")
+        self.assertIn("formation-deed terminology detected", reasons)
+
+    def test_legacy_filename_carries_formation_semantics_through_parser_and_metadata(self):
+        source_file = "synthetic_Errichtungserkla_rung_vom_01.02.2030.pdf"
+        segment = DocumentSegment(
+            source_file=source_file,
+            source_document_id="document-at-formation",
+            page=1,
+            extraction_method="pdf_text",
+            text=(
+                "FIRMENBUCH\nFIRMA\nSynthetic Formation Target GmbH\n"
+                "RECHTSFORM\nGesellschaft mit beschränkter Haftung\n"
+                "Die Firma der Gesellschaft lautet Synthetic Formation Target GmbH.\n"
+                "Das Stammkapital beträgt EUR 35.000,00.\n"
+                "Alleingesellschafterin ist Morgan Example und übernimmt die gesamte "
+                "Stammeinlage von EUR 35.000,00; hierauf geleistet EUR 10.000,00."
+            ),
+        )
+        document_class, _reasons = classify_document_structure(
+            filename=source_file,
+            pipeline="text",
+            segments=[segment],
+            visual_pages=[],
+        )
+        plan = FileIngestionPlan(
+            pipeline="text",
+            segments=[segment],
+            relevant_segments=[segment],
+            visual_pages=[],
+            document_class=document_class,
+            source_document_id=segment.source_document_id,
+            extraction_method=segment.extraction_method,
+        )
+
+        result, sufficient, _notes = build_deterministic_document_facts(plan)
+        ownerships = [
+            relationship
+            for relationship in result.relationships
+            if relationship.relationship_type == "owns"
+        ]
+        metadata = build_document_metadata(
+            document_class=document_class,
+            segments=[segment],
+            source_file=source_file,
+        )
+
+        self.assertTrue(sufficient)
+        self.assertEqual(document_class, "formation_deed")
+        self.assertEqual(len(ownerships), 1)
+        self.assertEqual(ownerships[0].from_entity_name, "Morgan Example")
+        self.assertEqual(ownerships[0].ownership_percent, 100.0)
+        self.assertEqual(ownerships[0].amount, 35000.0)
+        self.assertEqual(ownerships[0].paid_amount, 10000.0)
+        self.assertEqual(metadata["issued_at"], "2030-02-01")
+        self.assertEqual(metadata["as_of_date"], "2030-02-01")
+        self.assertTrue(metadata["is_historical"])
 
     def test_company_agreement_heading_with_formation_clause_is_historical(self):
         segment = synthetic_segment(

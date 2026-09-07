@@ -43,16 +43,26 @@ from config.runtime import (
 )
 from domain.logging_utils import log_event
 from domain.normalization import normalize_whitespace
-from parsers.corporate_sections import is_formation_document
+from parsers.corporate_sections import (
+    LI_GRID_HEADER_PATTERNS,
+    is_formation_document,
+    parse_liechtenstein_ownerships,
+)
+from services.document_metadata import build_document_metadata
 from services.parser_service import (
     AUSTRIAN_PERSON_REGISTRY_HISTORY_BOUNDARY,
     AUSTRIAN_PERSON_REGISTRY_START,
     AUSTRIAN_PERSON_REGISTRY_STOP,
+    _austrian_person_registry_row_label,
+    _company_names_are_close_ocr_variants,
+    _find_liechtenstein_register_subject_row,
     extract_shareholder_contributions,
     extract_identity_visible_name_candidates_from_text,
     extract_ownership_row_hints,
     has_register_ownership_markers,
     parse_austrian_person_registry_entries,
+    parse_register_address,
+    parse_registered_seat,
     parse_register_role_assignments,
     parse_register_subject_entity,
 )
@@ -68,10 +78,16 @@ _LIECHTENSTEIN_REGISTER_MARKER = re.compile(
     r"(?:\bFL[-\s]?\d|\bliechtenstein\b|\bhandelsregister(?:auszug)?\b)",
     re.I,
 )
+_LIECHTENSTEIN_OWNERSHIP_MARKER = re.compile(
+    r"\b(?:stammkapital|stammeinlage|gesellschafter(?:/in)?|anteil(?:e)?)\b",
+    re.I,
+)
 _REGISTER_OCR_FALLBACK_DPI = 240
 _PERSON_REGISTRY_OCR_DPI = 300
+_PERSON_REGISTRY_OCR_ALTERNATE_DPI = 360
 _PERSON_REGISTRY_OCR_MAX_PAGES = 2
 _PERSON_REGISTRY_OCR_METHOD = "ocr_person_registry_psm6"
+_PERSON_REGISTRY_OCR_ALTERNATE_METHOD = "ocr_person_registry_psm6_alt"
 _STRONG_AUSTRIAN_REGISTER_MARKER = re.compile(
     r"\b(?:firmenbuch|vollzugs(?:[uü]bersicht|uebersicht))\b|"
     r"\bFN\s*\d{1,8}\s*[a-z]\b",
@@ -98,6 +114,228 @@ def _register_ocr_quality_score(text: str) -> tuple[int, int, int]:
         or bool(re.search(r"\bFL[-\s]?\d{1,8}(?:\.\d{3}\.\d{3}-\d)?\b", normalized, re.I))
     )
     return complete_identity, structural_lines, len(normalized.splitlines())
+
+
+def _select_structurally_complete_liechtenstein_ocr_candidate(
+    candidates: list[str],
+    *,
+    filename: str,
+    page_number: int,
+    original_text: str | None = None,
+) -> str | None:
+    """Select a complete LI OCR ownership grid without replacing sound facts.
+
+    OCR layout modes can preserve different columns from the same scanned
+    table.  A mode is eligible only when one line contains both required
+    shareholder-header meanings and the existing conservative parser resolves
+    a subject plus coherent ownership facts without any table ambiguity. A
+    whole candidate is preferred when it preserves the baseline subject,
+    roles, location, and dates. Otherwise only that candidate's already-parsed
+    ownership header and evidence rows are appended to the baseline. Rows from
+    competing OCR interpretations are never combined.
+    """
+
+    baseline_segment = DocumentSegment(
+        source_file=filename or None,
+        page=page_number,
+        text=normalize_layout_text(original_text or ""),
+        extraction_method="ocr",
+    )
+    baseline_subject = parse_register_subject_entity([baseline_segment])
+    baseline_roles = set(_register_role_signature([baseline_segment]))
+    baseline_address = parse_register_address([baseline_segment])[0]
+    baseline_seat = parse_registered_seat(
+        [baseline_segment],
+        subject_name=baseline_subject.name if baseline_subject is not None else None,
+    )
+    baseline_metadata = build_document_metadata(
+        document_class="corporate_register_excerpt",
+        segments=[baseline_segment],
+        source_file=filename or None,
+    )
+
+    for candidate in candidates:
+        normalized = normalize_layout_text(candidate)
+        if not normalized:
+            continue
+        complete_header_present = any(
+            {kind for kind, pattern in LI_GRID_HEADER_PATTERNS if pattern.search(line)}
+            >= {"owner", "subscribed"}
+            for line in normalized.splitlines()
+        )
+        if not complete_header_present:
+            continue
+
+        segment = DocumentSegment(
+            source_file=filename or None,
+            page=page_number,
+            text=normalized,
+            extraction_method="ocr",
+        )
+        ambiguities: list[str] = []
+        ownerships = parse_liechtenstein_ownerships(
+            [segment],
+            ambiguities=ambiguities,
+        )
+        if ambiguities or not ownerships:
+            continue
+        if any(
+            ownership.amount is None or ownership.ownership_percent is None
+            for ownership in ownerships
+        ):
+            continue
+        candidate_subject_row = _find_liechtenstein_register_subject_row(segment)
+        if candidate_subject_row is None:
+            continue
+        candidate_subject = parse_register_subject_entity([segment])
+        if baseline_subject is not None:
+            if candidate_subject is None:
+                continue
+            same_registration = bool(
+                baseline_subject.registration_number
+                and candidate_subject.registration_number
+                == baseline_subject.registration_number
+            )
+            names_are_close = _company_names_are_close_ocr_variants(
+                baseline_subject.name,
+                candidate_subject.name,
+            )
+            same_legal_form = bool(
+                (baseline_form := detect_legal_form(baseline_subject.name))
+                and (candidate_form := detect_legal_form(candidate_subject.name))
+                and baseline_form.casefold() == candidate_form.casefold()
+            )
+            # An exact registration number is stronger identity evidence than
+            # OCR-string similarity, but retain the legal-form guard so a
+            # neighbouring grid company cannot become the subject.
+            if not names_are_close and not (same_registration and same_legal_form):
+                continue
+            if baseline_subject.registration_number and not same_registration:
+                continue
+
+        complete_header = next(
+            (
+                line
+                for line in normalized.splitlines()
+                if {
+                    kind
+                    for kind, pattern in LI_GRID_HEADER_PATTERNS
+                    if pattern.search(line)
+                }
+                >= {"owner", "subscribed"}
+            ),
+            None,
+        )
+        if complete_header is None:
+            continue
+
+        candidate_seat = parse_registered_seat(
+            [segment],
+            subject_name=baseline_subject.name if baseline_subject is not None else None,
+        )
+        candidate_metadata = build_document_metadata(
+            document_class="corporate_register_excerpt",
+            segments=[segment],
+            source_file=filename or None,
+        )
+        baseline_dates = tuple(
+            baseline_metadata.get(key)
+            for key in ("issued_at", "as_of_date", "registration_date")
+        )
+        candidate_dates = tuple(
+            candidate_metadata.get(key)
+            for key in ("issued_at", "as_of_date", "registration_date")
+        )
+        baseline_text = normalize_layout_text(original_text or "")
+        if not baseline_text:
+            return normalized
+        if (
+            _register_subject_signature([segment])
+            == _register_subject_signature([baseline_segment])
+            and set(_register_role_signature([segment])) == baseline_roles
+            and parse_register_address([segment])[0] == baseline_address
+            and (candidate_seat or {}).get("seat") == (baseline_seat or {}).get("seat")
+            and all(
+                baseline_value is None or candidate_value == baseline_value
+                for baseline_value, candidate_value in zip(
+                    baseline_dates,
+                    candidate_dates,
+                    strict=True,
+                )
+            )
+        ):
+            return normalized
+
+        # Retain the low-resolution subject, date, seat, and role evidence,
+        # remove only its demonstrably incomplete capital-grid header, and add
+        # the complete high-resolution header-bound ownership rows. This avoids
+        # replacing unrelated facts with a different OCR interpretation.
+        baseline_lines: list[str] = []
+        for line in normalize_layout_text(original_text or "").splitlines():
+            header_kinds = {
+                kind for kind, pattern in LI_GRID_HEADER_PATTERNS if pattern.search(line)
+            }
+            if len(header_kinds) >= 2 and not {"owner", "subscribed"}.issubset(
+                header_kinds
+            ):
+                continue
+            baseline_lines.append(line)
+        composite_text = normalize_layout_text(
+            "\n".join(
+                [
+                    *baseline_lines,
+                    complete_header,
+                    *(ownership.evidence_text for ownership in ownerships),
+                ]
+            )
+        )
+        composite_segment = DocumentSegment(
+            source_file=filename or None,
+            page=page_number,
+            text=composite_text,
+            extraction_method="ocr",
+        )
+        composite_ambiguities: list[str] = []
+        composite_ownerships = parse_liechtenstein_ownerships(
+            [composite_segment],
+            ambiguities=composite_ambiguities,
+        )
+        if (
+            composite_ambiguities
+            or not composite_ownerships
+            or any(
+                ownership.amount is None or ownership.ownership_percent is None
+                for ownership in composite_ownerships
+            )
+        ):
+            continue
+        if _register_subject_signature([composite_segment]) != _register_subject_signature(
+            [baseline_segment]
+        ):
+            continue
+        if set(_register_role_signature([composite_segment])) != baseline_roles:
+            continue
+        if parse_register_address([composite_segment])[0] != baseline_address:
+            continue
+        composite_seat = parse_registered_seat(
+            [composite_segment],
+            subject_name=baseline_subject.name if baseline_subject is not None else None,
+        )
+        if (composite_seat or {}).get("seat") != (baseline_seat or {}).get("seat"):
+            continue
+        composite_metadata = build_document_metadata(
+            document_class="corporate_register_excerpt",
+            segments=[composite_segment],
+            source_file=filename or None,
+        )
+        if any(
+            baseline_metadata.get(key) is not None
+            and composite_metadata.get(key) != baseline_metadata.get(key)
+            for key in ("issued_at", "as_of_date", "registration_date")
+        ):
+            continue
+        return composite_text
+    return None
 
 
 def detect_input_kind(filename: str, content_type: str) -> str:
@@ -193,6 +431,7 @@ def extract_text_with_ocr(
                 not identity_hint
                 and dpi < _REGISTER_OCR_FALLBACK_DPI
                 and _LIECHTENSTEIN_REGISTER_MARKER.search(text)
+                and _LIECHTENSTEIN_OWNERSHIP_MARKER.search(text)
             )
             if needs_austrian_retry or needs_liechtenstein_retry:
                 try:
@@ -203,7 +442,30 @@ def extract_text_with_ocr(
                         last_page=page_number,
                     )
                     fallback_candidates = []
-                    if fallback_images:
+                    selected_candidate = None
+                    if fallback_images and needs_liechtenstein_retry:
+                        # Stop as soon as one whole-page interpretation satisfies
+                        # all parser and preservation invariants. This bounds the
+                        # common successful case to one high-resolution OCR pass.
+                        for config in (None, "--psm 4", "--psm 6"):
+                            kwargs = {"lang": lang}
+                            if config is not None:
+                                kwargs["config"] = config
+                            candidate = pytesseract.image_to_string(
+                                fallback_images[0].convert("RGB"),
+                                **kwargs,
+                            )
+                            selected_candidate = (
+                                _select_structurally_complete_liechtenstein_ocr_candidate(
+                                    [candidate],
+                                    filename=filename,
+                                    page_number=page_number,
+                                    original_text=text,
+                                )
+                            )
+                            if selected_candidate is not None:
+                                break
+                    elif fallback_images:
                         fallback_candidates = [
                             pytesseract.image_to_string(
                                 fallback_images[0].convert("RGB"),
@@ -226,44 +488,20 @@ def extract_text_with_ocr(
                             for candidate in normalized_candidates
                             if _COMPLETE_AUSTRIAN_FN.search(candidate)
                         ]
-                    if normalized_candidates:
-                        if needs_liechtenstein_retry and len(normalized_candidates) >= 2:
-                            high_resolution_table = normalized_candidates[1]
-                            # PSM 4 is materially better at preserving the LI
-                            # shareholder grid, while the low-resolution pass
-                            # can retain an explicit administration row that it
-                            # drops. Fuse only bounded role-bearing rows; never
-                            # append the second full OCR transcription because
-                            # conflicting money cells would become duplicate
-                            # economic assertions.
-                            base_lines = normalize_layout_text(text).splitlines()
-                            subject_rows: list[str] = []
-                            for index, line in enumerate(base_lines):
-                                if re.search(r"\bFL[-\s]?\d", line, re.I):
-                                    subject_rows.append(line)
-                                if re.search(r"\bfirma\b", line, re.I) and re.search(
-                                    r"\bsitz\b", line, re.I
-                                ):
-                                    subject_rows.append(line)
-                                    if index + 1 < len(base_lines):
-                                        subject_rows.append(base_lines[index + 1])
-                            explicit_role_rows = [
-                                line
-                                for line in base_lines
-                                if re.search(
-                                    r"\b(?:gesch[aä]ftsf[uü]hrer|revisionsstelle|abschlusspr[uü]fer)\b",
-                                    line,
-                                    re.I,
-                                )
-                                and not re.search(r"\b(?:zweck|interesse\s+der\s+gesellschaft)\b", line, re.I)
-                            ]
-                            text = normalize_layout_text(
-                                "\n".join(
-                                    [*subject_rows, high_resolution_table, *explicit_role_rows]
-                                )
-                            )
+                    if needs_liechtenstein_retry:
+                        if selected_candidate is not None:
+                            text = selected_candidate
                         else:
-                            text = max(normalized_candidates, key=_register_ocr_quality_score)
+                            # Keep the original OCR transcription.  An incomplete
+                            # retry must not erase non-ownership evidence.
+                            log_event(
+                                logging.INFO,
+                                "No structurally complete LI OCR retry candidate was selected",
+                                step="extract_ocr",
+                                status="fallback",
+                            )
+                    elif normalized_candidates:
+                        text = max(normalized_candidates, key=_register_ocr_quality_score)
                 except Exception:
                     # The original low-resolution OCR remains usable evidence;
                     # a best-effort local retry must never erase it.
@@ -356,7 +594,9 @@ def _bounded_austrian_person_registry_segments(
                 _copy_segment_with_text(
                     segment,
                     "\n".join(selected_lines),
-                    extraction_method=_PERSON_REGISTRY_OCR_METHOD,
+                    extraction_method=(
+                        segment.extraction_method or _PERSON_REGISTRY_OCR_METHOD
+                    ),
                 )
             )
     return bounded, found_start and found_stop
@@ -449,6 +689,235 @@ def _register_role_signature(
     )
 
 
+def _person_registry_scope_matches(
+    entry: dict[str, Any],
+    contribution: dict[str, Any],
+) -> bool:
+    """Require one exact document scope before combining OCR observations."""
+
+    contribution_document_id = contribution.get("source_document_id")
+    entry_document_id = entry.get("source_document_id")
+    if contribution_document_id or entry_document_id:
+        return bool(
+            contribution_document_id
+            and entry_document_id
+            and contribution_document_id == entry_document_id
+        )
+    contribution_file = contribution.get("source_file")
+    entry_file = entry.get("source_file")
+    return bool(
+        contribution_file
+        and entry_file
+        and contribution_file == entry_file
+    )
+
+
+def _unique_unresolved_company_rows(
+    contributions: list[dict[str, Any]],
+) -> list[tuple[dict[str, Any], str]]:
+    """Select only unresolved company facts carrying a unique printed row key."""
+
+    marked: list[tuple[dict[str, Any], str]] = []
+    for contribution in contributions:
+        if not detect_legal_form(contribution.get("name") or ""):
+            continue
+        row_label = _austrian_person_registry_row_label(
+            contribution.get("evidence_text")
+        )
+        if row_label:
+            marked.append((contribution, row_label))
+    label_counts: dict[tuple[str | None, str | None, str], int] = defaultdict(int)
+    for contribution, row_label in marked:
+        label_counts[
+            (
+                contribution.get("source_document_id"),
+                contribution.get("source_file"),
+                row_label,
+            )
+        ] += 1
+    return [
+        (contribution, row_label)
+        for contribution, row_label in marked
+        if not contribution.get("registration_number")
+        and label_counts[
+            (
+                contribution.get("source_document_id"),
+                contribution.get("source_file"),
+                row_label,
+            )
+        ]
+        == 1
+    ]
+
+
+def _render_bounded_person_registry_variant(
+    pdf_bytes: bytes,
+    filename: str,
+    source_segments: list[DocumentSegment],
+    *,
+    pages: list[int],
+    dpi: int,
+    method: str,
+    lang: str,
+) -> tuple[list[DocumentSegment], bool]:
+    """OCR one bounded PERSONEN variant while retaining page/source metadata."""
+
+    retry_segments: list[DocumentSegment] = []
+    for page_number in pages:
+        try:
+            images = convert_from_bytes(
+                pdf_bytes,
+                dpi=dpi,
+                first_page=page_number,
+                last_page=page_number,
+            )
+            if not images:
+                return [], False
+            retry_text = pytesseract.image_to_string(
+                images[0].convert("RGB"),
+                lang=lang,
+                config="--psm 6",
+            )
+        except Exception:
+            log_event(
+                logging.WARNING,
+                "Bounded Austrian PERSONEN OCR retry failed",
+                step="extract_ocr",
+                status="fallback",
+                error_type="OCRRetryError",
+                exc_info=False,
+            )
+            return [], False
+        normalized = normalize_layout_text(retry_text)
+        if not normalized:
+            continue
+        source_document_ids = {
+            segment.source_document_id
+            for segment in source_segments
+            if segment.page == page_number and segment.source_document_id
+        }
+        retry_segments.append(
+            DocumentSegment(
+                source_file=filename or None,
+                source_document_id=(
+                    next(iter(source_document_ids))
+                    if len(source_document_ids) == 1
+                    else None
+                ),
+                page=page_number,
+                text=normalized,
+                extraction_method=method,
+            )
+        )
+    return _bounded_austrian_person_registry_segments(retry_segments)
+
+
+def _merge_person_registry_variant_rows(
+    primary_segments: list[DocumentSegment],
+    alternate_segments: list[DocumentSegment],
+    unresolved_rows: list[tuple[dict[str, Any], str]],
+) -> tuple[list[DocumentSegment], int]:
+    """Add only corroborating alternate rows; conflicting OCR stays unresolved."""
+
+    primary_entries = parse_austrian_person_registry_entries(primary_segments)
+    alternate_entries = parse_austrian_person_registry_entries(alternate_segments)
+    all_entries = [*primary_entries, *alternate_entries]
+    additions: list[DocumentSegment] = []
+    used_registrations: set[str] = set()
+
+    for contribution, row_label in unresolved_rows:
+        source_legal_form = detect_legal_form(contribution.get("name") or "")
+        if not source_legal_form:
+            continue
+        scoped_label_entries = [
+            entry
+            for entry in all_entries
+            if entry.get("row_label") == row_label
+            and _person_registry_scope_matches(entry, contribution)
+            and (entry_legal_form := detect_legal_form(entry.get("name") or ""))
+            and entry_legal_form.casefold() == source_legal_form.casefold()
+        ]
+        compatible_alternates = [
+            entry
+            for entry in alternate_entries
+            if entry in scoped_label_entries
+            and _company_names_are_close_ocr_variants(
+                contribution.get("name") or "",
+                entry.get("name") or "",
+            )
+        ]
+        registrations = {
+            entry.get("registration_number")
+            for entry in scoped_label_entries
+            if entry.get("registration_number")
+        }
+        if len(registrations) != 1 or not compatible_alternates:
+            continue
+        registration_number = next(iter(registrations))
+        # One OCR number appearing under two printed row markers is not safe
+        # evidence for either company, even when one name happens to be close.
+        registration_labels = {
+            entry.get("row_label")
+            for entry in all_entries
+            if entry.get("registration_number") == registration_number
+            and _person_registry_scope_matches(entry, contribution)
+        }
+        if registration_labels != {row_label} or registration_number in used_registrations:
+            continue
+        selected = min(
+            compatible_alternates,
+            key=lambda entry: (
+                entry.get("page") if entry.get("page") is not None else 10**9,
+                len(entry.get("evidence_text") or ""),
+            ),
+        )
+        additions.append(
+            DocumentSegment(
+                source_file=selected.get("source_file"),
+                source_document_id=selected.get("source_document_id"),
+                page=selected.get("page"),
+                # Recreate the two structural OCR lines from already parsed
+                # evidence. Flattened evidence text would join the row ordinal
+                # onto the company name and defeat the strict name check.
+                text=(
+                    f"{row_label} {selected.get('name') or ''}\n"
+                    f"{selected.get('registration_number') or ''}"
+                ),
+                extraction_method=_PERSON_REGISTRY_OCR_ALTERNATE_METHOD,
+            )
+        )
+        used_registrations.add(registration_number)
+    return [*primary_segments, *additions], len(additions)
+
+
+def _validated_person_registry_replacement(
+    base_segments: list[DocumentSegment],
+    replacement: list[DocumentSegment],
+    *,
+    base_contributions: list[dict[str, Any]],
+    base_subject_signature: tuple[Any, ...] | None,
+    base_role_signature: list[tuple[Any, ...]],
+) -> tuple[list[DocumentSegment], list[dict[str, Any]]] | None:
+    """Accept identity OCR only when every non-identity fact is unchanged."""
+
+    replaced_segments = _replace_austrian_person_registry_section(
+        base_segments,
+        replacement,
+    )
+    if replaced_segments is None:
+        return None
+    supplemented_contributions = extract_shareholder_contributions(replaced_segments)
+    if _contribution_signature(supplemented_contributions) != _contribution_signature(
+        base_contributions
+    ):
+        return None
+    if _register_subject_signature(replaced_segments) != base_subject_signature:
+        return None
+    if _register_role_signature(replaced_segments) != base_role_signature:
+        return None
+    return replaced_segments, supplemented_contributions
+
+
 def _supplement_austrian_person_registry_ocr(
     pdf_bytes: bytes,
     filename: str,
@@ -502,45 +971,14 @@ def _supplement_austrian_person_registry_ocr(
     ][:_PERSON_REGISTRY_OCR_MAX_PAGES]
     if not selected_pages:
         return segments
-    retry_segments: list[DocumentSegment] = []
-    for page_number in selected_pages:
-        try:
-            images = convert_from_bytes(
-                pdf_bytes,
-                dpi=_PERSON_REGISTRY_OCR_DPI,
-                first_page=page_number,
-                last_page=page_number,
-            )
-            if not images:
-                return segments
-            retry_text = pytesseract.image_to_string(
-                images[0].convert("RGB"),
-                lang=lang,
-                config="--psm 6",
-            )
-        except Exception:
-            log_event(
-                logging.WARNING,
-                "Bounded Austrian PERSONEN OCR retry failed",
-                step="extract_ocr",
-                status="fallback",
-                error_type="OCRRetryError",
-                exc_info=False,
-            )
-            return segments
-        normalized = normalize_layout_text(retry_text)
-        if normalized:
-            retry_segments.append(
-                DocumentSegment(
-                    source_file=filename or None,
-                    page=page_number,
-                    text=normalized,
-                    extraction_method=_PERSON_REGISTRY_OCR_METHOD,
-                )
-            )
-
-    bounded_retry, complete_retry = _bounded_austrian_person_registry_segments(
-        retry_segments
+    bounded_retry, complete_retry = _render_bounded_person_registry_variant(
+        pdf_bytes,
+        filename,
+        segments,
+        pages=selected_pages,
+        dpi=_PERSON_REGISTRY_OCR_DPI,
+        method=_PERSON_REGISTRY_OCR_METHOD,
+        lang=lang,
     )
     if not complete_retry:
         return segments
@@ -550,43 +988,81 @@ def _supplement_austrian_person_registry_ocr(
         entry.get("registration_number") for entry in retry_entries
     ]
     if (
-        not retry_entries
-        or any(not row_label for row_label in row_labels)
+        any(not row_label for row_label in row_labels)
         or any(not registration_number for registration_number in registration_numbers)
         or len(set(row_labels)) != len(row_labels)
         or len(set(registration_numbers)) != len(registration_numbers)
     ):
         return segments
 
-    replaced_segments = _replace_austrian_person_registry_section(
+    primary_replacement = _validated_person_registry_replacement(
         segments,
         bounded_retry,
+        base_contributions=base_contributions,
+        base_subject_signature=base_subject_signature,
+        base_role_signature=base_role_signature,
     )
-    if replaced_segments is None:
+    if primary_replacement is None:
         return segments
-    supplemented_contributions = extract_shareholder_contributions(replaced_segments)
-    if _contribution_signature(supplemented_contributions) != _contribution_signature(
-        base_contributions
-    ):
-        return segments
-    if _register_subject_signature(replaced_segments) != base_subject_signature:
-        return segments
-    if _register_role_signature(replaced_segments) != base_role_signature:
-        return segments
-    bound_after = sum(
+    replaced_segments, supplemented_contributions = primary_replacement
+    bound_after_primary = sum(
         1
         for contribution in supplemented_contributions
         if detect_legal_form(contribution.get("name") or "")
         and contribution.get("registration_number")
     )
-    if bound_after <= bound_before:
+    alternate_rows_added = 0
+    unresolved_rows = _unique_unresolved_company_rows(supplemented_contributions)
+    if unresolved_rows:
+        alternate_retry, complete_alternate = _render_bounded_person_registry_variant(
+            pdf_bytes,
+            filename,
+            segments,
+            pages=selected_pages,
+            dpi=_PERSON_REGISTRY_OCR_ALTERNATE_DPI,
+            method=_PERSON_REGISTRY_OCR_ALTERNATE_METHOD,
+            lang=lang,
+        )
+        if complete_alternate:
+            merged_retry, alternate_rows_added = _merge_person_registry_variant_rows(
+                bounded_retry,
+                alternate_retry,
+                unresolved_rows,
+            )
+            if alternate_rows_added:
+                alternate_replacement = _validated_person_registry_replacement(
+                    segments,
+                    merged_retry,
+                    base_contributions=base_contributions,
+                    base_subject_signature=base_subject_signature,
+                    base_role_signature=base_role_signature,
+                )
+                if alternate_replacement is not None:
+                    candidate_segments, candidate_contributions = alternate_replacement
+                    candidate_bound = sum(
+                        1
+                        for contribution in candidate_contributions
+                        if detect_legal_form(contribution.get("name") or "")
+                        and contribution.get("registration_number")
+                    )
+                    if candidate_bound > bound_after_primary:
+                        replaced_segments = candidate_segments
+                        supplemented_contributions = candidate_contributions
+                        bound_after_primary = candidate_bound
+                    else:
+                        alternate_rows_added = 0
+                else:
+                    alternate_rows_added = 0
+
+    if bound_after_primary <= bound_before:
         return segments
 
     log_event(
         logging.INFO,
         (
             "Accepted bounded Austrian PERSONEN OCR retry "
-            f"(pages={len(selected_pages)}, additional_company_ids={bound_after - bound_before})"
+            f"(pages={len(selected_pages)}, variants={1 + int(alternate_rows_added > 0)}, "
+            f"additional_company_ids={bound_after_primary - bound_before})"
         ),
         step="extract_ocr",
         status="ok",

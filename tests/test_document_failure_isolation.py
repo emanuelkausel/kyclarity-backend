@@ -182,7 +182,7 @@ class DocumentFailureIsolationTests(unittest.IsolatedAsyncioTestCase):
             "secret partial document evidence",
             str(payload["processing_errors"]),
         )
-        registry.assert_not_awaited()
+        registry.assert_awaited_once()
         ExtractionResultContract.model_validate(payload)
 
     async def test_http_413_is_scoped_and_valid_second_document_continues(self) -> None:
@@ -274,7 +274,7 @@ class DocumentFailureIsolationTests(unittest.IsolatedAsyncioTestCase):
             payload["processing_errors"],
         )
         self.assertNotIn(forbidden_detail, str(payload))
-        registry.assert_not_awaited()
+        registry.assert_awaited_once()
         ExtractionResultContract.model_validate(payload)
 
     async def test_failed_identity_plus_valid_other_uses_the_substantive_other_variant(self) -> None:
