@@ -41,6 +41,24 @@ def synthetic_segment(
 
 
 class AustrianRegisterParserRegressions(unittest.TestCase):
+    def test_wrapped_joint_signature_preserves_each_director(self):
+        names = ["Anna Beispiel", "Berta Beispiel", "Clara Beispiel"]
+        rows = [
+            f"{marker} {name}, geb. 01.01.1970\n"
+            "6 vertritt seit 01.02.2016 gemeinsam mit\n"
+            "einem weiteren Geschäftsführer"
+            for marker, name in zip("ABD", names)
+        ]
+        segment = synthetic_segment("\n".join([
+            "GESCHÄFTSFÜHRER/IN (handelsrechtlich)", *rows,
+            "GESELLSCHAFTER/IN", "E Daniel Beispiel",
+        ]))
+        roles = parse_register_role_assignments([segment])
+        self.assertEqual([(r["name"], r["role"]) for r in roles],
+                         [(name, "managing_director") for name in names])
+        for role in roles:
+            self.assertIn("einem weiteren Geschäftsführer", role["evidence_text"])
+
     def test_fn_requires_final_letter_and_does_not_borrow_later_company_number(self):
         self.assertEqual(
             extract_registration_number("Firmenbuchnummer FN610002Z"), "FN 610002 z"

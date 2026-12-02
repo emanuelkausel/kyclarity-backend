@@ -1502,6 +1502,17 @@ def parse_register_role_assignments(segments: list[DocumentSegment]) -> list[dic
                         start_pending(inline_name, header_role, line, confidence="high")
                 continue
 
+            # Register PDFs wrap joint-signature clauses onto a separate line.
+            # Its trailing role label is not a new inline appointment.
+            if re.fullmatch(
+                r"(?:gemeinsam\s+mit\s+)?(?:einem|einer)\s+(?:weiteren|anderen)\s+"
+                r"(?:geschaeftsfuehrer(?:in)?|prokurist(?:en|in)?)[.,]?",
+                normalized_line,
+            ):
+                if pending_name:
+                    pending_lines.append(line)
+                continue
+
             inline_assignment = _inline_register_role(line)
             if inline_assignment:
                 inline_name, inline_role = inline_assignment
