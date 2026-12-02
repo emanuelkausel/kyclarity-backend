@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import unittest
+from types import SimpleNamespace
 
 os.environ.setdefault("OPENAI_API_KEY", "test-openai-key")
 
@@ -24,7 +25,7 @@ from services.parser_service import (
 from services.relationship_service import target_structure_kind
 from services.routing_service import build_deterministic_document_facts
 from schemas import Entity, FinalUBOResult, UBOAnalysis
-from services.postprocess_service import build_response_payload
+from services.postprocess_service import _is_organigram_like_document, build_response_payload
 from services.ubo_service import build_ubo_analysis
 
 
@@ -41,6 +42,32 @@ def synthetic_segment(
 
 
 class AustrianRegisterParserRegressions(unittest.TestCase):
+    def test_wrapped_joint_signature_preserves_each_director(self):
+        names = ["Anna Beispiel", "Berta Beispiel", "Clara Beispiel"]
+        rows = [
+            f"{marker} {name}, geb. 01.01.1970\n"
+            "6 vertritt seit 01.02.2016 gemeinsam mit\n"
+            "einem weiteren Geschäftsführer"
+            for marker, name in zip("ABD", names)
+        ]
+        segment = synthetic_segment("\n".join([
+            "GESCHÄFTSFÜHRER/IN (handelsrechtlich)", *rows,
+            "GESELLSCHAFTER/IN", "E Daniel Beispiel",
+        ]))
+        roles = parse_register_role_assignments([segment])
+        self.assertEqual([(r["name"], r["role"]) for r in roles],
+                         [(name, "managing_director") for name in names])
+        for role in roles:
+            self.assertIn("einem weiteren Geschäftsführer", role["evidence_text"])
+
+    def test_dense_register_table_preserves_ownership_graph(self):
+        relationships = [
+            SimpleNamespace(relationship_type=kind)
+            for kind in ("owns", "managing_director_of") * 3
+        ]
+        segment = synthetic_segment("GESELLSCHAFTER/IN   STAMMEINLAGE   HIERAUF GELEISTET")
+        self.assertFalse(_is_organigram_like_document([segment], relationships))
+
     def test_fn_requires_final_letter_and_does_not_borrow_later_company_number(self):
         self.assertEqual(
             extract_registration_number("Firmenbuchnummer FN610002Z"), "FN 610002 z"
