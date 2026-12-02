@@ -1882,6 +1882,11 @@ def _is_organigram_like_document(segments: list[Any], relationships: list[Relati
     ):
         return True
 
+    # Dense register tables contain both ownership and role edges by design.
+    # Preserve them when the Austrian table identifies its two capital columns.
+    if re.search(r"\bgesellschafter(?:/in)?\s+stammeinlage\s+hierauf\s+geleistet\b", lowered):
+        return False
+
     relationship_types = {relationship.relationship_type for relationship in relationships}
     ownership_edge_count = sum(1 for relationship in relationships if relationship.relationship_type == "owns")
     managerial_edge_count = sum(
